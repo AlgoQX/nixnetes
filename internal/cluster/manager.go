@@ -53,7 +53,7 @@ type manager struct{ ctl, run, probe string }
 func managerFromEnv() (manager, error) {
 	m := manager{os.Getenv("NIXNETES_SYSTEMCTL"), os.Getenv("NIXNETES_SYSTEMD_RUN"), os.Getenv("NIXNETES_DELEGATION_PROBE")}
 	for _, p := range []string{m.ctl, m.run, m.probe} {
-		if !filepath.IsAbs(p) || syscall.Access(p, 1) != nil {
+		if !isStorePath(p) || syscall.Access(p, 1) != nil {
 			return m, errors.New("systemd tools missing; use the Nix flake package")
 		}
 	}
@@ -108,16 +108,13 @@ func (m manager) ensureBus() error {
 	}
 	return nil
 }
-func (m manager) launch(l *location, s *State, demo bool, argv []string, hostPath string) (string, error) {
+func (m manager) launch(l *location, s *State, argv []string, hostPath string) (string, error) {
 	name, expected := s.serverUnit(), s.ServerInvocation
-	if demo {
-		name, expected = s.demoUnit(), s.DemoInvocation
-	}
 	u, e := m.show(name)
 	if e != nil {
 		return "", e
 	}
-	if e = verifyOwned(u, s.description(demo), expected); e != nil {
+	if e = verifyOwned(u, s.description(), expected); e != nil {
 		return "", e
 	}
 	if u.running() {
@@ -125,26 +122,16 @@ func (m manager) launch(l *location, s *State, demo bool, argv []string, hostPat
 	}
 	// Random, persisted unit name; never attach a workload to an existing unrelated unit.
 	log := l.path("server.log")
-	if demo {
-		log = l.path("demo.log")
-	}
 	// Create private regular log before passing to the user-systemd manager.
 	if e = writePrivate(log, nil); e != nil {
 		return "", e
 	}
 	memory, quota := s.Memory, s.Cores*100
-	if demo {
-		memory = 128
-		quota = 25
-	}
-	args := []string{"--user", "--quiet", "--collect", "--unit=" + name, "--description=" + s.description(demo),
+	args := []string{"--user", "--quiet", "--collect", "--unit=" + name, "--description=" + s.description(),
 		"--property=Type=exec", "--property=KillMode=control-group", "--property=TimeoutStopSec=45s", "--property=Restart=no",
 		"--property=UMask=0077", "--property=StandardOutput=append:" + log, "--property=StandardError=append:" + log,
 		"--property=MemoryMax=" + strconv.Itoa(memory) + "M", "--property=CPUQuota=" + strconv.Itoa(quota) + "%",
-		"--setenv=PATH=" + hostPath, "--setenv=KUBECONFIG=/dev/null", "--setenv=K3S_ROOTLESS_DISABLE_HOST_LOOPBACK=true"}
-	if !demo {
-		args = append(args, "--property=Delegate=yes")
-	}
+		"--setenv=PATH=" + hostPath, "--setenv=KUBECONFIG=/dev/null", "--property=Delegate=yes"}
 	args = append(args, "--")
 	args = append(args, argv...)
 	if _, e = m.call(15*time.Second, m.run, args...); e != nil {
@@ -154,7 +141,7 @@ func (m manager) launch(l *location, s *State, demo bool, argv []string, hostPat
 	if e != nil {
 		return "", e
 	}
-	if e = verifyOwned(u, s.description(demo), ""); e != nil {
+	if e = verifyOwned(u, s.description(), ""); e != nil {
 		return "", e
 	}
 	if !u.running() || !validToken.MatchString(u.Invocation) {
@@ -162,18 +149,14 @@ func (m manager) launch(l *location, s *State, demo bool, argv []string, hostPat
 	}
 	return u.Invocation, nil
 }
-func (m manager) stopped(s *State, demo, force bool, timeout time.Duration) error {
+func (m manager) stopped(s *State, force bool, timeout time.Duration) error {
 	name, expected := s.serverUnit(), s.ServerInvocation
 	recorded := s.ServerCGroup
-	if demo {
-		name, expected = s.demoUnit(), s.DemoInvocation
-		recorded = s.DemoCGroup
-	}
 	u, e := m.show(name)
 	if e != nil {
 		return e
 	}
-	if e = verifyOwned(u, s.description(demo), expected); e != nil {
+	if e = verifyOwned(u, s.description(), expected); e != nil {
 		return e
 	}
 	group := u.CGroup
@@ -204,7 +187,7 @@ func (m manager) stopped(s *State, demo, force bool, timeout time.Duration) erro
 	if u.running() {
 		return errors.New("unit still running; state retained")
 	}
-	if e = verifyOwned(u, s.description(demo), expected); e != nil {
+	if e = verifyOwned(u, s.description(), expected); e != nil {
 		return e
 	}
 	return cgroupEmpty(group)

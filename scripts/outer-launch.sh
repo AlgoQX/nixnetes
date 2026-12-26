@@ -1,0 +1,29 @@
+# Sourced into a Nix-pinned shell executable; invoked only by owned user unit.
+set -euo pipefail
+fail(){ printf 'nixnetes outer: %s\n' "$*" >&2; exit 1; }
+[ "$#" -eq 5 ] || fail 'invalid launcher arguments'
+data=$1; api=$2; demo=$3; node=$4; rkstate=$5
+[[ "$data" = /* && "$(readlink -f -- "$data")" = "$data" && -d "$data" && ! -L "$data" ]] || fail 'noncanonical managed data'
+[[ "$rkstate" = "$data"/rk-* && "$(readlink -f -- "$rkstate")" = "$rkstate" && -d "$rkstate" && ! -L "$rkstate" ]] || fail 'invalid private RootlessKit state'
+uid="$(id -u)" || fail 'unable to identify host user'
+[[ "$uid" =~ ^[0-9]+$ && "$uid" != 0 ]] || fail 'outer launcher refuses host root'
+[[ "$api" =~ ^[0-9]+$ && "$demo" =~ ^[0-9]+$ && "$node" =~ ^nn-[0-9a-f]{12}$ ]] || fail 'invalid profile arguments'
+(( api >= 1024 && api <= 65535 && demo >= 1024 && demo <= 65535 && api != demo )) || fail 'invalid ports'
+hostnet="$(readlink /proc/self/ns/net)"
+hostmnt="$(readlink /proc/self/ns/mnt)"
+hostuser="$(readlink /proc/self/ns/user)"
+hostpid="$(readlink /proc/self/ns/pid)"
+[[ "$hostnet" =~ ^net:\[[0-9]+\]$ && "$hostmnt" =~ ^mnt:\[[0-9]+\]$ && "$hostuser" =~ ^user:\[[0-9]+\]$ && "$hostpid" =~ ^pid:\[[0-9]+\]$ ]] || fail 'unable to identify parent namespaces'
+# Do not inherit unrelated cluster credentials/config or proxy variables
+# from the user's systemd manager.
+while IFS= read -r var; do
+  case "$var" in K3S_*|CONTAINERD_*|ROOTLESSKIT_*|_ROOTLESSKIT_*|KUBECONFIG|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy) unset -- "$var";; esac
+done < <(compgen -e)
+# RootlessKit owns networking only inside its user/service namespaces. No
+# external veth/TAP or SLiRP route; builtin localhost port mappings.
+exec "$NIXNETES_ROOTLESSKIT" --state-dir="$rkstate" --net=none --port-driver=builtin \
+  --subid-source=static --propagation=rprivate \
+  -p "127.0.0.1:$api:6443/tcp" -p "127.0.0.1:$demo:30080/tcp" \
+  --copy-up=/etc --copy-up=/run --copy-up=/var/lib --copy-up=/var/log \
+  --pidns --cgroupns --utsns --ipcns --evacuate-cgroup2=evac \
+  -- "$NIXNETES_INNER" "$data" "$node" "$hostnet" "$hostmnt" "$hostuser" "$hostpid"

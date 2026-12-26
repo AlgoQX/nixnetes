@@ -20,8 +20,8 @@ jobs:
           set -eu
           test "$(id -u)" -ne 0
           test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
-          test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -ge 12582912 || { echo '::error::Insufficient RAM for cold patched compile'; exit 1; }
-          test "$(df -Pk /nix/store | awk 'END{print $4}')" -ge 31457280 || { echo '::error::Insufficient disk for cold patched compile'; exit 1; }
+          test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -ge 8388608 || { echo '::error::Insufficient RAM for stock runtime and archive verification'; exit 1; }
+          test "$(df -Pk /nix/store | awk 'END{print $4}')" -ge 20971520 || { echo '::error::Insufficient disk for stock runtime and archive verification'; exit 1; }
           systemctl --user show --property=Version
           systemd-run --user --scope --quiet -p Delegate=yes true
       - name: Build, run, verify and stop exact cluster

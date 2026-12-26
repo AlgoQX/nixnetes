@@ -147,7 +147,7 @@ func purgeManagedData(l *location, s *State) error {
 	}
 	unshare, rm := os.Getenv("NIXNETES_UNSHARE"), os.Getenv("NIXNETES_RM")
 	for _, p := range []string{unshare, rm} {
-		if !filepath.IsAbs(p) || syscall.Access(p, 1) != nil {
+		if !isStorePath(p) || syscall.Access(p, 1) != nil {
 			return errors.New("pinned namespace cleanup helper missing")
 		}
 	}

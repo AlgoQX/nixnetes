@@ -38,21 +38,32 @@
           fi
         done
       '';
-      mkProfile = runtime:
-        pkgs.symlinkJoin {
+      mkProfile = runtime: let
+        inner = pkgs.writeShellScript "nixnetes-inner" ''
+          export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.util-linux pkgs.iproute2 pkgs.gnugrep ]}:$PATH
+          export NIXNETES_K3S=${runtime}/bin/k3s
+          ${builtins.readFile ./scripts/inner.sh}
+        '';
+        launcher = pkgs.writeShellScript "nixnetes-outer" ''
+          export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.util-linux pkgs.iproute2 ]}:$PATH
+          export NIXNETES_ROOTLESSKIT=${pkgs.rootlesskit}/bin/rootlesskit
+          export NIXNETES_INNER=${inner}
+          ${builtins.readFile ./scripts/outer-launch.sh}
+        '';
+      in pkgs.symlinkJoin {
           name = "nixnetes-${runtime.version}";
           paths = [ cli ];
           nativeBuildInputs = [ pkgs.makeWrapper ];
           postBuild = ''
             wrapProgram $out/bin/nixnetes \
-              --set NIXNETES_BACKEND outer-skeleton \
-              --set NIXNETES_ROOTLESSKIT ${pkgs.rootlesskit}/bin/rootlesskit \
-              --set NIXNETES_SLIRP ${pkgs.slirp4netns}/bin/slirp4netns \
+              --set NIXNETES_BACKEND outer-stock-experimental \
+              --set NIXNETES_OUTER_LAUNCHER ${launcher} \
               --set NIXNETES_UNSHARE ${pkgs.util-linux}/bin/unshare \
               --set NIXNETES_RM ${pkgs.coreutils}/bin/rm \
               --set NIXNETES_TRUE ${pkgs.coreutils}/bin/true \
               --set NIXNETES_K3S ${runtime}/bin/k3s \
               --set NIXNETES_RUNTIME ${runtime.version} \
+              --set NIXNETES_AIRGAP_IMAGES ${runtime."airgap-images-amd64-tar-zst"} \
               --set NIXNETES_HELLO_IMAGE ${image} \
               --set NIXNETES_MANIFEST ${./nix/demo.yaml} \
               --set NIXNETES_SYSTEMCTL ${pkgs.systemdMinimal}/bin/systemctl \

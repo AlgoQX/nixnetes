@@ -14,6 +14,7 @@ import (
 	"io"
 	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -186,36 +187,90 @@ func TestExperimentalLowMemory(t *testing.T) {
 func TestUnitIdentity(t *testing.T) {
 	token := "0123456789abcdef0123456789abcdef"
 	s := State{Token: token}
-	u := parseUnitInfo("LoadState=loaded\nActiveState=active\nDescription=" + s.description(false) + "\nInvocationID=" + token + "\n")
-	if e := verifyOwned(u, s.description(false), token); e != nil {
+	u := parseUnitInfo("LoadState=loaded\nActiveState=active\nDescription=" + s.description() + "\nInvocationID=" + token + "\n")
+	if e := verifyOwned(u, s.description(), token); e != nil {
 		t.Fatal(e)
 	}
-	if e := verifyOwned(u, s.description(true), token); e == nil {
+	if e := verifyOwned(u, "unrelated unit", token); e == nil {
 		t.Fatal("wrong unit description accepted")
 	}
-	if e := verifyOwned(u, s.description(false), "ffffffffffffffffffffffffffffffff"); e == nil {
+	if e := verifyOwned(u, s.description(), "ffffffffffffffffffffffffffffffff"); e == nil {
 		t.Fatal("wrong invocation accepted")
 	}
-	if e := verifyOwned(unitInfo{Load: "not-found", Active: "inactive"}, s.description(false), token); e != nil {
+	if e := verifyOwned(unitInfo{Load: "not-found", Active: "inactive"}, s.description(), token); e != nil {
 		t.Fatal(e)
 	}
 }
 func TestServerArguments(t *testing.T) {
 	l := &location{dir: "/tmp/private-state"}
-	s := State{Token: "0123456789abcdef0123456789abcdef", Client: "/nix/store/k3s/bin/k3s", APIPort: 16443}
-	a := strings.Join(serverArgs(l, &s), " ")
-	for _, want := range []string{"--rootless", "--data-dir /tmp/private-state/data", "--config /tmp/private-state/config.yaml", "--write-kubeconfig /tmp/private-state/guest-kubeconfig.json", "--https-listen-port 16443", "--disable servicelb", "--snapshotter native"} {
-		if !strings.Contains(a, want) {
-			t.Fatalf("missing %s", want)
-		}
-	}
-	for _, bad := range []string{"/etc/rancher", "/var/lib/rancher", "--write-kubeconfig-mode 0644"} {
-		if strings.Contains(a, bad) {
-			t.Fatalf("global path %s", bad)
-		}
+	s := State{Token: "0123456789abcdef0123456789abcdef", Launcher: "/nix/store/launcher", APIPort: 16443, DemoPort: 18080}
+	got := strings.Join(serverArgs(l, &s, "/tmp/private-state/data/rk-run"), "|")
+	want := "/nix/store/launcher|/tmp/private-state/data|16443|18080|nn-0123456789ab|/tmp/private-state/data/rk-run"
+	if got != want {
+		t.Fatalf("unexpected launcher args %q", got)
 	}
 }
-
+func TestInnerGuardsBeforeMutation(t *testing.T) {
+	bash, e := exec.LookPath("bash")
+	if e != nil {
+		t.Skip("bash unavailable")
+	}
+	script, e := filepath.Abs("../../scripts/inner.sh")
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, mode := range []string{"same-net", "shared-mount", "bad-copyup", "extra-interface"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			data := filepath.Join(dir, "data")
+			mock := filepath.Join(dir, "bin")
+			sentinel := filepath.Join(dir, "mutation")
+			if e := os.Mkdir(data, 0700); e != nil {
+				t.Fatal(e)
+			}
+			if e := os.Mkdir(mock, 0700); e != nil {
+				t.Fatal(e)
+			}
+			put := func(name, body string) {
+				if e := os.WriteFile(filepath.Join(mock, name), []byte("#!"+bash+"\n"+body+"\n"), 0700); e != nil {
+					t.Fatal(e)
+				}
+			}
+			put("id", "printf '0\n'")
+			put("readlink", `if [ "$1" = "-f" ]; then printf '%s\n' "${@: -1}"; exit; fi
+case "$1" in
+ /proc/self/ns/net) if [ "$MOCK_MODE" = same-net ]; then echo 'net:[1]'; else echo 'net:[101]'; fi;;
+ /proc/self/ns/mnt) echo 'mnt:[102]';;
+ /proc/self/ns/user) echo 'user:[103]';;
+ /proc/self/ns/pid) echo 'pid:[104]';;
+ *) exit 1;;
+esac`)
+			put("findmnt", `case "$3" in
+ PROPAGATION) if [ "$MOCK_MODE" = shared-mount ]; then echo shared; else echo private; fi;;
+ TARGET) printf '%s\n' "${@: -1}";;
+ FSTYPE) if [ "$MOCK_MODE" = bad-copyup ]; then echo ext4; else echo tmpfs; fi;;
+ *) exit 1;;
+esac`)
+			put("ip", `if [ "$*" = "-o link show" ]; then printf '1: lo: <LOOPBACK>\n2: eth0: <UP>\n'; exit; fi
+printf 'ip mutation' > "$SENTINEL"; exit 99`)
+			for _, name := range []string{"mount", "mkdir", "rm"} {
+				put(name, `printf 'mutation' > "$SENTINEL"; exit 99`)
+			}
+			cmd := exec.Command(bash, script, data, "nn-0123456789ab", "net:[1]", "mnt:[2]", "user:[3]", "pid:[4]")
+			cmd.Env = append(os.Environ(), "PATH="+mock+":"+os.Getenv("PATH"), "MOCK_MODE="+mode, "SENTINEL="+sentinel)
+			out, e := cmd.CombinedOutput()
+			if e == nil {
+				t.Fatalf("guard allowed %s: %s", mode, out)
+			}
+			if _, e := os.Lstat(sentinel); !os.IsNotExist(e) {
+				t.Fatalf("mutation before guard: %v %s", e, out)
+			}
+			if !strings.Contains(string(out), "nixnetes inner:") {
+				t.Fatalf("expected guard diagnostic: %s", out)
+			}
+		})
+	}
+}
 func TestListenerBinding(t *testing.T) {
 	good := " 0: 0100007F:403B 00000000:0000 0A "
 	if found, e := parseListeners(good, 16443); !found || e != nil {

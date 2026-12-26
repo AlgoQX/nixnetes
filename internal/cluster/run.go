@@ -42,7 +42,7 @@ type options struct {
 	timeout                  time.Duration
 	lowMemory, force, purge  bool
 }
-type runtimeConfig struct{ client, version, image, manifest string }
+type runtimeConfig struct{ client, version, image, manifest, launcher, airgap string }
 
 func parse(cmd string, args []string, errout io.Writer) (options, []string, error) {
 	var o options
@@ -88,13 +88,16 @@ func parse(cmd string, args []string, errout io.Writer) (options, []string, erro
 	}
 	return o, f.Args(), nil
 }
+func isStorePath(p string) bool {
+	return filepath.IsAbs(p) && filepath.Clean(p) == p && strings.HasPrefix(p, "/nix/store/")
+}
 func pinned() (runtimeConfig, error) {
-	r := runtimeConfig{os.Getenv("NIXNETES_K3S"), os.Getenv("NIXNETES_RUNTIME"), os.Getenv("NIXNETES_HELLO_IMAGE"), os.Getenv("NIXNETES_MANIFEST")}
-	if !filepath.IsAbs(r.client) || syscall.Access(r.client, 1) != nil || r.version == "" {
+	r := runtimeConfig{os.Getenv("NIXNETES_K3S"), os.Getenv("NIXNETES_RUNTIME"), os.Getenv("NIXNETES_HELLO_IMAGE"), os.Getenv("NIXNETES_MANIFEST"), os.Getenv("NIXNETES_OUTER_LAUNCHER"), os.Getenv("NIXNETES_AIRGAP_IMAGES")}
+	if os.Getenv("NIXNETES_BACKEND") != "outer-stock-experimental" || !isStorePath(r.client) || syscall.Access(r.client, 1) != nil || !isStorePath(r.launcher) || syscall.Access(r.launcher, 1) != nil || r.version == "" {
 		return r, errors.New("pinned runtime missing; run Nix flake package")
 	}
-	for _, p := range []string{r.image, r.manifest} {
-		if !filepath.IsAbs(p) || syscall.Access(p, 4) != nil {
+	for _, p := range []string{r.image, r.manifest, r.airgap} {
+		if !isStorePath(p) || syscall.Access(p, 4) != nil {
 			return r, errors.New("pinned demo artifact missing")
 		}
 	}
@@ -179,9 +182,9 @@ func preflight(m manager, memory int) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	b, e = os.ReadFile("/proc/sys/net/ipv4/ip_forward")
-	if e != nil || strings.TrimSpace(string(b)) != "1" {
-		return "", errors.New("upstream rootless k3s requires existing IPv4 forwarding; no sysctl changed")
+	b, e = os.ReadFile("/proc/filesystems")
+	if e != nil || !strings.Contains(string(b), "overlay") {
+		return "", errors.New("overlayfs unavailable; no kernel modules loaded")
 	}
 	if b, e = os.ReadFile("/proc/sys/kernel/unprivileged_userns_clone"); e == nil && strings.TrimSpace(string(b)) != "1" {
 		return "", errors.New("unprivileged user namespaces disabled")
@@ -191,6 +194,21 @@ func preflight(m manager, memory int) (string, error) {
 	}
 	if e = m.ensureBus(); e != nil {
 		return "", e
+	}
+	unshare, truth := os.Getenv("NIXNETES_UNSHARE"), os.Getenv("NIXNETES_TRUE")
+	for _, p := range []string{unshare, truth} {
+		if !isStorePath(p) || syscall.Access(p, 1) != nil {
+			return "", errors.New("pinned namespace probe missing")
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c := exec.CommandContext(ctx, unshare, "--user", "--map-root-user", "--map-auto", "--net", "--mount", "--pid", "--cgroup", "--uts", "--ipc", "--fork", "--", truth)
+	c.Env = []string{"PATH=" + path, "LANG=C.UTF-8"}
+	c.Stdout = io.Discard
+	c.Stderr = io.Discard
+	if e = c.Run(); e != nil {
+		return "", errors.New("unsupported host: isolated user/network/mount namespace probe failed; no cluster created")
 	}
 	return path, nil
 }
@@ -336,20 +354,13 @@ func Run(args []string, out, errout io.Writer) error {
 	if e != nil {
 		return e
 	}
-	if e = verifyOwned(u, s.description(false), s.ServerInvocation); e != nil {
+	if e = verifyOwned(u, s.description(), s.ServerInvocation); e != nil {
 		return e
 	}
 	if cmd == "status" {
 		if !u.running() {
 			fmt.Fprintf(out, "%s: stopped (%s)\n", s.Name, s.Runtime)
 			return nil
-		}
-		du, e := m.show(s.demoUnit())
-		if e != nil {
-			return e
-		}
-		if e = verifyOwned(du, s.description(true), s.DemoInvocation); e != nil {
-			return e
 		}
 		apiLoop, e := loopbackState(s.APIPort)
 		if e != nil {
@@ -359,7 +370,7 @@ func Run(args []string, out, errout io.Writer) error {
 		if e != nil {
 			return e
 		}
-		if du.running() && apiLoop && demoLoop && apiReady(l, s) && demoOK(s.DemoPort) {
+		if apiLoop && demoLoop && apiReady(l, s) && demoOK(s.DemoPort) {
 			fmt.Fprintf(out, "%s: ready (%s); hello http://127.0.0.1:%d/\n", s.Name, s.Runtime, s.DemoPort)
 			return nil
 		}
@@ -368,6 +379,12 @@ func Run(args []string, out, errout io.Writer) error {
 	if !u.running() {
 		return errors.New("cluster stopped")
 	}
+	if found, e := loopbackState(s.APIPort); e != nil {
+		return e
+	} else if !found {
+		return errors.New("owned loopback API not listening")
+	}
+
 	if e = l.exportKubeconfig(s); e != nil {
 		return errors.New("cluster kubeconfig unavailable")
 	}
@@ -409,37 +426,69 @@ func copyPrivate(dst, src string) error {
 	}
 	return os.Rename(f.Name(), dst)
 }
-func prepare(l *location, s *State, r runtimeConfig) error {
+
+// Link an immutable Nix store archive into the private K3s import directory.
+func linkArchive(dst, src string) error {
+	if !strings.HasPrefix(src, "/nix/store/") || !filepath.IsAbs(src) {
+		return errors.New("archive must be a pinned Nix store path")
+	}
+	st, e := os.Stat(src)
+	if e != nil || !st.Mode().IsRegular() {
+		return errors.New("pinned archive unavailable")
+	}
+	old, e := os.Lstat(dst)
+	if e == nil {
+		if old.Mode()&os.ModeSymlink == 0 {
+			return errors.New("unexpected existing archive file")
+		}
+		target, e := os.Readlink(dst)
+		if e != nil || target != src {
+			return errors.New("existing archive link differs")
+		}
+		return nil
+	}
+	if !errors.Is(e, os.ErrNotExist) {
+		return e
+	}
+	return os.Symlink(src, dst)
+}
+func prepare(l *location, s *State, r runtimeConfig) (string, error) {
 	digest, e := mappingDigest()
 	if e != nil {
-		return e
+		return "", e
 	}
 	if e = recordData(l, s, digest); e != nil {
-		return e
+		return "", e
 	}
-	for _, d := range []string{"data/agent", "data/agent/images", "data/server", "data/server/manifests"} {
+	for _, d := range []string{"data/k3s", "data/k3s/agent", "data/k3s/agent/images", "data/k3s/server", "data/k3s/server/manifests", "data/kl", "data/logs", "data/logs/pods", "data/logs/containers"} {
 		p := l.path(d)
-		if e := os.Mkdir(p, 0700); e != nil && !errors.Is(e, os.ErrExist) {
-			return e
+		if e = os.Mkdir(p, 0700); e != nil && !errors.Is(e, os.ErrExist) {
+			return "", e
 		}
 		st, e := os.Lstat(p)
 		if e != nil {
-			return e
+			return "", e
 		}
 		if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 || st.Mode().Perm()&0022 != 0 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
-			return fmt.Errorf("unsafe managed data subdirectory %s", d)
+			return "", fmt.Errorf("unsafe managed data subdirectory %s", d)
 		}
 	}
-	if e := writePrivate(l.path("config.yaml"), []byte("{}\n")); e != nil {
-		return e
+	if e = writePrivate(l.path("data/config.yaml"), []byte("{}\n")); e != nil {
+		return "", e
 	}
-	if e := copyPrivate(l.path("data/agent/images/hello.tar.gz"), r.image); e != nil {
-		return e
+	if e = linkArchive(l.path("data/k3s/agent/images/k3s-airgap.tar.zst"), r.airgap); e != nil {
+		return "", e
 	}
-	return copyPrivate(l.path("data/server/manifests/nixnetes-demo.yaml"), r.manifest)
+	if e = linkArchive(l.path("data/k3s/agent/images/hello.tar.gz"), r.image); e != nil {
+		return "", e
+	}
+	if e = copyPrivate(l.path("data/k3s/server/manifests/nixnetes-demo.yaml"), r.manifest); e != nil {
+		return "", e
+	}
+	return os.MkdirTemp(l.path("data"), "rk-")
 }
-func serverArgs(l *location, s *State) []string {
-	return []string{s.Client, "server", "--rootless", "--config", l.path("config.yaml"), "--data-dir", l.path("data"), "--write-kubeconfig", l.path("guest-kubeconfig.json"), "--write-kubeconfig-mode", "0600", "--https-listen-port", strconv.Itoa(s.APIPort), "--tls-san", "127.0.0.1", "--node-name", "nn-" + s.Token[:12], "--disable", "traefik", "--disable", "servicelb", "--disable", "metrics-server", "--snapshotter", "native"}
+func serverArgs(l *location, s *State, rkstate string) []string {
+	return []string{s.Launcher, l.path("data"), strconv.Itoa(s.APIPort), strconv.Itoa(s.DemoPort), "nn-" + s.Token[:12], rkstate}
 }
 func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out io.Writer) error {
 	s, e := l.read()
@@ -455,54 +504,56 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 		if _, e = rand.Read(b); e != nil {
 			return e
 		}
-		s = &State{Schema: schema, Name: o.name, Runtime: r.version, Client: r.client, APIPort: o.api, DemoPort: o.demo, Memory: o.memory, Cores: o.cores, Token: hex.EncodeToString(b)}
+		s = &State{Schema: schema, Name: o.name, Runtime: r.version, Client: r.client, Launcher: r.launcher, Backend: "outer-stock-experimental", APIPort: o.api, DemoPort: o.demo, Memory: o.memory, Cores: o.cores, Token: hex.EncodeToString(b)}
 		if e = l.save(s); e != nil {
 			return e
 		}
 	} else if e != nil {
 		return e
 	}
-	if s.Client != r.client || s.Runtime != r.version || s.APIPort != o.api || s.DemoPort != o.demo || s.Memory != o.memory || s.Cores != o.cores {
+	if s.Client != r.client || s.Launcher != r.launcher || s.Backend != "outer-stock-experimental" || s.Runtime != r.version || s.APIPort != o.api || s.DemoPort != o.demo || s.Memory != o.memory || s.Cores != o.cores {
 		return errors.New("reuse same profile/resources or choose a new name")
 	}
 	u, e := m.show(s.serverUnit())
 	if e != nil {
 		return e
 	}
-	if e = verifyOwned(u, s.description(false), s.ServerInvocation); e != nil {
+	if e = verifyOwned(u, s.description(), s.ServerInvocation); e != nil {
 		return e
 	}
 	if !u.running() {
-		if e = m.stopped(s, true, false, 60*time.Second); e != nil {
+		if e = m.stopped(s, false, 60*time.Second); e != nil {
 			return e
 		}
 		if e = checkFreePorts(s.APIPort, s.DemoPort); e != nil {
 			return e
 		}
 		s.ServerInvocation = ""
-		s.DemoInvocation = ""
 		s.ServerCGroup = ""
-		s.DemoCGroup = ""
 		if e = l.save(s); e != nil {
 			return e
 		}
-		if e = prepare(l, s, r); e != nil {
+		rkstate, e := prepare(l, s, r)
+		if e != nil {
 			return e
 		}
-		for _, p := range []string{l.path("guest-kubeconfig.json"), l.path("kubeconfig.json")} {
+		for _, p := range []string{l.path("data/kubeconfig"), l.path("kubeconfig.json")} {
 			if e = os.Remove(p); e != nil && !errors.Is(e, os.ErrNotExist) {
 				return e
 			}
 		}
-		s.ServerInvocation, e = m.launch(l, s, false, serverArgs(l, s), hostPath)
+		s.ServerInvocation, e = m.launch(l, s, serverArgs(l, s, rkstate), hostPath)
 		if e != nil {
+			if stopErr := m.stopped(s, false, 60*time.Second); stopErr != nil {
+				return fmt.Errorf("launch failed and cleanup unconfirmed: %v; %w", stopErr, e)
+			}
 			return e
 		}
 		owned, e := m.show(s.serverUnit())
 		if e != nil {
 			return e
 		}
-		if e = verifyOwned(owned, s.description(false), s.ServerInvocation); e != nil {
+		if e = verifyOwned(owned, s.description(), s.ServerInvocation); e != nil {
 			return e
 		}
 		s.ServerCGroup = owned.CGroup
@@ -516,7 +567,7 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 		if e != nil {
 			return e
 		}
-		if e = verifyOwned(u, s.description(false), s.ServerInvocation); e != nil {
+		if e = verifyOwned(u, s.description(), s.ServerInvocation); e != nil {
 			return e
 		}
 		if !u.running() {
@@ -524,54 +575,30 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 		}
 		apiLoop, err := loopbackState(s.APIPort)
 		if err != nil {
-			_ = m.stopped(s, true, false, 60*time.Second)
-			_ = m.stopped(s, false, false, 60*time.Second)
-			return fmt.Errorf("unsafe API listener; requested scoped shutdown: %w", err)
+			stopErr := m.stopped(s, false, 60*time.Second)
+			if stopErr != nil {
+				return fmt.Errorf("unsafe API listener; scoped stop failed: %v: %w", stopErr, err)
+			}
+			return fmt.Errorf("unsafe API listener; scoped unit stopped: %w", err)
 		}
-		if apiLoop && apiReady(l, s) {
-			du, e := m.show(s.demoUnit())
-			if e != nil {
-				return e
+		demoLoop, err := loopbackState(s.DemoPort)
+		if err != nil {
+			stopErr := m.stopped(s, false, 60*time.Second)
+			if stopErr != nil {
+				return fmt.Errorf("unsafe demo listener; scoped stop failed: %v: %w", stopErr, err)
 			}
-			if e = verifyOwned(du, s.description(true), s.DemoInvocation); e != nil {
-				return e
-			}
-			if !du.running() {
-				s.DemoInvocation = ""
-				if e = l.save(s); e != nil {
-					return e
-				}
-				args := []string{s.Client, "kubectl", "--kubeconfig", l.path("kubeconfig.json"), "-n", "nixnetes-demo", "port-forward", "--address", "127.0.0.1", "service/nixnetes-hello", strconv.Itoa(s.DemoPort) + ":8080"}
-				s.DemoInvocation, e = m.launch(l, s, true, args, hostPath)
-				if e != nil {
-					return e
-				}
-				owned, e := m.show(s.demoUnit())
-				if e != nil {
-					return e
-				}
-				if e = verifyOwned(owned, s.description(true), s.DemoInvocation); e != nil {
-					return e
-				}
-				s.DemoCGroup = owned.CGroup
-				if e = l.save(s); e != nil {
-					return e
-				}
-			}
-			demoLoop, err := loopbackState(s.DemoPort)
-			if err != nil {
-				_ = m.stopped(s, true, false, 60*time.Second)
-				_ = m.stopped(s, false, false, 60*time.Second)
-				return fmt.Errorf("unsafe demo listener; requested scoped shutdown: %w", err)
-			}
-			if demoLoop && demoOK(s.DemoPort) {
-				fmt.Fprintf(out, "ready: %s\napi: https://127.0.0.1:%d\nhello: http://127.0.0.1:%d/\nkubeconfig: %s\n", s.Name, s.APIPort, s.DemoPort, l.path("kubeconfig.json"))
-				return nil
-			}
+			return fmt.Errorf("unsafe demo listener; scoped unit stopped: %w", err)
+		}
+		if apiLoop && demoLoop && apiReady(l, s) && demoOK(s.DemoPort) {
+			fmt.Fprintf(out, "ready: %s\napi: https://127.0.0.1:%d\nhello: http://127.0.0.1:%d/\nkubeconfig: %s\n", s.Name, s.APIPort, s.DemoPort, l.path("kubeconfig.json"))
+			return nil
 		}
 		time.Sleep(time.Second)
 	}
-	return fmt.Errorf("readiness timed out; see %s; use down to stop owned units", l.path("server.log"))
+	if e = m.stopped(s, false, 60*time.Second); e != nil {
+		return fmt.Errorf("readiness timed out and cleanup unconfirmed: %w; see %s", e, l.path("server.log"))
+	}
+	return fmt.Errorf("readiness timed out; owned unit stopped, state/log retained; see %s", l.path("server.log"))
 }
 func clientEnvironment() []string {
 	return []string{"PATH=/nonexistent", "HOME=" + os.Getenv("HOME"), "LANG=C.UTF-8", "KUBECONFIG=/dev/null"}
@@ -603,20 +630,25 @@ func demoOK(port int) bool {
 	return e == nil && resp.StatusCode == 200 && string(b) == "Hello from Nixnetes!\n"
 }
 func down(m manager, l *location, s *State, o options, out io.Writer) error {
-	if e := m.stopped(s, true, o.force, o.timeout); e != nil {
+	if e := m.stopped(s, o.force, o.timeout); e != nil {
 		return e
 	}
-	if e := m.stopped(s, false, o.force, o.timeout); e != nil {
-		return e
+	for _, p := range []int{s.APIPort, s.DemoPort} {
+		found, e := loopbackState(p)
+		if e != nil {
+			return e
+		}
+		if found {
+			return fmt.Errorf("selected port %d still listening; retain state", p)
+		}
 	}
+
 	s.ServerInvocation = ""
-	s.DemoInvocation = ""
 	s.ServerCGroup = ""
-	s.DemoCGroup = ""
 	if e := l.save(s); e != nil {
 		return e
 	}
-	for _, p := range []string{l.path("guest-kubeconfig.json"), l.path("kubeconfig.json")} {
+	for _, p := range []string{l.path("data/kubeconfig"), l.path("kubeconfig.json")} {
 		if e := os.Remove(p); e != nil && !errors.Is(e, os.ErrNotExist) {
 			return e
 		}
@@ -638,7 +670,7 @@ func down(m manager, l *location, s *State, o options, out io.Writer) error {
 		if e := purgeManagedData(l, s); e != nil {
 			return fmt.Errorf("stopped, but some userns-owned data could not be removed; private state retained: %w", e)
 		}
-		for _, name := range []string{"config.yaml", "server.log", "demo.log", ".nixnetes-data-owner"} {
+		for _, name := range []string{"server.log", ".nixnetes-data-owner"} {
 			if e := os.Remove(l.path(name)); e != nil && !errors.Is(e, os.ErrNotExist) {
 				return e
 			}

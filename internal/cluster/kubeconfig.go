@@ -276,11 +276,11 @@ func sanitizeKubeconfigFromGuest(raw []byte, expectedPort, hostPort int) ([]byte
 	return json.MarshalIndent(c, "", "  ")
 }
 func (l *location) exportKubeconfig(s *State) error {
-	b, e := secureRead(filepath.Join(l.dir, "guest-kubeconfig.json"), 262144)
+	b, e := secureRead(filepath.Join(l.dir, "data", "kubeconfig"), 262144)
 	if e != nil {
 		return e
 	}
-	safe, e := sanitizeKubeconfig(b, s.APIPort)
+	safe, e := sanitizeKubeconfigFromGuest(b, 6443, s.APIPort)
 	if e != nil {
 		return e
 	}

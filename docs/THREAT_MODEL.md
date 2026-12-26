@@ -1,5 +1,8 @@
 # Threat model (prototype)
 
+Earlier direct-patched prototype controls are described first; the stock
+outer experiment below supersedes the direct port patch/SLiRP design.
+
 Goal: avoid interference with existing host Kubernetes and accidental external
 listener exposure; protect cluster credentials and state from accidental misuse.
 Trust the host user, reviewed Nix inputs and workloads.
@@ -19,3 +22,15 @@ software supply-chain compromise, production multi-tenancy. Rootless shares
 host kernel. SLiRP host-loopback restrictions do not establish complete
 host/LAN isolation; DNS gateway and egress can still reach other resources.
 Test controlled host gateway, DNS, LAN and nonlocal port access before release.
+
+## Outer stock experimental variant
+
+The outer path removes direct patched rootless K3s and SLiRP egress: network
+none, internal dummy veth and port-driver only, explicitly selected parent
+IPv4 loopback API and NodePort. Actual service-parent net/mount/user/PID IDs
+must differ in child, root mount private, copy-up roots private tmpfs, initial
+network lo-only/no default route before any mutation. Only then set namespace
+IPv4 forwarding and bind managed kubelet/log directories. Never use host
+IP forwarding or modify system settings. Network policy disabled for local
+isolated cluster; this still shares host kernel and is not hostile-workload
+isolation. Source guards tested separately; real pinned-profile proof pending.

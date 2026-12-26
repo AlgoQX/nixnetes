@@ -13,7 +13,7 @@ import (
 	"syscall"
 )
 
-const schema = 3
+const schema = 4
 
 var validName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
 
@@ -22,15 +22,15 @@ type State struct {
 	Name             string `json:"name"`
 	Runtime          string `json:"runtime"`
 	Client           string `json:"client"`
+	Launcher         string `json:"launcher"`
+	Backend          string `json:"backend"`
 	APIPort          int    `json:"api_port"`
 	DemoPort         int    `json:"demo_port"`
 	Memory           int    `json:"memory_mib"`
 	Cores            int    `json:"cores"`
 	Token            string `json:"token"`
 	ServerInvocation string `json:"server_invocation"`
-	DemoInvocation   string `json:"demo_invocation"`
 	ServerCGroup     string `json:"server_cgroup"`
-	DemoCGroup       string `json:"demo_cgroup"`
 	DataDev          uint64 `json:"data_dev"`
 	DataInode        uint64 `json:"data_inode"`
 	MappingDigest    string `json:"mapping_digest"`
@@ -38,14 +38,8 @@ type State struct {
 
 var validToken = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
-func (s *State) serverUnit() string { return "nixnetes-" + s.Token + "-server.service" }
-func (s *State) demoUnit() string   { return "nixnetes-" + s.Token + "-demo.service" }
-func (s *State) description(demo bool) string {
-	if demo {
-		return "Nixnetes managed demo " + s.Token
-	}
-	return "Nixnetes managed server " + s.Token
-}
+func (s *State) serverUnit() string  { return "nixnetes-" + s.Token + "-server.service" }
+func (s *State) description() string { return "Nixnetes managed server " + s.Token }
 
 type location struct {
 	root, dir, name string
@@ -178,7 +172,7 @@ func (l *location) read() (*State, error) {
 	if err = json.Unmarshal(b, &s); err != nil {
 		return nil, err
 	}
-	if s.Schema != schema || s.Name != l.name || !filepath.IsAbs(s.Client) || s.Runtime == "" || !validToken.MatchString(s.Token) || (s.ServerInvocation != "" && !validToken.MatchString(s.ServerInvocation)) || (s.DemoInvocation != "" && !validToken.MatchString(s.DemoInvocation)) || !validPort(s.APIPort) || !validPort(s.DemoPort) || s.APIPort == s.DemoPort || s.Memory < 1024 || s.Memory > 16384 || s.Cores < 2 || s.Cores > 16 {
+	if s.Schema != schema || s.Name != l.name || !filepath.IsAbs(s.Client) || !filepath.IsAbs(s.Launcher) || s.Backend != "outer-stock-experimental" || s.Runtime == "" || !validToken.MatchString(s.Token) || (s.ServerInvocation != "" && !validToken.MatchString(s.ServerInvocation)) || !validPort(s.APIPort) || !validPort(s.DemoPort) || s.APIPort == s.DemoPort || s.Memory < 1024 || s.Memory > 16384 || s.Cores < 2 || s.Cores > 16 {
 		return nil, errors.New("invalid Nixnetes state")
 	}
 	return &s, nil

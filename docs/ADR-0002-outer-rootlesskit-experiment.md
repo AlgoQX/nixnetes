@@ -1,6 +1,6 @@
 # ADR 0002 (experiment): stock K3s inside outer RootlessKit
 
-Do not publish/merge yet. The direct-rootless K3s candidate needs a source
+Implementation wired locally; exact pinned build/boot and independent review pending. Do not publish/merge yet. The direct-rootless K3s candidate needs a source
 patch to force parent loopback binding, adds a cold compile cost, and the
 upstream rootless entrypoint currently requires host IPv4 forwarding. An
 outer RootlessKit namespace with explicit port mapping can theoretically avoid
@@ -33,7 +33,7 @@ measured total footprints or timing.
 
 ## Remaining tests and decisions
 
-Use exact stock-K3s invocation from independent disposable test, review
+The independent stock-K3s invocation informs the current candidate; further review
 rootlesskit copy-up/mount semantics, cgroup evacuation and kubelet prerequisites.
 Laptop user service does not receive cpuset, so no actual Kubernetes launch.
 Do not modify system-wide delegation or substitute unsupported controllers.
@@ -55,3 +55,31 @@ custom tags, anchors/aliases, duplicate keys, unsafe servers, and unexpected
 documents. Only required embedded certificates and exact loopback endpoints
 are reconstructed into private JSON, with an explicitly selected guest/host
 port mapping. Tests use generated synthetic certs, not real credentials.
+
+## Stock outer invocation candidate
+
+Duet independently reported a real stock 1.36.7 K3s startup inside
+RootlessKit 2.3.6 on a disposable cpuset-delegated host, using net=none and
+builtin explicit IPv4 loopback parent forwards for child 6443 and 30080.
+Inner dummy veth route supports K3s without external connectivity. The
+candidate now wires that approach to the pinned 1.35.10/1.36.6 profiles,
+with fail-closed actual service-parent namespace identity checks and private
+copy-up mount verification before inner network/mount/sysctl operations.
+Explicit private config, archive import wiring, no host kubeconfig changes,
+single owned resource cgroup and safe teardown. Exact pinned-version boot,
+image archive import and low-memory numbers remain unverified. No claim
+that the disposable runtime observation validates the product.
+
+## Upstream context and alternatives
+
+- [K3s issue 13667](https://github.com/k3s-io/k3s/issues/13667): maintainers
+  point to full node execution in rootless Docker/Podman/nerdctl and note direct
+  rootless delegation is not broadly tested. This outer no-engine variant is
+  a distinct integration choice, not an assertion direct rootless is mature.
+- [Kubelet in user namespace KEP](https://github.com/kubernetes/enhancements/blob/master/keps/sig-node/2033-kubelet-in-userns-aka-rootless/README.md):
+  source of rootless node caveats and feature-gate/cgroup assumptions.
+- [kind node entrypoint](https://github.com/kubernetes-sigs/kind/blob/main/images/base/files/usr/local/bin/entrypoint):
+  compare actual required controllers/cgroup isolation, not just CLI docs.
+- [K3s airgap](https://docs.k3s.io/installation/airgap): stock version-specific
+  archive, default route via dummy interface allowed; initial acquisition distinct
+  from runtime networking.

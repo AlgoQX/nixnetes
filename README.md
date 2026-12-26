@@ -1,65 +1,59 @@
-# Nixnetes — local outer RootlessKit experiment
+# Nixnetes (experimental stock outer RootlessKit candidate)
 
 Version-pinned local Kubernetes without a VM or separately installed container
-engine. Nixnetes uses unprivileged single-node k3s and its embedded containerd,
-with isolated rootless namespaces, delegated user cgroups, private cluster data,
-and explicit localhost access.
+engine. The stock outer backend runs K3s's embedded containerd within
+RootlessKit user, network, PID, cgroup, UTS, IPC and private mount namespaces.
+Network mode is deliberately none; an internal veth/dummy route supports the
+local Kubernetes network without an external network interface.
 
-**Local outer-RootlessKit design skeleton; startup intentionally disabled.** The direct K3s prototype remains in draft PR #2. Do not run this variant until the exact stock K3s invocation and host-safety assumptions are independently reviewed. Go tests
-cover lifecycle primitives, not Kubernetes behavior. Use trusted workloads only.
+**Prototype, not merge-ready.** Duet verified stock K3s 1.36.7 / RootlessKit
+2.3.6 on a disposable host with administrator-delegated cpuset, using the
+outer pattern and no host IP forwarding. This candidate pins different k3s
+versions; exact builds and boots are outstanding. The tested NixOS laptop
+does not delegate cpuset, so actual Kubernetes startup there is unsupported.
 
-## Intended quick start
+## Intended quick start (unverified on pinned versions)
 
-On x86-64 Linux with Nix flakes, pure cgroup v2, existing delegated systemd user
-manager (cpu, memory, pids, cpuset), user namespaces, subordinate UID/GID mappings and host mapping helpers:
+Requires x86-64 Linux, existing Nix flakes, systemd user manager with
+cpu/memory/pids/cpuset delegation, unprivileged user namespaces and subordinate
+UID/GID mappings, existing root-owned mapping helpers, overlayfs support.
+No global config changes or admin setup performed by Nixnetes.
 
-    nix run .#v1-35 -- up
+    nix run .#v1-36 -- doctor
+    nix run .#v1-36 -- up
     curl http://127.0.0.1:18080/
 
-Expected successful response: Hello from Nixnetes!
+Expected Hello from Nixnetes! on a successful run. Profiles pinned to stock
+k3s v1.35.10+k3s1 / v1.36.6+k3s1. Full version-specific official K3s airgap
+archive and bundled local demo OCI archive are linked from the immutable Nix
+store into the private agent image dir; runtime network intentionally none.
+Initial Nix dependency/image download still requires connectivity or an
+offline prepopulated closure. No runtime internet needed is a design goal;
+actual import and startup on both pins need verification.
 
-Default k3s v1.35.10+k3s1; alternate v1.36.6+k3s1. Both pinned in flake.lock.
-A small patch forces the embedded rootless port manager to bind IPv4 loopback.
-An uncached patched k3s build can take considerable RAM, time and disk; reviewed
-binary-cache distribution is future work. Nix itself must already be installed.
-No VM, KVM, Docker or Podman engine is required.
+    nix run .#v1-36 -- status
+    nix run .#v1-36 -- kubectl -- get pods -A
+    nix run .#v1-36 -- down
+    nix run .#v1-36 -- down --purge
 
-    nix run .#v1-35 -- doctor
-    nix run .#v1-35 -- status
-    nix run .#v1-35 -- kubectl -- get pods -A
-    nix run .#v1-35 -- down
-    nix run .#v1-35 -- down --purge
-    nix run .#v1-36 -- up --name newer --api-port 16444 --demo-port 18081
+Default server unit limit 2 GiB and two CPU equivalents includes RootlessKit,
+K3s/containerd and port driver. Upstream documents two cores/2 GiB minimum.
+1–1.5 GiB caps only explicit experimental benchmark mode. No 4 GiB-host
+support claim. Rootless shares kernel; trusted workloads only. Network policy
+and local storage controllers are disabled; there is no external interface,
+but this is not a hostile-workload or production tenant security boundary.
 
-Use nix build .#v1-35 and keep the result symlink while a cluster runs to
-retain its closure through garbage collection.
-
-## Host requirements and safety
-
-K3s rootless remains experimental. Host IPv4 forwarding must already be
-enabled; Nixnetes never changes sysctls, subordinate ID files, global cgroups,
-system services, firewall rules, or default kubeconfig. Missing prerequisites
-fail before cluster-state creation. A tiny ephemeral user service checks actual delegated controllers; no lingering is enabled. On the tested NixOS laptop the parent kernel offered cpuset, but the user systemd service did not delegate it, so this host is currently unsupported. Nixnetes reports this rather than changing system-wide delegation.
-
-Default 2 GiB and two CPU equivalents for server cgroup; port-forward unit
-limited to 128 MiB and 25% of one CPU. Upstream K3s documents 2 GiB, two cores
-as server minimum. Explicit experimental-low-memory allows 1–1.5 GiB solely
-for benchmarks; 4 GiB total-host compatibility is not confirmed.
-
-Native containerd snapshotter avoids FUSE but can cost extra disk/time.
-Rootless shares the kernel: it is not a hostile-workload security boundary.
-See [threat model](docs/THREAT_MODEL.md).
-
-Private XDG state contains data, logs and certificate kubeconfig. Both API and
-demo use selected loopback ports; kernel listener checks reject unexpected
-addresses. Bundled Nix-built OCI greeting archive is imported by k3s; private
-ClusterIP and explicit loopback port-forward expose Hello World. K3s core
-image pulls may still need network. ServiceLB is disabled.
-
-Shutdown stops only recorded identity-checked user units. Force explicitly
-kills these units; purge removes managed data after stop. Subordinate-owned
-files may resist ordinary deletion: report failure and retain state, no sudo
-or global killall.
+Selected host loopback API and Hello ports map to child 6443 and 30080 via
+RootlessKit builtin port driver; no wildcard direct rootless K3s bind. The
+inner script checks distinct actual service-parent namespace IDs, private root
+propagation, private tmpfs copy-ups and initial lo-only network/no route before
+any mounting, network changes or namespace-local sysctl. Config/data/logs/
+kubelet state private; no host sysctl or global mounts adjusted. Private
+kubeconfig YAML is strictly parsed and rewritten to the selected loopback
+forward. Owned service identity/cgroup/ports are checked before teardown;
+purge requires matching private state marker, device/inode, subordinate
+map digest, no symlink or mount and a bounded matching user namespace cleanup.
+Retains ownership metadata if incomplete.
 
 ## Development
 
@@ -67,8 +61,8 @@ or global killall.
     go vet ./...
     nix flake check --no-build
 
-[Benchmark protocol](BENCHMARKS.md) · [ADR](docs/ADR-0001-rootless.md) ·
-[Contributing](CONTRIBUTING.md) · [Governance](GOVERNANCE.md) ·
-[Security](SECURITY.md) · [Release policy](RELEASING.md)
-
+[Architecture experiment](docs/ADR-0002-outer-rootlesskit-experiment.md),
+[benchmark protocol](BENCHMARKS.md),
+[threat model](docs/THREAT_MODEL.md), [contributing](CONTRIBUTING.md),
+[governance](GOVERNANCE.md), [security](SECURITY.md), [releasing](RELEASING.md).
 Licensed [Apache-2.0](LICENSE).
