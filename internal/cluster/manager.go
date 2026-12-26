@@ -1,0 +1,219 @@
+//go:build linux
+
+package cluster
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+type unitInfo struct {
+	Load, Active, Description, Invocation, CGroup string
+}
+
+func parseUnitInfo(raw string) unitInfo {
+	m := map[string]string{}
+	for _, line := range strings.Split(raw, "\n") {
+		k, v, ok := strings.Cut(line, "=")
+		if ok {
+			m[k] = v
+		}
+	}
+	return unitInfo{m["LoadState"], m["ActiveState"], m["Description"], strings.ReplaceAll(m["InvocationID"], "-", ""), m["ControlGroup"]}
+}
+func (u unitInfo) running() bool {
+	return u.Active == "active" || u.Active == "activating" || u.Active == "deactivating" || u.Active == "reloading"
+}
+func verifyOwned(u unitInfo, description, expected string) error {
+	if u.Load == "not-found" || u.Load == "" {
+		if u.running() {
+			return errors.New("active unit has no load identity")
+		}
+		return nil
+	}
+	if u.Description != description {
+		return errors.New("refusing mismatched user unit identity")
+	}
+	if u.running() && (!validToken.MatchString(u.Invocation) || (expected != "" && u.Invocation != expected)) {
+		return errors.New("refusing mismatched invocation identity")
+	}
+	return nil
+}
+
+type manager struct{ ctl, run, probe string }
+
+func managerFromEnv() (manager, error) {
+	m := manager{os.Getenv("NIXNETES_SYSTEMCTL"), os.Getenv("NIXNETES_SYSTEMD_RUN"), os.Getenv("NIXNETES_DELEGATION_PROBE")}
+	for _, p := range []string{m.ctl, m.run, m.probe} {
+		if !filepath.IsAbs(p) || syscall.Access(p, 1) != nil {
+			return m, errors.New("systemd tools missing; use the Nix flake package")
+		}
+	}
+	return m, nil
+}
+func systemdEnv() []string {
+	// The local user bus is intentionally the only managed system scope.
+	env := []string{"HOME=" + os.Getenv("HOME"), "PATH=" + os.Getenv("PATH"), "LANG=C.UTF-8"}
+	for _, k := range []string{"XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "USER", "LOGNAME"} {
+		if v := os.Getenv(k); v != "" {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
+}
+func (m manager) call(timeout time.Duration, p string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, p, args...)
+	cmd.Env = systemdEnv()
+	b, e := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return string(b), ctx.Err()
+	}
+	return string(b), e
+}
+func (m manager) show(name string) (unitInfo, error) {
+	out, e := m.call(5*time.Second, m.ctl, "--user", "show", "--property=LoadState,ActiveState,Description,InvocationID,ControlGroup", "--", name)
+	u := parseUnitInfo(out)
+	if u.Load == "not-found" {
+		return u, nil
+	}
+	if e != nil {
+		return u, fmt.Errorf("cannot inspect user unit: %w", e)
+	}
+	if u.Load == "" || u.Active == "" {
+		return u, errors.New("could not determine user unit state")
+	}
+	return u, nil
+}
+func (m manager) ensureBus() error {
+	if _, e := m.call(5*time.Second, m.ctl, "--user", "show", "--property=Version"); e != nil {
+		return errors.New("systemd user manager inaccessible; no global changes made")
+	}
+	if _, e := m.call(10*time.Second, m.run, "--user", "--scope", "--quiet", "--property=Delegate=yes", "--", m.probe); e != nil {
+		return errors.New("user cgroup delegation probe failed; no cluster created")
+	}
+	return nil
+}
+func (m manager) launch(l *location, s *State, demo bool, argv []string, hostPath string) (string, error) {
+	name, expected := s.serverUnit(), s.ServerInvocation
+	if demo {
+		name, expected = s.demoUnit(), s.DemoInvocation
+	}
+	u, e := m.show(name)
+	if e != nil {
+		return "", e
+	}
+	if e = verifyOwned(u, s.description(demo), expected); e != nil {
+		return "", e
+	}
+	if u.running() {
+		return u.Invocation, nil
+	}
+	// Random, persisted unit name; never attach a workload to an existing unrelated unit.
+	log := l.path("server.log")
+	if demo {
+		log = l.path("demo.log")
+	}
+	// Create private regular log before passing to the user-systemd manager.
+	if e = writePrivate(log, nil); e != nil {
+		return "", e
+	}
+	memory, quota := s.Memory, s.Cores*100
+	if demo {
+		memory = 128
+		quota = 25
+	}
+	args := []string{"--user", "--quiet", "--collect", "--unit=" + name, "--description=" + s.description(demo),
+		"--property=Type=exec", "--property=KillMode=control-group", "--property=TimeoutStopSec=45s", "--property=Restart=no",
+		"--property=UMask=0077", "--property=StandardOutput=append:" + log, "--property=StandardError=append:" + log,
+		"--property=MemoryMax=" + strconv.Itoa(memory) + "M", "--property=CPUQuota=" + strconv.Itoa(quota) + "%",
+		"--setenv=PATH=" + hostPath, "--setenv=KUBECONFIG=/dev/null", "--setenv=K3S_ROOTLESS_DISABLE_HOST_LOOPBACK=true"}
+	if !demo {
+		args = append(args, "--property=Delegate=yes")
+	}
+	args = append(args, "--")
+	args = append(args, argv...)
+	if _, e = m.call(15*time.Second, m.run, args...); e != nil {
+		return "", fmt.Errorf("failed to start owned user unit: %w; see %s", e, log)
+	}
+	u, e = m.show(name)
+	if e != nil {
+		return "", e
+	}
+	if e = verifyOwned(u, s.description(demo), ""); e != nil {
+		return "", e
+	}
+	if !u.running() || !validToken.MatchString(u.Invocation) {
+		return "", fmt.Errorf("owned unit exited during launch; see %s", log)
+	}
+	return u.Invocation, nil
+}
+func (m manager) stopped(s *State, demo, force bool, timeout time.Duration) error {
+	name, expected := s.serverUnit(), s.ServerInvocation
+	if demo {
+		name, expected = s.demoUnit(), s.DemoInvocation
+	}
+	u, e := m.show(name)
+	if e != nil {
+		return e
+	}
+	if e = verifyOwned(u, s.description(demo), expected); e != nil {
+		return e
+	}
+	if !u.running() {
+		return cgroupEmpty(u.CGroup)
+	}
+	group := u.CGroup
+	if force {
+		if _, e = m.call(5*time.Second, m.ctl, "--user", "kill", "--kill-whom=all", "--signal=SIGKILL", "--", name); e != nil {
+			return e
+		}
+	}
+	if _, e = m.call(timeout, m.ctl, "--user", "stop", "--", name); e != nil {
+		after, err := m.show(name)
+		if err != nil || after.running() {
+			return fmt.Errorf("user unit stop unconfirmed: %w", e)
+		}
+	}
+	u, e = m.show(name)
+	if e != nil {
+		return e
+	}
+	if u.running() {
+		return errors.New("unit still running; state retained")
+	}
+	if e = verifyOwned(u, s.description(demo), expected); e != nil {
+		return e
+	}
+	return cgroupEmpty(group)
+}
+func cgroupEmpty(path string) error {
+	if path == "" {
+		return nil
+	}
+	if !strings.HasPrefix(path, "/user.slice/") || filepath.Clean(path) != path {
+		return errors.New("unexpected user cgroup path; state retained")
+	}
+	b, e := os.ReadFile(filepath.Join("/sys/fs/cgroup", path, "cgroup.events"))
+	if errors.Is(e, os.ErrNotExist) {
+		return nil
+	}
+	if e != nil {
+		return e
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if line == "populated 0" {
+			return nil
+		}
+	}
+	return errors.New("owned cgroup not empty; state retained")
+}

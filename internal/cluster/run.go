@@ -1,0 +1,627 @@
+//go:build linux
+
+package cluster
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const help = `Nixnetes — reproducible local rootless Kubernetes
+Usage: nixnetes <command> [flags]
+  up          start selected rootless single-node cluster and Hello World
+  status      report Kubernetes/demo readiness
+  down        stop only the owned user units; retained data by default
+  kubeconfig  print private cluster kubeconfig path (not contents)
+  kubectl     run pinned client against this cluster
+  doctor      check rootless prerequisites without changing system settings
+All commands accept --name (default: default) and --state-dir.
+up accepts --api-port 16443 --demo-port 18080 --memory 2048 --cores 2
+           --timeout 300s; --experimental-low-memory permits 1024–2047 MiB only for benchmarks.
+down accepts --timeout 60s --force (abrupt owned unit kill) --purge (delete managed data).
+`
+
+type options struct {
+	root, name               string
+	api, demo, memory, cores int
+	timeout                  time.Duration
+	lowMemory, force, purge  bool
+}
+type runtimeConfig struct{ client, version, image, manifest string }
+
+func parse(cmd string, args []string, errout io.Writer) (options, []string, error) {
+	var o options
+	f := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	f.SetOutput(errout)
+	f.StringVar(&o.name, "name", "default", "cluster name")
+	f.StringVar(&o.root, "state-dir", "", "private absolute state directory")
+	if cmd == "up" {
+		f.IntVar(&o.api, "api-port", 16443, "loopback API port")
+		f.IntVar(&o.demo, "demo-port", 18080, "loopback demo port")
+		f.IntVar(&o.memory, "memory", 2048, "cluster cgroup RAM limit MiB")
+		f.IntVar(&o.cores, "cores", 2, "cluster CPU quota in cores")
+		f.DurationVar(&o.timeout, "timeout", 300*time.Second, "readiness timeout")
+		f.BoolVar(&o.lowMemory, "experimental-low-memory", false, "unsupported experiments only")
+	}
+	if cmd == "down" {
+		f.DurationVar(&o.timeout, "timeout", 60*time.Second, "stop timeout")
+		f.BoolVar(&o.force, "force", false, "kill only recorded unit")
+		f.BoolVar(&o.purge, "purge", false, "remove cluster-managed data")
+	}
+	if e := f.Parse(args); e != nil {
+		return o, nil, e
+	}
+	if !validName.MatchString(o.name) {
+		return o, nil, errors.New("invalid cluster name")
+	}
+	if cmd != "kubectl" && len(f.Args()) != 0 {
+		return o, nil, errors.New("unexpected positional arguments")
+	}
+	var e error
+	o.root, e = rootPath(o.root)
+	if e != nil {
+		return o, nil, e
+	}
+	if strings.ContainsAny(o.root, "\r\n\x00") {
+		return o, nil, errors.New("invalid state path")
+	}
+	if cmd == "up" && (!validPort(o.api) || !validPort(o.demo) || o.api == o.demo || o.memory < 1024 || o.memory > 16384 || (!o.lowMemory && o.memory < 2048) || o.cores < 2 || o.cores > 16 || o.timeout < time.Second || o.timeout > 30*time.Minute) {
+		return o, nil, errors.New("invalid ports, memory, cores or timeout")
+	}
+	if cmd == "down" && (o.timeout < time.Second || o.timeout > 10*time.Minute) {
+		return o, nil, errors.New("invalid shutdown timeout")
+	}
+	return o, f.Args(), nil
+}
+func pinned() (runtimeConfig, error) {
+	r := runtimeConfig{os.Getenv("NIXNETES_K3S"), os.Getenv("NIXNETES_RUNTIME"), os.Getenv("NIXNETES_HELLO_IMAGE"), os.Getenv("NIXNETES_MANIFEST")}
+	if !filepath.IsAbs(r.client) || syscall.Access(r.client, 1) != nil || r.version == "" {
+		return r, errors.New("pinned runtime missing; run Nix flake package")
+	}
+	for _, p := range []string{r.image, r.manifest} {
+		if !filepath.IsAbs(p) || syscall.Access(p, 4) != nil {
+			return r, errors.New("pinned demo artifact missing")
+		}
+	}
+	return r, nil
+}
+func mappings(path, name, uid string) bool {
+	b, e := os.ReadFile(path)
+	if e != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		p := strings.Split(line, ":")
+		if len(p) == 3 && (p[0] == name || p[0] == uid) {
+			n, e := strconv.ParseUint(p[2], 10, 64)
+			if e == nil && n >= 65536 {
+				return true
+			}
+		}
+	}
+	return false
+}
+func helperPath() (string, error) {
+	dirs := []string{}
+	for _, name := range []string{"newuidmap", "newgidmap"} {
+		p, e := exec.LookPath(name)
+		if e != nil {
+			return "", fmt.Errorf("host mapping helper %s missing", name)
+		}
+		st, e := os.Stat(p)
+		if e != nil || !st.Mode().IsRegular() || st.Mode()&os.ModeSetuid == 0 || st.Sys().(*syscall.Stat_t).Uid != 0 {
+			return "", fmt.Errorf("host %s not installed as root-owned setuid helper", name)
+		}
+		dirs = append(dirs, filepath.Dir(p))
+	}
+	return strings.Join(append(dirs, "/run/wrappers/bin", "/usr/bin", "/bin", "/run/current-system/sw/bin"), ":"), nil
+}
+func availableRAMMiB() int {
+	b, e := os.ReadFile("/proc/meminfo")
+	if e != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, "MemAvailable:") {
+			f := strings.Fields(line)
+			if len(f) >= 2 {
+				n, _ := strconv.Atoi(f[1])
+				return n / 1024
+			}
+		}
+	}
+	return 0
+}
+func preflight(m manager, memory int) (string, error) {
+	if os.Geteuid() == 0 {
+		return "", errors.New("refusing root; only rootless Linux is supported")
+	}
+	var fs syscall.Statfs_t
+	if e := syscall.Statfs("/sys/fs/cgroup", &fs); e != nil || uint64(fs.Type) != 0x63677270 {
+		return "", errors.New("pure cgroup v2 required")
+	}
+	b, e := os.ReadFile("/sys/fs/cgroup/cgroup.controllers")
+	if e != nil {
+		return "", e
+	}
+	fields := map[string]bool{}
+	for _, f := range strings.Fields(string(b)) {
+		fields[f] = true
+	}
+	for _, f := range []string{"cpu", "memory", "pids"} {
+		if !fields[f] {
+			return "", fmt.Errorf("cgroup controller %s unavailable", f)
+		}
+	}
+	u, e := user.Current()
+	if e != nil {
+		return "", e
+	}
+	if !mappings("/etc/subuid", u.Username, u.Uid) || !mappings("/etc/subgid", u.Username, u.Uid) {
+		return "", errors.New("existing subordinate UID/GID mapping of at least 65536 required; no host modifications made")
+	}
+	path, e := helperPath()
+	if e != nil {
+		return "", e
+	}
+	b, e = os.ReadFile("/proc/sys/net/ipv4/ip_forward")
+	if e != nil || strings.TrimSpace(string(b)) != "1" {
+		return "", errors.New("upstream rootless k3s requires existing IPv4 forwarding; no sysctl changed")
+	}
+	if b, e = os.ReadFile("/proc/sys/kernel/unprivileged_userns_clone"); e == nil && strings.TrimSpace(string(b)) != "1" {
+		return "", errors.New("unprivileged user namespaces disabled")
+	}
+	if n := availableRAMMiB(); n < memory+512 {
+		return "", fmt.Errorf("available RAM %d MiB insufficient for %d MiB cluster plus host margin", n, memory)
+	}
+	if e = m.ensureBus(); e != nil {
+		return "", e
+	}
+	return path, nil
+}
+
+// Inspect host kernel listening sockets. An unexpected external listener on a
+// selected port is a hard failure, not proof of rootless isolation.
+func parseListeners(raw string, port int) (bool, error) {
+	want := fmt.Sprintf("%04X", port)
+	found := false
+	for _, line := range strings.Split(raw, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 4 || f[3] != "0A" {
+			continue
+		}
+		addr, p, ok := strings.Cut(f[1], ":")
+		if !ok || p != want {
+			continue
+		}
+		if addr != "0100007F" && addr != "00000000000000000000000001000000" {
+			return false, fmt.Errorf("non-loopback listener on selected port %d", port)
+		}
+		found = true
+	}
+	return found, nil
+}
+func loopbackState(port int) (bool, error) {
+	found := false
+	for _, path := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		b, e := os.ReadFile(path)
+		if e != nil {
+			return false, e
+		}
+		yes, e := parseListeners(string(b), port)
+		if e != nil {
+			return false, e
+		}
+		found = found || yes
+	}
+	return found, nil
+}
+func checkFreePorts(a, b int) error {
+	var ls []net.Listener
+	defer func() {
+		for _, l := range ls {
+			l.Close()
+		}
+	}()
+	for _, p := range []int{a, b} {
+		if found, e := loopbackState(p); e != nil {
+			return e
+		} else if found {
+			return fmt.Errorf("selected port %d already listening", p)
+		}
+		l, e := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(p)))
+		if e != nil {
+			return fmt.Errorf("loopback port %d unavailable: %w", p, e)
+		}
+		ls = append(ls, l)
+	}
+	return nil
+}
+func Run(args []string, out, errout io.Writer) error {
+	syscall.Umask(0077)
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+		fmt.Fprint(out, help)
+		return nil
+	}
+	cmd := args[0]
+	switch cmd {
+	case "up", "status", "down", "kubeconfig", "kubectl", "doctor":
+	default:
+		return fmt.Errorf("unknown command %q", cmd)
+	}
+	o, rest, e := parse(cmd, args[1:], errout)
+	if errors.Is(e, flag.ErrHelp) {
+		return nil
+	}
+	if e != nil {
+		return e
+	}
+	if os.Geteuid() == 0 {
+		return errors.New("refusing root; only rootless Linux is supported")
+	}
+	m, e := managerFromEnv()
+	if e != nil {
+		return e
+	}
+	if cmd == "doctor" {
+		r, e := pinned()
+		if e != nil {
+			return e
+		}
+		_, e = preflight(m, 2048)
+		if e != nil {
+			return e
+		}
+		fmt.Fprintf(out, "rootless prerequisites present; runtime %s; full cluster boot not tested by doctor\n", r.version)
+		return nil
+	}
+	var r runtimeConfig
+	var hostPath string
+	if cmd == "up" {
+		r, e = pinned()
+		if e != nil {
+			return e
+		}
+		hostPath, e = preflight(m, o.memory)
+		if e != nil {
+			return e
+		}
+		if _, e = os.Lstat(filepath.Join(o.root, o.name, "state.json")); errors.Is(e, os.ErrNotExist) {
+			if e = checkFreePorts(o.api, o.demo); e != nil {
+				return e
+			}
+		}
+	}
+	l, e := openLocation(o.root, o.name, cmd == "up")
+	if errors.Is(e, os.ErrNotExist) && cmd == "status" {
+		fmt.Fprintln(out, "not created")
+		return nil
+	}
+	if e != nil {
+		return e
+	}
+	defer l.close()
+	if cmd == "up" {
+		return up(m, l, o, r, hostPath, out)
+	}
+	s, e := l.read()
+	if e != nil {
+		return e
+	}
+	if cmd == "down" {
+		return down(m, l, s, o, out)
+	}
+	u, e := m.show(s.serverUnit())
+	if e != nil {
+		return e
+	}
+	if e = verifyOwned(u, s.description(false), s.ServerInvocation); e != nil {
+		return e
+	}
+	if cmd == "status" {
+		if !u.running() {
+			fmt.Fprintf(out, "%s: stopped (%s)\n", s.Name, s.Runtime)
+			return nil
+		}
+		du, e := m.show(s.demoUnit())
+		if e != nil {
+			return e
+		}
+		if e = verifyOwned(du, s.description(true), s.DemoInvocation); e != nil {
+			return e
+		}
+		apiLoop, e := loopbackState(s.APIPort)
+		if e != nil {
+			return e
+		}
+		demoLoop, e := loopbackState(s.DemoPort)
+		if e != nil {
+			return e
+		}
+		if du.running() && apiLoop && demoLoop && apiReady(l, s) && demoOK(s.DemoPort) {
+			fmt.Fprintf(out, "%s: ready (%s); hello http://127.0.0.1:%d/\n", s.Name, s.Runtime, s.DemoPort)
+			return nil
+		}
+		return fmt.Errorf("%s: running but not ready; see %s", s.Name, l.path("server.log"))
+	}
+	if !u.running() {
+		return errors.New("cluster stopped")
+	}
+	if e = l.exportKubeconfig(s); e != nil {
+		return errors.New("cluster kubeconfig unavailable")
+	}
+	if cmd == "kubeconfig" {
+		fmt.Fprintln(out, l.path("kubeconfig.json"))
+		return nil
+	}
+	if e = validateKubectlArgs(rest); e != nil {
+		return e
+	}
+	c := exec.Command(s.Client, l.clientArgs(s, rest...)...)
+	c.Env = clientEnvironment()
+	c.Stdin = os.Stdin
+	c.Stdout = out
+	c.Stderr = errout
+	return c.Run()
+}
+func copyPrivate(dst, src string) error {
+	input, e := os.Open(src)
+	if e != nil {
+		return e
+	}
+	defer input.Close()
+	f, e := os.CreateTemp(filepath.Dir(dst), ".nixnetes-image-")
+	if e != nil {
+		return e
+	}
+	defer os.Remove(f.Name())
+	_, e = io.Copy(f, input)
+	if e == nil {
+		e = f.Sync()
+	}
+	ce := f.Close()
+	if e == nil {
+		e = ce
+	}
+	if e != nil {
+		return e
+	}
+	return os.Rename(f.Name(), dst)
+}
+func prepare(l *location, r runtimeConfig) error {
+	if e := secureDir(l.path("data"), true); e != nil {
+		return e
+	}
+	for _, d := range []string{"data/agent", "data/agent/images", "data/server", "data/server/manifests"} {
+		p := l.path(d)
+		if e := os.Mkdir(p, 0700); e != nil && !errors.Is(e, os.ErrExist) {
+			return e
+		}
+		st, e := os.Lstat(p)
+		if e != nil {
+			return e
+		}
+		if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 || st.Mode().Perm()&0022 != 0 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
+			return fmt.Errorf("unsafe managed data subdirectory %s", d)
+		}
+	}
+	if e := writePrivate(l.path("config.yaml"), []byte("{}\n")); e != nil {
+		return e
+	}
+	if e := copyPrivate(l.path("data/agent/images/hello.tar.gz"), r.image); e != nil {
+		return e
+	}
+	return copyPrivate(l.path("data/server/manifests/nixnetes-demo.yaml"), r.manifest)
+}
+func serverArgs(l *location, s *State) []string {
+	return []string{s.Client, "server", "--rootless", "--config", l.path("config.yaml"), "--data-dir", l.path("data"), "--write-kubeconfig", l.path("guest-kubeconfig.json"), "--write-kubeconfig-mode", "0600", "--https-listen-port", strconv.Itoa(s.APIPort), "--tls-san", "127.0.0.1", "--node-name", "nn-" + s.Token[:12], "--disable", "traefik", "--disable", "servicelb", "--disable", "metrics-server", "--snapshotter", "native"}
+}
+func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out io.Writer) error {
+	s, e := l.read()
+	if errors.Is(e, os.ErrNotExist) {
+		entries, e := os.ReadDir(l.dir)
+		if e != nil {
+			return e
+		}
+		if len(entries) != 0 {
+			return errors.New("refusing unmanaged existing cluster directory")
+		}
+		b := make([]byte, 16)
+		if _, e = rand.Read(b); e != nil {
+			return e
+		}
+		s = &State{Schema: schema, Name: o.name, Runtime: r.version, Client: r.client, APIPort: o.api, DemoPort: o.demo, Memory: o.memory, Cores: o.cores, Token: hex.EncodeToString(b)}
+		if e = l.save(s); e != nil {
+			return e
+		}
+	} else if e != nil {
+		return e
+	}
+	if s.Client != r.client || s.Runtime != r.version || s.APIPort != o.api || s.DemoPort != o.demo || s.Memory != o.memory || s.Cores != o.cores {
+		return errors.New("reuse same profile/resources or choose a new name")
+	}
+	u, e := m.show(s.serverUnit())
+	if e != nil {
+		return e
+	}
+	if e = verifyOwned(u, s.description(false), s.ServerInvocation); e != nil {
+		return e
+	}
+	if !u.running() {
+		if e = m.stopped(s, true, false, 60*time.Second); e != nil {
+			return e
+		}
+		if e = checkFreePorts(s.APIPort, s.DemoPort); e != nil {
+			return e
+		}
+		s.ServerInvocation = ""
+		s.DemoInvocation = ""
+		if e = l.save(s); e != nil {
+			return e
+		}
+		if e = prepare(l, r); e != nil {
+			return e
+		}
+		for _, p := range []string{l.path("guest-kubeconfig.json"), l.path("kubeconfig.json")} {
+			if e = os.Remove(p); e != nil && !errors.Is(e, os.ErrNotExist) {
+				return e
+			}
+		}
+		s.ServerInvocation, e = m.launch(l, s, false, serverArgs(l, s), hostPath)
+		if e != nil {
+			return e
+		}
+		if e = l.save(s); e != nil {
+			return e
+		}
+	}
+	deadline := time.Now().Add(o.timeout)
+	for time.Now().Before(deadline) {
+		u, e = m.show(s.serverUnit())
+		if e != nil {
+			return e
+		}
+		if e = verifyOwned(u, s.description(false), s.ServerInvocation); e != nil {
+			return e
+		}
+		if !u.running() {
+			return fmt.Errorf("rootless server exited; see %s", l.path("server.log"))
+		}
+		apiLoop, err := loopbackState(s.APIPort)
+		if err != nil {
+			_ = m.stopped(s, true, false, 60*time.Second)
+			_ = m.stopped(s, false, false, 60*time.Second)
+			return fmt.Errorf("unsafe API listener; requested scoped shutdown: %w", err)
+		}
+		if apiLoop && apiReady(l, s) {
+			du, e := m.show(s.demoUnit())
+			if e != nil {
+				return e
+			}
+			if e = verifyOwned(du, s.description(true), s.DemoInvocation); e != nil {
+				return e
+			}
+			if !du.running() {
+				s.DemoInvocation = ""
+				if e = l.save(s); e != nil {
+					return e
+				}
+				args := []string{s.Client, "kubectl", "--kubeconfig", l.path("kubeconfig.json"), "-n", "nixnetes-demo", "port-forward", "--address", "127.0.0.1", "service/nixnetes-hello", strconv.Itoa(s.DemoPort) + ":8080"}
+				s.DemoInvocation, e = m.launch(l, s, true, args, hostPath)
+				if e != nil {
+					return e
+				}
+				if e = l.save(s); e != nil {
+					return e
+				}
+			}
+			demoLoop, err := loopbackState(s.DemoPort)
+			if err != nil {
+				_ = m.stopped(s, true, false, 60*time.Second)
+				_ = m.stopped(s, false, false, 60*time.Second)
+				return fmt.Errorf("unsafe demo listener; requested scoped shutdown: %w", err)
+			}
+			if demoLoop && demoOK(s.DemoPort) {
+				fmt.Fprintf(out, "ready: %s\napi: https://127.0.0.1:%d\nhello: http://127.0.0.1:%d/\nkubeconfig: %s\n", s.Name, s.APIPort, s.DemoPort, l.path("kubeconfig.json"))
+				return nil
+			}
+		}
+		time.Sleep(time.Second)
+	}
+	return fmt.Errorf("readiness timed out; see %s; use down to stop owned units", l.path("server.log"))
+}
+func clientEnvironment() []string {
+	return []string{"PATH=/nonexistent", "HOME=" + os.Getenv("HOME"), "LANG=C.UTF-8", "KUBECONFIG=/dev/null"}
+}
+func runClient(ctx context.Context, l *location, s *State, args ...string) error {
+	c := exec.CommandContext(ctx, s.Client, l.clientArgs(s, args...)...)
+	c.Env = clientEnvironment()
+	c.Stdout = io.Discard
+	c.Stderr = io.Discard
+	return c.Run()
+}
+func apiReady(l *location, s *State) bool {
+	if l.exportKubeconfig(s) != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return runClient(ctx, l, s, "get", "--raw=/readyz") == nil && runClient(ctx, l, s, "wait", "--for=condition=Ready", "nodes", "--all", "--timeout=2s") == nil && runClient(ctx, l, s, "rollout", "status", "deployment/nixnetes-hello", "-n", "nixnetes-demo", "--timeout=2s") == nil
+}
+func demoOK(port int) bool {
+	c := http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	defer c.CloseIdleConnections()
+	resp, e := c.Get("http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(port)) + "/")
+	if e != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	b, e := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	return e == nil && resp.StatusCode == 200 && string(b) == "Hello from Nixnetes!\n"
+}
+func down(m manager, l *location, s *State, o options, out io.Writer) error {
+	if e := m.stopped(s, true, o.force, o.timeout); e != nil {
+		return e
+	}
+	if e := m.stopped(s, false, o.force, o.timeout); e != nil {
+		return e
+	}
+	s.ServerInvocation = ""
+	s.DemoInvocation = ""
+	if e := l.save(s); e != nil {
+		return e
+	}
+	for _, p := range []string{l.path("guest-kubeconfig.json"), l.path("kubeconfig.json")} {
+		if e := os.Remove(p); e != nil && !errors.Is(e, os.ErrNotExist) {
+			return e
+		}
+	}
+	if o.purge {
+		if e := secureDir(l.dir, false); e != nil {
+			return e
+		}
+		// Keep state metadata intact until the user-owned data tree has been removed.
+		if e := os.RemoveAll(l.path("data")); e != nil {
+			return fmt.Errorf("stopped, but some userns-owned data could not be removed; private state retained: %w", e)
+		}
+		for _, name := range []string{"config.yaml", "server.log", "demo.log"} {
+			if e := os.Remove(l.path(name)); e != nil && !errors.Is(e, os.ErrNotExist) {
+				return e
+			}
+		}
+		entries, e := os.ReadDir(l.dir)
+		if e != nil {
+			return e
+		}
+		for _, entry := range entries {
+			if entry.Name() != "state.json" {
+				return errors.New("unknown state entry; refusing deletion")
+			}
+		}
+		if e = os.Remove(l.path("state.json")); e != nil {
+			return e
+		}
+		if e = os.Remove(l.dir); e != nil {
+			return e
+		}
+		fmt.Fprintf(out, "stopped and purged %s\n", s.Name)
+	} else {
+		fmt.Fprintf(out, "stopped %s; private data retained\n", s.Name)
+	}
+	return nil
+}

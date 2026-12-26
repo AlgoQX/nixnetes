@@ -1,0 +1,188 @@
+//go:build linux
+
+package cluster
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"syscall"
+)
+
+const schema = 2
+
+var validName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
+
+type State struct {
+	Schema           int    `json:"schema"`
+	Name             string `json:"name"`
+	Runtime          string `json:"runtime"`
+	Client           string `json:"client"`
+	APIPort          int    `json:"api_port"`
+	DemoPort         int    `json:"demo_port"`
+	Memory           int    `json:"memory_mib"`
+	Cores            int    `json:"cores"`
+	Token            string `json:"token"`
+	ServerInvocation string `json:"server_invocation"`
+	DemoInvocation   string `json:"demo_invocation"`
+}
+
+var validToken = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+func (s *State) serverUnit() string { return "nixnetes-" + s.Token + "-server.service" }
+func (s *State) demoUnit() string   { return "nixnetes-" + s.Token + "-demo.service" }
+func (s *State) description(demo bool) string {
+	if demo {
+		return "Nixnetes managed demo " + s.Token
+	}
+	return "Nixnetes managed server " + s.Token
+}
+
+type location struct {
+	root, dir, name string
+	lock            *os.File
+}
+
+func rootPath(explicit string) (string, error) {
+	if explicit != "" {
+		if !filepath.IsAbs(explicit) {
+			return "", errors.New("--state-dir must be absolute")
+		}
+		return filepath.Clean(explicit), nil
+	}
+	root := os.Getenv("XDG_STATE_HOME")
+	if root == "" {
+		h, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		root = filepath.Join(h, ".local", "state")
+	}
+	if !filepath.IsAbs(root) {
+		return "", errors.New("XDG_STATE_HOME must be absolute")
+	}
+	return filepath.Join(root, "nixnetes"), nil
+}
+
+func secureDir(path string, create bool) error {
+	if create {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			return err
+		}
+	}
+	st, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 || st.Mode().Perm() != 0700 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
+		return fmt.Errorf("%s must be an owned, non-symlink 0700 directory", path)
+	}
+	return nil
+}
+
+func openLocation(root, name string, create bool) (*location, error) {
+	if !validName.MatchString(name) {
+		return nil, errors.New("name must match [a-z][a-z0-9-]{0,30}")
+	}
+	if root == "/" || root == "/tmp" || root == "/home" || root == "/var" {
+		return nil, errors.New("unsafe state root")
+	}
+	if err := secureDir(root, create); err != nil {
+		return nil, err
+	}
+	// Root-wide lock serializes port allocation, create, and deletion. Never delete the lock.
+	p := filepath.Join(root, ".lock")
+	fd, err := syscall.Open(p, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), p)
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
+		f.Close()
+		return nil, errors.New("invalid state lock")
+	}
+	if err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, errors.New("another lifecycle command is active; retry after it completes")
+	}
+	l := &location{root: root, dir: filepath.Join(root, name), name: name, lock: f}
+	if err = secureDir(l.dir, create); err != nil {
+		l.close()
+		return nil, err
+	}
+	return l, nil
+}
+func (l *location) close()               { syscall.Flock(int(l.lock.Fd()), syscall.LOCK_UN); l.lock.Close() }
+func (l *location) path(s string) string { return filepath.Join(l.dir, s) }
+
+func secureRead(path string, max int64) ([]byte, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) || st.Size() > max {
+		return nil, errors.New("invalid private state file")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > max {
+		return nil, errors.New("state file too large")
+	}
+	return b, nil
+}
+func writePrivate(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".nixnetes-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err = f.Chmod(0600); err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	ce := f.Close()
+	if err == nil {
+		err = ce
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+func (l *location) read() (*State, error) {
+	b, err := secureRead(l.path("state.json"), 16384)
+	if err != nil {
+		return nil, err
+	}
+	var s State
+	if err = json.Unmarshal(b, &s); err != nil {
+		return nil, err
+	}
+	if s.Schema != schema || s.Name != l.name || !filepath.IsAbs(s.Client) || s.Runtime == "" || !validToken.MatchString(s.Token) || (s.ServerInvocation != "" && !validToken.MatchString(s.ServerInvocation)) || (s.DemoInvocation != "" && !validToken.MatchString(s.DemoInvocation)) || !validPort(s.APIPort) || !validPort(s.DemoPort) || s.APIPort == s.DemoPort || s.Memory < 1024 || s.Memory > 16384 || s.Cores < 2 || s.Cores > 16 {
+		return nil, errors.New("invalid Nixnetes state")
+	}
+	return &s, nil
+}
+func (l *location) save(s *State) error {
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writePrivate(l.path("state.json"), append(b, '\n'))
+}
+func validPort(p int) bool { return p >= 1024 && p <= 65535 }
