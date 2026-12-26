@@ -37,6 +37,12 @@
         set -eu
         cg="$(${pkgs.coreutils}/bin/cut -d: -f3 /proc/self/cgroup)"
         test -w "/sys/fs/cgroup$cg/cgroup.subtree_control"
+        for controller in cpu memory pids cpuset; do
+          if ! ${pkgs.gnugrep}/bin/grep -qw "$controller" "/sys/fs/cgroup$cg/cgroup.controllers"; then
+            echo "missing delegated controller: $controller" >&2
+            exit 1
+          fi
+        done
       '';
       mkRootless = runtime:
         (runtime.override {

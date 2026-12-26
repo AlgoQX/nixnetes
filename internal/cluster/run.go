@@ -163,7 +163,7 @@ func preflight(m manager, memory int) (string, error) {
 	for _, f := range strings.Fields(string(b)) {
 		fields[f] = true
 	}
-	for _, f := range []string{"cpu", "memory", "pids"} {
+	for _, f := range []string{"cpu", "memory", "pids", "cpuset"} {
 		if !fields[f] {
 			return "", fmt.Errorf("cgroup controller %s unavailable", f)
 		}

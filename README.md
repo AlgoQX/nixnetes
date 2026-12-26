@@ -11,7 +11,7 @@ cover lifecycle primitives, not Kubernetes behavior. Use trusted workloads only.
 ## Intended quick start
 
 On x86-64 Linux with Nix flakes, pure cgroup v2, existing delegated systemd user
-manager, user namespaces, subordinate UID/GID mappings and host mapping helpers:
+manager (cpu, memory, pids, cpuset), user namespaces, subordinate UID/GID mappings and host mapping helpers:
 
     nix run .#v1-35 -- up
     curl http://127.0.0.1:18080/
@@ -39,8 +39,7 @@ retain its closure through garbage collection.
 K3s rootless remains experimental. Host IPv4 forwarding must already be
 enabled; Nixnetes never changes sysctls, subordinate ID files, global cgroups,
 system services, firewall rules, or default kubeconfig. Missing prerequisites
-fail before cluster-state creation. A tiny ephemeral user scope checks
-delegation; no lingering is enabled.
+fail before cluster-state creation. A tiny ephemeral user service checks actual delegated controllers; no lingering is enabled. On the tested NixOS laptop the parent kernel offered cpuset, but the user systemd service did not delegate it, so this host is currently unsupported. Nixnetes reports this rather than changing system-wide delegation.
 
 Default 2 GiB and two CPU equivalents for server cgroup; port-forward unit
 limited to 128 MiB and 25% of one CPU. Upstream K3s documents 2 GiB, two cores

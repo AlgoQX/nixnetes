@@ -98,8 +98,13 @@ func (m manager) ensureBus() error {
 	if _, e := m.call(5*time.Second, m.ctl, "--user", "show", "--property=Version"); e != nil {
 		return errors.New("systemd user manager inaccessible; no global changes made")
 	}
-	if _, e := m.call(10*time.Second, m.run, "--user", "--scope", "--quiet", "--property=Delegate=yes", "--", m.probe); e != nil {
-		return errors.New("user cgroup delegation probe failed; no cluster created")
+	if out, e := m.call(10*time.Second, m.run, "--user", "--collect", "--wait", "--pipe", "--quiet", "--property=Type=exec", "--property=Delegate=yes", "--property=MemoryMax=64M", "--property=CPUQuota=25%", "--", m.probe); e != nil {
+		// The controlled probe emits which controller is unavailable; no host setup requested.
+		msg := strings.TrimSpace(out)
+		if len(msg) > 512 {
+			msg = msg[:512]
+		}
+		return fmt.Errorf("unsupported host: delegated user service probe failed; no cluster created: %s", msg)
 	}
 	return nil
 }

@@ -33,3 +33,9 @@ Primary sources:
 Laptop verified cgroup v2, existing 65,536 subordinate ID mappings, root-owned
 setuid helpers, IPv4 forwarding, tiny unshare and delegated scope probes.
 FUSE unavailable. This proves prerequisites only, not runtime boot.
+
+A follow-up actual transient-service probe confirmed writable delegated cgroups,
+enforced 64 MiB/25% CPU limits and automatic collection, but exposed only
+cpu/io/memory/pids. Explicit cpuset delegation did not add cpuset. Hence this
+laptop fails the stricter service-level cpuset preflight. No system-wide
+delegation was changed. The rootless design remains a conditional prototype.

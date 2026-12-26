@@ -23,3 +23,10 @@ disjoint private state/ports. Include separate engine/runtime overhead.
 No complete rootless boot yet. Tiny userns and delegated scope succeeded on
 NixOS laptop (~4.4 GiB available RAM, 15 GiB free disk). Workstation had only
 ~5.3 GiB available, nearly full 8 GiB swap, no Nix. Heavy compile/boot deferred.
+
+The actual user-service controller set did not contain cpuset, even when
+explicitly requested in a transient service; this host is unsupported under
+the current K3s prerequisites. A Nix dry run for patched v1.36 profile reported
+18 derivations to build, 30 fetch paths, 78.0 MiB download and 689.3 MiB unpacked
+incremental. This is not peak compiler usage, total closure or measured
+startup footprint.
