@@ -43,3 +43,15 @@ no mount/symlink paths and exact owned-unit teardown before entering a matched
 user namespace to purge subordinate-owned data. Never invoke global killall or
 broad deletion. Use explicit loopback bindings, private kubeconfig and confirm
 actual assigned socket addresses. Keep direct patched draft branch unchanged.
+
+## YAML kubeconfig compatibility
+
+The original draft read guest-kubeconfig as JSON, but K3s writes YAML.
+The isolated successor supports the actual certificate-based K3s YAML shape
+and cleaned JSON. The maintained YAML organization's v3.0.6 parser is pinned
+by Go checksums and Nix recursive vendor hash. A strict bounded single-document
+schema rejects unknown/plugin/auth-provider/token/path fields, proxies,
+custom tags, anchors/aliases, duplicate keys, unsafe servers, and unexpected
+documents. Only required embedded certificates and exact loopback endpoints
+are reconstructed into private JSON, with an explicitly selected guest/host
+port mapping. Tests use generated synthetic certs, not real credentials.

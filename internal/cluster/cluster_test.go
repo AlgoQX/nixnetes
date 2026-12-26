@@ -37,7 +37,26 @@ func fixture(t *testing.T, port int) []byte {
 	}
 	c := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 	k := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pk}))
-	return []byte(fmt.Sprintf(`{"kind":"Config","apiVersion":"v1","clusters":[{"name":"a","cluster":{"server":"https://127.0.0.1:%d","certificate-authority-data":"%s","proxy-url":"http://malicious"}}],"users":[{"name":"b","user":{"client-certificate-data":"%s","client-key-data":"%s","exec":{"command":"malicious"}}}],"contexts":[{"name":"c","context":{"cluster":"a","user":"b"}}],"current-context":"c"}`, port, c, c, k))
+	return []byte(fmt.Sprintf(`apiVersion: v1
+clusters:
+- cluster:
+    certificate-authority-data: %s
+    server: https://127.0.0.1:%d
+  name: default
+contexts:
+- context:
+    cluster: default
+    user: default
+  name: default
+current-context: default
+kind: Config
+preferences: {}
+users:
+- name: default
+  user:
+    client-certificate-data: %s
+    client-key-data: %s
+`, c, port, c, k))
 }
 func TestKubeconfigWhitelist(t *testing.T) {
 	raw := fixture(t, 16443)
@@ -45,16 +64,51 @@ func TestKubeconfigWhitelist(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if !bytes.Contains(b, []byte("https://127.0.0.1:16443")) || bytes.Contains(b, []byte("malicious")) {
-		t.Fatal("unsafe kubeconfig")
+	if !bytes.Contains(b, []byte("https://127.0.0.1:16443")) || bytes.Contains(b, []byte("preferences")) {
+		t.Fatal("not clean sanitized JSON")
 	}
-	if _, e = sanitizeKubeconfig(fixture(t, 443), 16443); e == nil {
-		t.Fatal("accepted unexpected endpoint")
+	if _, e = sanitizeKubeconfig(b, 16443); e != nil {
+		t.Fatal("JSON round trip rejected:", e)
+	}
+	if _, e = sanitizeKubeconfig(fixture(t, 6443), 16443); e == nil {
+		t.Fatal("accepted unexpected port")
 	}
 	if _, e = sanitizeKubeconfig([]byte("{}"), 16443); e == nil {
 		t.Fatal("accepted empty config")
 	}
+	forwarded, e := sanitizeKubeconfigFromGuest(fixture(t, 6443), 6443, 16443)
+	if e != nil || !bytes.Contains(forwarded, []byte("https://127.0.0.1:16443")) {
+		t.Fatal("explicit guest forwarding rejected", e)
+	}
 }
+func TestRejectUntrustedYAML(t *testing.T) {
+	base := string(fixture(t, 16443))
+	variants := []string{
+		strings.Replace(base, "server: https://127.0.0.1:16443", "server: https://192.0.2.3:16443", 1),
+		strings.Replace(base, "server: https://127.0.0.1:16443", "server: https://localhost.evil:16443", 1),
+		strings.Replace(base, "server: https://127.0.0.1:16443", "server: https://127.0.0.1:16443/other", 1),
+		strings.Replace(base, "server: https://127.0.0.1:16443", "server: https://127.0.0.1:16443\n    proxy-url: https://example.invalid", 1),
+		strings.Replace(base, "    client-key-data:", "    exec:\n      command: malicious\n    client-key-data:", 1),
+		strings.Replace(base, "    client-key-data:", "    auth-provider:\n      name: oidc\n    client-key-data:", 1),
+		strings.Replace(base, "    client-key-data:", "    client-key: /home/user/.ssh/key\n    client-key-data:", 1),
+		strings.Replace(base, "    client-key-data:", "    token: secret\n    client-key-data:", 1),
+		strings.Replace(base, "    server:", "    insecure-skip-tls-verify: true\n    server:", 1),
+		strings.Replace(base, "    server:", "    server: https://evil.invalid\n    server:", 1),
+		strings.Replace(base, "kind: Config", "kind: &anchor Config", 1),
+		strings.Replace(base, "kind: Config", "kind: !danger Config", 1),
+		strings.Replace(base, "current-context: default", "current-context: *missing", 1),
+		strings.Replace(base, "preferences: {}", "preferences: {bad: value}", 1),
+		base + "\n---\nkind: Other\n",
+		base + "\n---\n",
+		strings.Repeat("a", 262145),
+	}
+	for i, v := range variants {
+		if _, e := sanitizeKubeconfig([]byte(v), 16443); e == nil {
+			t.Fatalf("accepted untrusted variant %d", i)
+		}
+	}
+}
+
 func TestStateGuard(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state")
 	l, e := openLocation(root, "alpha", true)

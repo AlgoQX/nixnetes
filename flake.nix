@@ -11,7 +11,7 @@
         pname = name;
         version = "0.1.0";
         inherit src;
-        vendorHash = null;
+        vendorHash = "sha256-i9/7BGDMvMIbVBaYM4cMUtLzK7m7ZEdsYuvOKlLzSAo=";
         subPackages = [ sub ];
         env.CGO_ENABLED = "0";
       };
