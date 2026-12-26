@@ -1,0 +1,171 @@
+//go:build linux
+
+package cluster
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// Hash only the current user's subordinate-ID map; never persist the raw ranges.
+func mappingDigest() (string, error) {
+	u, e := user.Current()
+	if e != nil {
+		return "", e
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "%s:%s\n", u.Uid, u.Gid)
+	for _, p := range []string{"/etc/subuid", "/etc/subgid"} {
+		b, e := os.ReadFile(p)
+		if e != nil {
+			return "", e
+		}
+		found := false
+		for _, line := range strings.Split(string(b), "\n") {
+			f := strings.Split(line, ":")
+			if len(f) == 3 && (f[0] == u.Username || f[0] == u.Uid) {
+				fmt.Fprintf(h, "%s:%s\n", p, line)
+				found = true
+			}
+		}
+		if !found {
+			return "", errors.New("subordinate mapping unavailable")
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+func dataIdentity(l *location) (uint64, uint64, error) {
+	path := l.path("data")
+	canonical, e := filepath.EvalSymlinks(path)
+	if e != nil {
+		return 0, 0, e
+	}
+	if canonical != filepath.Clean(path) {
+		return 0, 0, errors.New("non-canonical or symlink data path")
+	}
+	if e = secureDir(path, false); e != nil {
+		return 0, 0, e
+	}
+	st, e := os.Lstat(path)
+	if e != nil {
+		return 0, 0, e
+	}
+	x := st.Sys().(*syscall.Stat_t)
+	return uint64(x.Dev), x.Ino, nil
+}
+func mountInside(raw, target string) bool {
+	target = filepath.Clean(target)
+	dec := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+	for _, line := range strings.Split(raw, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 5 {
+			continue
+		}
+		p := dec.Replace(f[4])
+		if p == target || strings.HasPrefix(p, target+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+func verifyData(l *location, s *State, digest string) error {
+	if s.DataInode == 0 || s.MappingDigest == "" || s.MappingDigest != digest {
+		return errors.New("managed data identity or subordinate mapping not proven")
+	}
+	marker, e := secureRead(l.path(".nixnetes-data-owner"), 128)
+	if e != nil || strings.TrimSpace(string(marker)) != s.Token {
+		return errors.New("managed data ownership marker missing/mismatched")
+	}
+	dev, ino, e := dataIdentity(l)
+	if e != nil {
+		return e
+	}
+	if dev != s.DataDev || ino != s.DataInode {
+		return errors.New("managed data inode/device changed")
+	}
+	b, e := os.ReadFile("/proc/self/mountinfo")
+	if e != nil {
+		return e
+	}
+	if mountInside(string(b), l.path("data")) {
+		return errors.New("mount within managed data; refusing deletion")
+	}
+	return nil
+}
+
+// Caller holds the root-wide lifecycle lock.
+func recordData(l *location, s *State, digest string) error {
+	if s.DataInode != 0 {
+		return verifyData(l, s, digest)
+	}
+	if e := secureDir(l.path("data"), true); e != nil {
+		return e
+	}
+	entries, e := os.ReadDir(l.path("data"))
+	if e != nil {
+		return e
+	}
+	if len(entries) != 0 {
+		return errors.New("unowned nonempty data directory")
+	}
+	dev, ino, e := dataIdentity(l)
+	if e != nil {
+		return e
+	}
+	if e = writePrivate(l.path(".nixnetes-data-owner"), []byte(s.Token+"\n")); e != nil {
+		return e
+	}
+	s.DataDev = dev
+	s.DataInode = ino
+	s.MappingDigest = digest
+	return l.save(s)
+}
+
+// Caller has verified both exact service identities stopped and cgroups empty,
+// and retains the root-wide lifecycle lock. No shell evaluation is used.
+func purgeManagedData(l *location, s *State) error {
+	if _, e := os.Lstat(l.path("data")); errors.Is(e, os.ErrNotExist) {
+		return nil
+	}
+	digest, e := mappingDigest()
+	if e != nil {
+		return e
+	}
+	if e = verifyData(l, s, digest); e != nil {
+		return e
+	}
+	unshare, rm := os.Getenv("NIXNETES_UNSHARE"), os.Getenv("NIXNETES_RM")
+	for _, p := range []string{unshare, rm} {
+		if !filepath.IsAbs(p) || syscall.Access(p, 1) != nil {
+			return errors.New("pinned namespace cleanup helper missing")
+		}
+	}
+	path, e := helperPath()
+	if e != nil {
+		return e
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, unshare, "--user", "--map-root-user", "--map-auto", "--fork", "--", rm, "--one-file-system", "-rf", "--", l.path("data"))
+	cmd.Env = []string{"PATH=" + path, "LANG=C.UTF-8"}
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	if e = cmd.Run(); e != nil {
+		return fmt.Errorf("managed namespace cleanup incomplete; retaining ownership metadata: %w", e)
+	}
+	if _, e = os.Lstat(l.path("data")); !errors.Is(e, os.ErrNotExist) {
+		return errors.New("managed data still present; retaining metadata")
+	}
+	return nil
+}

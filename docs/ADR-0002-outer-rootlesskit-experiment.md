@@ -1,0 +1,45 @@
+# ADR 0002 (experiment): stock K3s inside outer RootlessKit
+
+Do not publish/merge yet. The direct-rootless K3s candidate needs a source
+patch to force parent loopback binding, adds a cold compile cost, and the
+upstream rootless entrypoint currently requires host IPv4 forwarding. An
+outer RootlessKit namespace with explicit port mapping can theoretically avoid
+all three while retaining embedded containerd and not using a VM/engine.
+
+## Verified evidence (not K3s startup)
+
+Pinned RootlessKit 2.3.6 + slirp4netns 1.3.3/libslirp 4.9.7 were already cached.
+A short-lived user unit with Delegate=yes, MemoryMax=128M and CPUQuota=25%
+started the RootlessKit parent with a PID, cgroup, UTS, IPC and SLiRP
+network namespace, host loopback disabled, copy-up=/etc, builtin port driver,
+and explicit 127.0.0.1:34343 -> child 18080. A harmless Python HTTP server
+returned nonce nn-9ef4ca0ef880f527 exactly. Kernel ss showed only
+127.0.0.1:34343. Actual cgroup limits were 134217728 bytes and 25000/100000.
+Scoped stop collected the unit, removed the listener and temp state.
+Second probe denied a child TCP access attempt to one controlled host
+loopback fixture via SLiRP gateway 10.0.2.2; this is not complete LAN or
+DNS isolation and no external network reachability was tested.
+
+A matching subordinate-ID user namespace cleanup removed a disposable
+subuid-owned mode700 directory which ordinary unprivileged deletion could
+not remove. No sudo, global configuration, actual K3s or long-lived workloads.
+
+Stock pinned K3s v1.36.6 dry run: 11 fetch paths, 169.8 MiB download,
+435.0 MiB unpacked, no build derivations on existing store. Patched direct
+profile: 18 build derivations, 30 fetch paths, 78.0 MiB download/689.3 MiB
+unpacked. Podman 5.8.11: 15 fetch paths, 39.4 MiB/122.2 MiB incremental,
+excluding node image. These are incremental dry-run estimates, not
+measured total footprints or timing.
+
+## Remaining tests and decisions
+
+Use exact stock-K3s invocation from independent disposable test, review
+rootlesskit copy-up/mount semantics, cgroup evacuation and kubelet prerequisites.
+Laptop user service does not receive cpuset, so no actual Kubernetes launch.
+Do not modify system-wide delegation or substitute unsupported controllers.
+
+Protect managed data with inode/device identity, private marker, root lock,
+no mount/symlink paths and exact owned-unit teardown before entering a matched
+user namespace to purge subordinate-owned data. Never invoke global killall or
+broad deletion. Use explicit loopback bindings, private kubeconfig and confirm
+actual assigned socket addresses. Keep direct patched draft branch unchanged.

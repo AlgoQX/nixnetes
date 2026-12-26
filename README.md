@@ -1,11 +1,11 @@
-# Nixnetes
+# Nixnetes — local outer RootlessKit experiment
 
 Version-pinned local Kubernetes without a VM or separately installed container
 engine. Nixnetes uses unprivileged single-node k3s and its embedded containerd,
 with isolated rootless namespaces, delegated user cgroups, private cluster data,
 and explicit localhost access.
 
-**Experimental prototype; actual cluster boot is not yet verified.** Go tests
+**Local outer-RootlessKit design skeleton; startup intentionally disabled.** The direct K3s prototype remains in draft PR #2. Do not run this variant until the exact stock K3s invocation and host-safety assumptions are independently reviewed. Go tests
 cover lifecycle primitives, not Kubernetes behavior. Use trusted workloads only.
 
 ## Intended quick start

@@ -164,8 +164,10 @@ func (m manager) launch(l *location, s *State, demo bool, argv []string, hostPat
 }
 func (m manager) stopped(s *State, demo, force bool, timeout time.Duration) error {
 	name, expected := s.serverUnit(), s.ServerInvocation
+	recorded := s.ServerCGroup
 	if demo {
 		name, expected = s.demoUnit(), s.DemoInvocation
+		recorded = s.DemoCGroup
 	}
 	u, e := m.show(name)
 	if e != nil {
@@ -174,10 +176,16 @@ func (m manager) stopped(s *State, demo, force bool, timeout time.Duration) erro
 	if e = verifyOwned(u, s.description(demo), expected); e != nil {
 		return e
 	}
-	if !u.running() {
-		return cgroupEmpty(u.CGroup)
-	}
 	group := u.CGroup
+	if group == "" {
+		group = recorded
+	}
+	if group != "" && !strings.HasSuffix(group, "/"+name) {
+		return errors.New("mismatched user unit cgroup")
+	}
+	if !u.running() {
+		return cgroupEmpty(group)
+	}
 	if force {
 		if _, e = m.call(5*time.Second, m.ctl, "--user", "kill", "--kill-whom=all", "--signal=SIGKILL", "--", name); e != nil {
 			return e

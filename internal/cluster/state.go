@@ -13,7 +13,7 @@ import (
 	"syscall"
 )
 
-const schema = 2
+const schema = 3
 
 var validName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
 
@@ -29,6 +29,11 @@ type State struct {
 	Token            string `json:"token"`
 	ServerInvocation string `json:"server_invocation"`
 	DemoInvocation   string `json:"demo_invocation"`
+	ServerCGroup     string `json:"server_cgroup"`
+	DemoCGroup       string `json:"demo_cgroup"`
+	DataDev          uint64 `json:"data_dev"`
+	DataInode        uint64 `json:"data_inode"`
+	MappingDigest    string `json:"mapping_digest"`
 }
 
 var validToken = regexp.MustCompile(`^[0-9a-f]{32}$`)

@@ -27,12 +27,6 @@
           ExposedPorts."8080/tcp" = {};
         };
       };
-      # Keep getsubids, but never place non-setuid Nix shadow mapping helpers in
-      # front of the host's already configured privileged mapping helpers.
-      subidLookup = pkgs.runCommand "nixnetes-getsubids" {} ''
-        mkdir -p $out/bin
-        ln -s ${pkgs.shadow}/bin/getsubids $out/bin/getsubids
-      '';
       delegationProbe = pkgs.writeShellScript "nixnetes-delegation-probe" ''
         set -eu
         cg="$(${pkgs.coreutils}/bin/cut -d: -f3 /proc/self/cgroup)"
@@ -44,22 +38,19 @@
           fi
         done
       '';
-      mkRootless = runtime:
-        (runtime.override {
-          overrideBundleAttrs = old: {
-            patches = (old.patches or []) ++ [ ./patches/k3s-rootless-loopback.patch ];
-          };
-        }).overrideAttrs (old: {
-          k3sRuntimeDeps = (builtins.filter (p: p != pkgs.shadow) old.k3sRuntimeDeps)
-            ++ [ pkgs.slirp4netns subidLookup ];
-        });
-      mkProfile = base: let runtime = mkRootless base; in
+      mkProfile = runtime:
         pkgs.symlinkJoin {
           name = "nixnetes-${runtime.version}";
           paths = [ cli ];
           nativeBuildInputs = [ pkgs.makeWrapper ];
           postBuild = ''
             wrapProgram $out/bin/nixnetes \
+              --set NIXNETES_BACKEND outer-skeleton \
+              --set NIXNETES_ROOTLESSKIT ${pkgs.rootlesskit}/bin/rootlesskit \
+              --set NIXNETES_SLIRP ${pkgs.slirp4netns}/bin/slirp4netns \
+              --set NIXNETES_UNSHARE ${pkgs.util-linux}/bin/unshare \
+              --set NIXNETES_RM ${pkgs.coreutils}/bin/rm \
+              --set NIXNETES_TRUE ${pkgs.coreutils}/bin/true \
               --set NIXNETES_K3S ${runtime}/bin/k3s \
               --set NIXNETES_RUNTIME ${runtime.version} \
               --set NIXNETES_HELLO_IMAGE ${image} \

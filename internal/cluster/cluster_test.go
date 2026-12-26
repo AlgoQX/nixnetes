@@ -177,3 +177,51 @@ func TestListenerBinding(t *testing.T) {
 		t.Fatalf("%t %v", found, e)
 	}
 }
+
+func TestOuterSkeletonCannotLaunch(t *testing.T) {
+	t.Setenv("NIXNETES_BACKEND", "outer-skeleton")
+	root := filepath.Join(t.TempDir(), "no-state")
+	if e := Run([]string{"up", "--state-dir", root}, io.Discard, io.Discard); e == nil || !strings.Contains(e.Error(), "disabled") {
+		t.Fatalf("%v", e)
+	}
+	if _, e := os.Lstat(root); !os.IsNotExist(e) {
+		t.Fatal("startup gate created state")
+	}
+}
+func TestDataOwnership(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "state")
+	l, e := openLocation(root, "proof", true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.close()
+	s := &State{Token: "0123456789abcdef0123456789abcdef"}
+	digest := "matched-fixture"
+	if e = recordData(l, s, digest); e != nil {
+		t.Fatal(e)
+	}
+	if e = verifyData(l, s, digest); e != nil {
+		t.Fatal(e)
+	}
+	if e = verifyData(l, s, "changed"); e == nil {
+		t.Fatal("mapping change accepted")
+	}
+	if e = os.Rename(l.path("data"), l.path("renamed")); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Mkdir(l.path("data"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e = verifyData(l, s, digest); e == nil {
+		t.Fatal("replaced inode accepted")
+	}
+}
+func TestMountInside(t *testing.T) {
+	raw := "23 19 0:31 / /tmp/private\\040state/data/nested rw - tmpfs tmpfs rw"
+	if !mountInside(raw, "/tmp/private state/data") {
+		t.Fatal("mount missed")
+	}
+	if mountInside(raw, "/tmp/private state/different") {
+		t.Fatal("unrelated mount")
+	}
+}

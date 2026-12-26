@@ -259,6 +259,12 @@ func Run(args []string, out, errout io.Writer) error {
 		return nil
 	}
 	cmd := args[0]
+	// The alternate outer-RootlessKit candidate must not run the direct K3s
+	// command with an unpatched binary. Keep disabled pending exact reviewed invocation.
+	if cmd == "up" && os.Getenv("NIXNETES_BACKEND") == "outer-skeleton" {
+		return errors.New("outer RootlessKit experiment: cluster startup intentionally disabled until the exact isolated invocation is reviewed")
+	}
+
 	switch cmd {
 	case "up", "status", "down", "kubeconfig", "kubectl", "doctor":
 	default:
@@ -403,8 +409,12 @@ func copyPrivate(dst, src string) error {
 	}
 	return os.Rename(f.Name(), dst)
 }
-func prepare(l *location, r runtimeConfig) error {
-	if e := secureDir(l.path("data"), true); e != nil {
+func prepare(l *location, s *State, r runtimeConfig) error {
+	digest, e := mappingDigest()
+	if e != nil {
+		return e
+	}
+	if e = recordData(l, s, digest); e != nil {
 		return e
 	}
 	for _, d := range []string{"data/agent", "data/agent/images", "data/server", "data/server/manifests"} {
@@ -471,10 +481,12 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 		}
 		s.ServerInvocation = ""
 		s.DemoInvocation = ""
+		s.ServerCGroup = ""
+		s.DemoCGroup = ""
 		if e = l.save(s); e != nil {
 			return e
 		}
-		if e = prepare(l, r); e != nil {
+		if e = prepare(l, s, r); e != nil {
 			return e
 		}
 		for _, p := range []string{l.path("guest-kubeconfig.json"), l.path("kubeconfig.json")} {
@@ -486,6 +498,14 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 		if e != nil {
 			return e
 		}
+		owned, e := m.show(s.serverUnit())
+		if e != nil {
+			return e
+		}
+		if e = verifyOwned(owned, s.description(false), s.ServerInvocation); e != nil {
+			return e
+		}
+		s.ServerCGroup = owned.CGroup
 		if e = l.save(s); e != nil {
 			return e
 		}
@@ -526,6 +546,14 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 				if e != nil {
 					return e
 				}
+				owned, e := m.show(s.demoUnit())
+				if e != nil {
+					return e
+				}
+				if e = verifyOwned(owned, s.description(true), s.DemoInvocation); e != nil {
+					return e
+				}
+				s.DemoCGroup = owned.CGroup
 				if e = l.save(s); e != nil {
 					return e
 				}
@@ -583,6 +611,8 @@ func down(m manager, l *location, s *State, o options, out io.Writer) error {
 	}
 	s.ServerInvocation = ""
 	s.DemoInvocation = ""
+	s.ServerCGroup = ""
+	s.DemoCGroup = ""
 	if e := l.save(s); e != nil {
 		return e
 	}
@@ -592,14 +622,23 @@ func down(m manager, l *location, s *State, o options, out io.Writer) error {
 		}
 	}
 	if o.purge {
+		for _, p := range []int{s.APIPort, s.DemoPort} {
+			found, e := loopbackState(p)
+			if e != nil {
+				return e
+			}
+			if found {
+				return fmt.Errorf("selected port %d still listening; retain state", p)
+			}
+		}
 		if e := secureDir(l.dir, false); e != nil {
 			return e
 		}
 		// Keep state metadata intact until the user-owned data tree has been removed.
-		if e := os.RemoveAll(l.path("data")); e != nil {
+		if e := purgeManagedData(l, s); e != nil {
 			return fmt.Errorf("stopped, but some userns-owned data could not be removed; private state retained: %w", e)
 		}
-		for _, name := range []string{"config.yaml", "server.log", "demo.log"} {
+		for _, name := range []string{"config.yaml", "server.log", "demo.log", ".nixnetes-data-owner"} {
 			if e := os.Remove(l.path(name)); e != nil && !errors.Is(e, os.ErrNotExist) {
 				return e
 			}
