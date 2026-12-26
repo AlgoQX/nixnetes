@@ -83,3 +83,23 @@ that the disposable runtime observation validates the product.
 - [K3s airgap](https://docs.k3s.io/installation/airgap): stock version-specific
   archive, default route via dummy interface allowed; initial acquisition distinct
   from runtime networking.
+
+## Independent pinned stock result and local guard probe
+
+A separately operated disposable host reproduced stock k3s 1.36.6 Hello using
+outer RootlessKit. Reported host IPv4 forwarding stayed 0 before/during/after
+while inner was 1; cgroup peak ~1.43 GB including cache and process memory
+~442 MB near end. Host sysctls, mount, link, route and nftables checks matched,
+but ten kernel modules remained loaded. This is separate stock-invocation
+evidence, not integrated CLI proof, not a complete zero-host-change claim,
+and not a cross-platform or resource benchmark. Exact preloaded image/hash
+and comparative results still outstanding.
+
+A harmless read-only net=none RootlessKit 2.3.6 probe on the user's laptop
+verified distinct actual service-parent net/mnt/user/PID IDs, namespace root,
+private root mount and four private tmpfs copy-ups. /run had two stacked
+valid private tmpfs records, so the guard checks every record rather than
+requiring one. Initial interfaces contained only lo, no IPv4/IPv6 default
+route, /dev/kmsg exists. Host forwarding unchanged; unit collected. Child
+controllers were CPU/io/memory/pids, not cpuset; no K3s or inner sysctl/mount
+was executed. Laptop remains fail-closed.

@@ -34,3 +34,7 @@ IPv4 forwarding and bind managed kubelet/log directories. Never use host
 IP forwarding or modify system settings. Network policy disabled for local
 isolated cluster; this still shares host kernel and is not hostile-workload
 isolation. Source guards tested separately; real pinned-profile proof pending.
+
+Rootless shares the host kernel: independent testing observed automatic kernel
+module loading that remained after teardown. No claim of zero host state
+changes, even when operating system network and mount configuration fingerprints match.

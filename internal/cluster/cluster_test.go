@@ -219,7 +219,7 @@ func TestInnerGuardsBeforeMutation(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	for _, mode := range []string{"same-net", "shared-mount", "bad-copyup", "extra-interface"} {
+	for _, mode := range []string{"same-net", "unreadable-net", "shared-mount", "bad-copyup", "extra-interface"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			data := filepath.Join(dir, "data")
@@ -239,7 +239,7 @@ func TestInnerGuardsBeforeMutation(t *testing.T) {
 			put("id", "printf '0\n'")
 			put("readlink", `if [ "$1" = "-f" ]; then printf '%s\n' "${@: -1}"; exit; fi
 case "$1" in
- /proc/self/ns/net) if [ "$MOCK_MODE" = same-net ]; then echo 'net:[1]'; else echo 'net:[101]'; fi;;
+ /proc/self/ns/net) if [ "$MOCK_MODE" = same-net ]; then echo 'net:[1]'; elif [ "$MOCK_MODE" = unreadable-net ]; then exit 1; else echo 'net:[101]'; fi;;
  /proc/self/ns/mnt) echo 'mnt:[102]';;
  /proc/self/ns/user) echo 'user:[103]';;
  /proc/self/ns/pid) echo 'pid:[104]';;
@@ -247,8 +247,7 @@ case "$1" in
 esac`)
 			put("findmnt", `case "$3" in
  PROPAGATION) if [ "$MOCK_MODE" = shared-mount ]; then echo shared; else echo private; fi;;
- TARGET) printf '%s\n' "${@: -1}";;
- FSTYPE) if [ "$MOCK_MODE" = bad-copyup ]; then echo ext4; else echo tmpfs; fi;;
+ TARGET,FSTYPE,PROPAGATION) if [ "$MOCK_MODE" = bad-copyup ]; then printf '%s ext4 private\n' "${@: -1}"; else printf '%s tmpfs private\n' "${@: -1}"; if [ "${@: -1}" = /run ]; then printf '%s tmpfs private\n' "${@: -1}"; fi; fi;;
  *) exit 1;;
 esac`)
 			put("ip", `if [ "$*" = "-o link show" ]; then printf '1: lo: <LOOPBACK>\n2: eth0: <UP>\n'; exit; fi

@@ -16,7 +16,14 @@ childpid="$(readlink /proc/self/ns/pid)" || fail 'PID namespace unreadable'
 [[ "$childnet" != "$hostnet" && "$childmnt" != "$hostmnt" && "$childuser" != "$hostuser" && "$childpid" != "$hostpid" ]] || fail 'namespace separation absent'
 [[ "$(findmnt -n -o PROPAGATION --target /)" = private ]] || fail 'mount propagation not private'
 for d in /etc /run /var/lib /var/log; do
-  [[ "$(findmnt -n -o TARGET --target "$d")" = "$d" && "$(findmnt -n -o FSTYPE --target "$d")" = tmpfs && "$(findmnt -n -o PROPAGATION --target "$d")" = private ]] || fail "copy-up target $d not a private tmpfs"
+  mounts="$(findmnt -rn -o TARGET,FSTYPE,PROPAGATION --target "$d")" || fail "copy-up verification failed for $d"
+  [[ -n "$mounts" ]] || fail "copy-up target $d absent"
+  # RootlessKit can stack multiple valid private tmpfs mounts at /run. Reject
+  # any mismatched record; never select one record and ignore another.
+  while IFS= read -r line; do
+    read -r target fstype propagation extra <<< "$line"
+    [[ "$target" = "$d" && "$fstype" = tmpfs && "$propagation" = private && -z "$extra" ]] || fail "copy-up target $d not a private tmpfs"
+  done <<< "$mounts"
 done
 links="$(ip -o link show)"
 [[ "$(printf '%s\n' "$links" | cut -d: -f2 | tr -d ' ')" = lo ]] || fail 'unexpected interface in initial isolated network'

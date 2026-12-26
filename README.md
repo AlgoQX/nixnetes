@@ -6,10 +6,9 @@ RootlessKit user, network, PID, cgroup, UTS, IPC and private mount namespaces.
 Network mode is deliberately none; an internal veth/dummy route supports the
 local Kubernetes network without an external network interface.
 
-**Prototype, not merge-ready.** Duet verified stock K3s 1.36.7 / RootlessKit
-2.3.6 on a disposable host with administrator-delegated cpuset, using the
-outer pattern and no host IP forwarding. This candidate pins different k3s
-versions; exact builds and boots are outstanding. The tested NixOS laptop
+**Prototype, not merge-ready.** Independent testing verified stock K3s 1.36.7 and 1.36.6 / RootlessKit
+2.3.6 on disposable hosts with administrator-delegated cpuset, using the
+outer pattern and no host IP forwarding. This candidate pins 1.36.6 and 1.35.10; the independent stock invocation is not an integrated Nixnetes release test. Exact CLI/profile builds and boots remain outstanding. The tested NixOS laptop
 does not delegate cpuset, so actual Kubernetes startup there is unsupported.
 
 ## Intended quick start (unverified on pinned versions)
@@ -40,8 +39,7 @@ Default server unit limit 2 GiB and two CPU equivalents includes RootlessKit,
 K3s/containerd and port driver. Upstream documents two cores/2 GiB minimum.
 1–1.5 GiB caps only explicit experimental benchmark mode. No 4 GiB-host
 support claim. Rootless shares kernel; trusted workloads only. Network policy
-and local storage controllers are disabled; there is no external interface,
-but this is not a hostile-workload or production tenant security boundary.
+and local storage controllers are disabled; there is no external interface. Kernel-module autoload may persist on the host after use, as observed in independent testing; no zero-host-state-change claim. This is not a hostile-workload or production tenant security boundary.
 
 Selected host loopback API and Hello ports map to child 6443 and 30080 via
 RootlessKit builtin port driver; no wildcard direct rootless K3s bind. The
