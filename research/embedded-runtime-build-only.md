@@ -1,8 +1,10 @@
 # Immutable embedded runtime kit: build-only research
 
 Two separate flake package outputs, neither referenced by default, v1-35/v1-36,
-nor CLI. **Not built or boot-tested.** Synthetic tests and Nix syntax parsing
-do not establish realization or runtime compatibility. No runtime linker.
+nor CLI. **Build-only; not boot-tested.** Independent disposable compute reported both
+original outputs built sandboxed, reproduced identically with `--rebuild`,
+and passed upstream verification. This successor adds a read-only finished
+output verifier. No runtime linker or runtime compatibility claim.
 
 ```bash
 # On authorized disposable Nix compute only, after independent review:
@@ -68,6 +70,18 @@ new evidence, not a relaxed allowlist.
    asset (no scratch paths or timestamps). Do not copy current/previous,
    stable CNI, lock, home, config, tokens, kubeconfig, certs, image/content DB,
    containerd state or cluster DB. Artifact is immutable prepared runtime.
+
+Fresh extraction and pre-publication staging require singleton regular files.
+Nix's store optimizer can legitimately hardlink identical finished store files:
+an independent realized kit reported `bin/k3s` link count 3. The optional
+`verify-embedded-runtime.py --verify-finished` mode (same version/runtime/cni/
+shim/output arguments) accepts link count >=1 only on the canonical read-only
+store output and exact asset path. It re-verifies the pinned upstream outer,
+CNI and shim binaries, exact manifest, entire asset inventory, immutable modes,
+sizes, bytes and link targets. The fresh build path never enables that exception.
+No source or store writes are performed by finished verification. Its hash/path
+and mode constraints do not make arbitrary writable trees trusted or prove
+Nix registration; supply the actual independently realized derivation output.
 
 Successful build would not establish K3s server operates with readonly tree.
 No capability or startup timing claim.

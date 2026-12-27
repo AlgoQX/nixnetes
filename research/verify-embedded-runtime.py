@@ -18,6 +18,8 @@ import stat
 import subprocess
 import tempfile
 
+STORE_ROOT = Path("/nix/store")
+
 CNI_ALIASES = ("bandwidth", "bridge", "firewall", "flannel", "host-local", "loopback", "portmap")
 K3S_ALIASES = ("containerd", "crictl", "ctr", "k3s-agent", "k3s-certificate", "k3s-completion",
               "k3s-etcd-snapshot", "k3s-secrets-encrypt", "k3s-server", "k3s-token", "kubectl")
@@ -114,7 +116,18 @@ def inventory(pin: dict, cni: Path, shim: Path) -> tuple[dict, dict, dict]:
     return dirs, files, links
 
 
-def verify_tree(root: Path, dirs: dict, files: dict, links: dict, *, immutable: bool = False) -> None:
+def verify_tree(root: Path, dirs: dict, files: dict, links: dict, *, immutable: bool = False,
+                finished_store: bool = False) -> None:
+    if finished_store:
+        # Nix can deduplicate regular files only AFTER a successful build.
+        # The explicit scope also checks the completed, canonical, immutable
+        # output and asset path. Never accept this for private extraction.
+        version = next((v for v, pin in PINS.items() if pin["asset"] == root.name), None)
+        if not immutable or version is None:
+            fail("finished store verification requires a known immutable asset")
+        require_finished_root(root.parent, version)
+        if root.resolve(strict=True) != root or stat.S_IMODE(root.lstat().st_mode) != 0o555:
+            fail("noncanonical or writable finished store asset root")
     found = entries(root)
     if set(found) != set(dirs) | set(files) | set(links):
         fail("asset entry set mismatch")
@@ -124,9 +137,9 @@ def verify_tree(root: Path, dirs: dict, files: dict, links: dict, *, immutable: 
             fail("asset directory mode/type mismatch: " + name)
     for name, (mode, size, sha) in files.items():
         info = found[name]
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != (mode & ~0o222 if immutable else mode):
+        if not stat.S_ISREG(info.st_mode) or (info.st_nlink < 1 if finished_store else info.st_nlink != 1) or stat.S_IMODE(info.st_mode) != (mode & ~0o222 if immutable else mode):
             fail("asset regular file mode/type/link mismatch: " + name)
-        if digest(root / name, size, singleton=True) != sha:
+        if digest(root / name, size, singleton=not finished_store) != sha:
             fail("asset regular file digest mismatch: " + name)
     for name, expected in links.items():
         if not stat.S_ISLNK(found[name].st_mode) or os.readlink(root / name) != expected:
@@ -184,19 +197,64 @@ def stage_output(tree: Path, output: Path, dirs: dict, files: dict, links: dict,
     output.chmod(0o555)
 
 
+def store_output_path(output: Path, version: str) -> bool:
+    return output.parent == STORE_ROOT and re.fullmatch(
+        r"[0-9a-z]{32}-nixnetes-embedded-runtime-research-" + re.escape(version), output.name) is not None
+
+
+def require_finished_root(output: Path, version: str) -> None:
+    if not store_output_path(output, version) or output.resolve(strict=True) != output:
+        fail("finished verification requires a canonical pinned store research output")
+    info = output.lstat()
+    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o555:
+        fail("finished store output root must be immutable")
+
+
+def verify_pinned_runtime(version: str, runtime: Path, cni: Path, shim: Path) -> Path:
+    pin = PINS[version]
+    executable = runtime / "bin/k3s"
+    store_regular(executable)
+    store_regular(runtime / "bin/.k3s-wrapped", pin["outer"])
+    store_regular(cni, CNI)
+    store_regular(shim, pin["shim"])
+    return executable
+
+
+def expected_metadata(version: str, runtime: Path, cni: Path, shim: Path,
+                      dirs: dict, files: dict, links: dict) -> dict:
+    pin = PINS[version]
+    return {"format": 1, "version": version, "asset_sha256": pin["asset"],
+            "outer_sha256": pin["outer"], "runtime": str(runtime), "cni": str(cni),
+            "cni_sha256": CNI, "shim": str(shim), "shim_sha256": pin["shim"],
+            "files": files, "directories": dirs, "links": links,
+            "scope": "immutable extracted runtime only; no server or agent boot"}
+
+
+def verify_finished(version: str, runtime: Path, cni: Path, shim: Path, output: Path) -> None:
+    require_finished_root(output, version)
+    pin = PINS[version]
+    verify_pinned_runtime(version, runtime, cni, shim)
+    if {p.name for p in output.iterdir()} != {pin["asset"], "provenance.json"}:
+        fail("unexpected completed store output inventory")
+    dirs, files, links = inventory(pin, cni, shim)
+    metadata = expected_metadata(version, runtime, cni, shim, dirs, files, links)
+    raw = (json.dumps(metadata, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    manifest = output / "provenance.json"
+    info = manifest.lstat()
+    if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o444 or info.st_nlink < 1:
+        fail("unexpected completed provenance mode/type")
+    if digest(manifest, len(raw)) != hashlib.sha256(raw).hexdigest():
+        fail("completed provenance mismatch")
+    verify_tree(output / pin["asset"], dirs, files, links, immutable=True, finished_store=True)
+
+
 def prepare(version: str, runtime: Path, cni: Path, shim: Path, output: Path) -> None:
     pin = PINS[version]
-    if output.parent != Path("/nix/store") or not re.fullmatch(
-            r"[0-9a-z]{32}-nixnetes-embedded-runtime-research-" + re.escape(version), output.name):
+    if not store_output_path(output, version):
         fail("prepare is restricted to a new store research output")
     if os.path.lexists(output):
         fail("output already exists")
-    executable = runtime / "bin/k3s"
-    outer = runtime / "bin/.k3s-wrapped"
-    store_regular(executable)
-    store_regular(outer, pin["outer"])
-    store_regular(cni, CNI)
-    store_regular(shim, pin["shim"])
+    executable = verify_pinned_runtime(version, runtime, cni, shim)
     # extract() checks the global fallback before untarring. Never let
     # even an unintentionally unsandboxed Nix builder use it.
     if os.path.lexists("/var/lib/rancher/k3s"):
@@ -220,11 +278,7 @@ def prepare(version: str, runtime: Path, cni: Path, shim: Path, output: Path) ->
             fail("unexpected version CLI writes outside its extraction tree")
         tree = verify_extraction(stage, pin["asset"])
         verify_tree(tree, dirs, files, links)
-        metadata = {"format": 1, "version": version, "asset_sha256": pin["asset"],
-                    "outer_sha256": pin["outer"], "runtime": str(runtime), "cni": str(cni),
-                    "cni_sha256": CNI, "shim": str(shim), "shim_sha256": pin["shim"],
-                    "files": files, "directories": dirs, "links": links,
-                    "scope": "immutable extracted runtime only; no server or agent boot"}
+        metadata = expected_metadata(version, runtime, cni, shim, dirs, files, links)
         stage_output(tree, output, dirs, files, links, metadata)
         # TemporaryDirectory must remove the read-only k3s ELF using writable
         # parent dirs; no source permissions or host files are changed.
@@ -235,8 +289,11 @@ def main():
     parser.add_argument("--version", choices=PINS, required=True)
     for arg in ("runtime", "cni", "shim", "output"):
         parser.add_argument("--" + arg, type=Path, required=True)
+    parser.add_argument("--verify-finished", action="store_true",
+                        help="read-only verification of a finished store output (permits Nix deduplication)")
     args = parser.parse_args()
-    prepare(args.version, args.runtime, args.cni, args.shim, args.output)
+    action = verify_finished if args.verify_finished else prepare
+    action(args.version, args.runtime, args.cni, args.shim, args.output)
 
 
 if __name__ == "__main__":

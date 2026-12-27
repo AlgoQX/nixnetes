@@ -6,6 +6,8 @@ import os
 import stat
 import tempfile
 import unittest
+from unittest.mock import patch
+from contextlib import ExitStack
 
 spec = importlib.util.spec_from_file_location("embedded", Path(__file__).with_name("verify-embedded-runtime.py"))
 mod = importlib.util.module_from_spec(spec)
@@ -138,6 +140,90 @@ class EmbeddedTests(unittest.TestCase):
         cni.symlink_to("cni")
         with self.assertRaises(ValueError):
             mod.verify_extraction(self.stage, self.tree.name)
+
+    def finished_fixture(self, stack):
+        # Fake store root only inside this synthetic test. Production path
+        # remains /nix/store and pins must match genuine runtime packages.
+        store = self.base / "fixture-store"
+        store.mkdir()
+        stack.enter_context(patch.object(mod, "STORE_ROOT", store))
+        version = "1.35.10+k3s1"
+        stack.enter_context(patch.dict(mod.PINS, {version: dict(mod.PINS[version], asset=self.tree.name)}))
+        stack.enter_context(patch.object(mod, "inventory", return_value=(self.dirs, self.files, self.links)))
+        pinned = stack.enter_context(patch.object(mod, "verify_pinned_runtime"))
+        runtime, cni, shim = Path("/nix/store/runtime"), Path("/nix/store/cni"), Path("/nix/store/shim")
+        self.output = store / ("a" * 32 + "-nixnetes-embedded-runtime-research-" + version)
+        metadata = mod.expected_metadata(version, runtime, cni, shim, self.dirs, self.files, self.links)
+        mod.stage_output(self.tree, self.output, self.dirs, self.files, self.links, metadata)
+        args = (version, runtime, cni, shim, self.output)
+        return args, pinned, self.output / self.tree.name
+
+    def test_finished_store_dedup_only_in_explicit_scope(self):
+        with ExitStack() as stack:
+            args, pinned, out_tree = self.finished_fixture(stack)
+            os.link(out_tree / "bin/k3s", self.base / "deduplicated-k3s")
+            os.link(self.output / "provenance.json", self.base / "deduplicated-provenance")
+            self.assertEqual((out_tree / "bin/k3s").stat().st_nlink, 2)
+            mod.verify_finished(*args)
+            pinned.assert_called_once_with(*args[:4])
+            # Even immutable-but-not-finished output must reject dedup.
+            with self.assertRaises(ValueError):
+                mod.verify_tree(out_tree, self.dirs, self.files, self.links, immutable=True)
+            # Fresh mutable extraction stays singleton-only, even if file
+            # is non-writable (the embedded ELF is 0555 from upstream).
+            os.link(self.tree / "bin/k3s", self.base / "mutable-hardlink")
+            with self.assertRaises(ValueError):
+                self.verify()
+            with self.assertRaises(ValueError):
+                mod.verify_tree(self.tree, self.dirs, self.files, self.links, immutable=True, finished_store=True)
+
+    def test_finished_store_rejects_writable_and_wrong_digest(self):
+        with ExitStack() as stack:
+            args, _, out_tree = self.finished_fixture(stack)
+            file = out_tree / "bin/k3s"
+            os.link(file, self.base / "deduplicated-k3s")
+            file.chmod(0o755)
+            with self.assertRaises(ValueError):
+                mod.verify_finished(*args)
+            file.write_bytes(b"synthetic BAD")
+            file.chmod(0o555)
+            self.assertEqual(file.stat().st_size, self.files["bin/k3s"][1])
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                mod.verify_finished(*args)
+
+    def test_finished_store_rejects_provenance_and_symlink(self):
+        with ExitStack() as stack:
+            args, _, out_tree = self.finished_fixture(stack)
+            manifest = self.output / "provenance.json"
+            content = manifest.read_bytes()
+            manifest.chmod(0o644)
+            with self.assertRaises(ValueError):
+                mod.verify_finished(*args)
+            manifest.write_bytes(content.replace(b"immutable", b"Immutable"))
+            manifest.chmod(0o444)
+            with self.assertRaisesRegex(ValueError, "provenance mismatch"):
+                mod.verify_finished(*args)
+            manifest.chmod(0o644)
+            manifest.write_bytes(content)
+            manifest.chmod(0o444)
+            bin_dir = out_tree / "bin"
+            bin_dir.chmod(0o755)
+            file = bin_dir / "k3s"
+            file.unlink()
+            file.symlink_to("/etc/passwd")
+            bin_dir.chmod(0o555)
+            with self.assertRaises(ValueError):
+                mod.verify_finished(*args)
+
+    def test_finished_store_rejects_alias_output_and_wrong_version(self):
+        with ExitStack() as stack:
+            args, _, out_tree = self.finished_fixture(stack)
+            alias = self.output.with_name("b" * 32 + self.output.name[32:])
+            alias.symlink_to(self.output)
+            with self.assertRaises(ValueError):
+                mod.verify_finished(*args[:-1], alias)
+            with self.assertRaises(ValueError):
+                mod.verify_finished("1.36.6+k3s1", *args[1:])
 
     def test_report_pins_have_expected_shape(self):
         self.assertEqual(set(mod.PINS), {"1.35.10+k3s1", "1.36.6+k3s1"})
