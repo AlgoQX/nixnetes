@@ -28,6 +28,7 @@ func persistentFixture(t *testing.T) (*location, *State) {
 	if e = recordData(l, s, "fixture"); e != nil {
 		t.Fatal(e)
 	}
+	setFixturePersistentMapping(t, l, s)
 	return l, s
 }
 
@@ -93,7 +94,7 @@ func TestPersistentModeAndManifests(t *testing.T) {
 		t.Fatal("unsafe static manifests")
 	}
 	args := serverArgs(l, s, "/private/rk")
-	if len(args) != 12 || args[9] != "persistent" {
+	if len(args) != 13 || args[9] != "persistent" || args[12] != s.PersistentMapDigest {
 		t.Fatalf("unexpected mode args: %d", len(args))
 	}
 	if e := os.Mkdir(l.path("data/k3s"), 0700); e != nil {

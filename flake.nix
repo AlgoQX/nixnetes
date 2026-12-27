@@ -70,6 +70,7 @@
               --set NIXNETES_OUTER_LAUNCHER ${launcher} \
               --set NIXNETES_UNSHARE ${pkgs.util-linux}/bin/unshare \
               --set NIXNETES_RM ${pkgs.coreutils}/bin/rm \
+              --set NIXNETES_VOLUME_GUARD ${volumeGuard}/bin/nixnetes-volume-guard \
               --set NIXNETES_TRUE ${pkgs.coreutils}/bin/true \
               --set NIXNETES_CLIENT ${pkgs.kubectl}/bin/kubectl \
               --set NIXNETES_K3S ${runtime}/bin/k3s \

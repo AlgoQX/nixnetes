@@ -18,28 +18,31 @@ const learnerSchema = 5
 var validName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
 
 type State struct {
-	Schema           int        `json:"schema"`
-	Learner          bool       `json:"learner,omitempty"`
-	Persistent       bool       `json:"persistent,omitempty"`
-	PersistentDev    uint64     `json:"persistent_dev,omitempty"`
-	PersistentInode  uint64     `json:"persistent_inode,omitempty"`
-	Name             string     `json:"name"`
-	Runtime          string     `json:"runtime"`
-	Client           string     `json:"client"`
-	Launcher         string     `json:"launcher"`
-	Backend          string     `json:"backend"`
-	APIPort          int        `json:"api_port"`
-	DemoPort         int        `json:"demo_port"`
-	Memory           int        `json:"memory_mib"`
-	SwapMiB          *int       `json:"swap_mib,omitempty"`
-	Cores            int        `json:"cores"`
-	PIDLimits        *pidLimits `json:"pid_limits,omitempty"`
-	Token            string     `json:"token"`
-	ServerInvocation string     `json:"server_invocation"`
-	ServerCGroup     string     `json:"server_cgroup"`
-	DataDev          uint64     `json:"data_dev"`
-	DataInode        uint64     `json:"data_inode"`
-	MappingDigest    string     `json:"mapping_digest"`
+	Schema              int        `json:"schema"`
+	Learner             bool       `json:"learner,omitempty"`
+	Persistent          bool       `json:"persistent,omitempty"`
+	PersistentDev       uint64     `json:"persistent_dev,omitempty"`
+	PersistentInode     uint64     `json:"persistent_inode,omitempty"`
+	PersistentMapDigest string     `json:"persistent_map_digest,omitempty"`
+	PersistentMappedUID uint32     `json:"persistent_mapped_uid,omitempty"`
+	PersistentMappedGID uint32     `json:"persistent_mapped_gid,omitempty"`
+	Name                string     `json:"name"`
+	Runtime             string     `json:"runtime"`
+	Client              string     `json:"client"`
+	Launcher            string     `json:"launcher"`
+	Backend             string     `json:"backend"`
+	APIPort             int        `json:"api_port"`
+	DemoPort            int        `json:"demo_port"`
+	Memory              int        `json:"memory_mib"`
+	SwapMiB             *int       `json:"swap_mib,omitempty"`
+	Cores               int        `json:"cores"`
+	PIDLimits           *pidLimits `json:"pid_limits,omitempty"`
+	Token               string     `json:"token"`
+	ServerInvocation    string     `json:"server_invocation"`
+	ServerCGroup        string     `json:"server_cgroup"`
+	DataDev             uint64     `json:"data_dev"`
+	DataInode           uint64     `json:"data_inode"`
+	MappingDigest       string     `json:"mapping_digest"`
 }
 
 var validToken = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -48,8 +51,10 @@ func (s *State) serverUnit() string  { return "nixnetes-" + s.Token + "-server.s
 func (s *State) description() string { return "Nixnetes managed server " + s.Token }
 
 type location struct {
-	root, dir, name string
-	lock            *os.File
+	root, dir, name   string
+	lock              *os.File
+	rootDir           *os.File
+	activePurgeIntent *persistentPurgeIntent
 }
 
 func rootPath(explicit string) (string, error) {
@@ -99,7 +104,17 @@ func openLocationMaybeAbsent(root, name string, create, allowAbsent bool) (*loca
 	if err != nil {
 		return nil, err
 	}
-	defer rootDir.Close()
+	keepRoot := false
+	defer func() {
+		if !keepRoot {
+			rootDir.Close()
+		}
+	}()
+	// An interrupted persistent purge can outlive its CLI. Checking merely
+	// the lock cannot prove that an earlier destructive helper is gone.
+	if err = refusePendingPurge(rootDir); err != nil {
+		return nil, err
+	}
 	p := filepath.Join(root, ".lock")
 	fd, err := syscall.Openat(int(rootDir.Fd()), ".lock", syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if err != nil {
@@ -118,7 +133,14 @@ func openLocationMaybeAbsent(root, name string, create, allowAbsent bool) (*loca
 		}
 		return nil, err
 	}
-	l := &location{root: root, dir: filepath.Join(root, name), name: name, lock: f}
+	l := &location{root: root, dir: filepath.Join(root, name), name: name, lock: f, rootDir: rootDir}
+	keepRoot = true
+	// Recheck after flock: another CLI may have created an intent between
+	// our first check and acquiring the lifecycle lock.
+	if err = refusePendingPurge(rootDir); err != nil {
+		l.close()
+		return nil, err
+	}
 	child, err := openPrivateChild(rootDir, name, create)
 	if err != nil {
 		if allowAbsent && errors.Is(err, os.ErrNotExist) {
@@ -137,7 +159,12 @@ func openLocationMaybeAbsent(root, name string, create, allowAbsent bool) (*loca
 // Closing only this reference preserves the flock while an inherited
 // pinned client descriptor is alive. Explicit LOCK_UN would unlock the
 // shared open file description even if a writer still holds it.
-func (l *location) close()               { l.lock.Close() }
+func (l *location) close() {
+	l.lock.Close()
+	if l.rootDir != nil {
+		l.rootDir.Close()
+	}
+}
 func (l *location) path(s string) string { return filepath.Join(l.dir, s) }
 
 func secureRead(path string, max int64) ([]byte, error) {
@@ -208,6 +235,9 @@ func (l *location) read() (*State, error) {
 	// down/purge can clean the exact owned unit. Up and live reads fail closed.
 	if (!s.Persistent && (s.PersistentInode != 0 || s.PersistentDev != 0)) || (s.PersistentInode == 0 && s.PersistentDev != 0) || (s.PersistentInode != 0 && (s.DataInode == 0 || s.PersistentDev != s.DataDev)) {
 		return nil, errors.New("invalid persistent volume identity")
+	}
+	if (!s.Persistent && !s.mappingEmpty()) || (!s.mappingEmpty() && !s.mappingRecorded()) {
+		return nil, errors.New("invalid recorded persistent namespace mapping")
 	}
 	if s.PIDLimits != nil {
 		if e := s.PIDLimits.validate(); e != nil {

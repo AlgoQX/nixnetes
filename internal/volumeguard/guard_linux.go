@@ -19,10 +19,10 @@ import (
 const (
 	// O_PATH is Linux-specific and lets us inspect a symlink or special
 	// file without following it or opening a device/FIFO for IO.
-	oPath      = 0x200000
-	maxEntries = 250000
-	maxDepth   = 64
-	maxBytes   = uint64(1 << 30)
+	oPath        = 0x200000
+	maxEntries   = 250000
+	maxDepth     = 64
+	minFreeBytes = uint64(256 << 20)
 )
 
 func MountID(fd int) (uint64, error) {
@@ -109,6 +109,9 @@ func Prepare(data string, dev, ino uint64) error {
 		return e
 	}
 	defer d.Close()
+	if e = CheckBacking(d); e != nil {
+		return e
+	}
 	ds, e := Identity(d)
 	if e != nil || ds.Uid != 0 || ds.Mode&07777 != 0700 {
 		return errors.New("unowned data root")
@@ -149,6 +152,15 @@ func Prepare(data string, dev, ino uint64) error {
 	if e = b.walk(v, 0); e != nil {
 		return e
 	}
+	// This is a startup headroom gate, not a filesystem quota. Use the
+	// checked volume descriptor; never inspect or modify unrelated paths.
+	var fs syscall.Statfs_t
+	if e = syscall.Fstatfs(int(v.Fd()), &fs); e != nil {
+		return fmt.Errorf("persistent volume availability check failed: %w", e)
+	}
+	if e = verifyFreeSpace(int64(fs.Frsize), uint64(fs.Bavail)); e != nil {
+		return e
+	}
 	if initial {
 		if b.entries != 0 {
 			return errors.New("uninitialized persistent volume not empty")
@@ -169,9 +181,28 @@ func Prepare(data string, dev, ino uint64) error {
 	return nil
 }
 
+// Guard metadata traversal, not accumulated database file sizes. WAL and
+// heap segments may legitimately exceed declared PV scheduling capacity.
 type scanBudget struct {
-	mount, dev, bytes uint64
-	entries           int
+	mount, dev uint64
+	entries    int
+}
+
+func verifyFreeSpace(blockSize int64, available uint64) error {
+	if blockSize <= 0 {
+		return errors.New("invalid persistent volume free-space metadata")
+	}
+	// Compare block counts with an overflow-free ceil division; do not
+	// multiply arbitrary kernel-reported values into a byte counter.
+	b := uint64(blockSize)
+	required := minFreeBytes / b
+	if minFreeBytes%b != 0 {
+		required++
+	}
+	if available < required {
+		return errors.New("persistent volume has less than 256 MiB available; retain data and inspect free space")
+	}
+	return nil
 }
 
 func (b *scanBudget) walk(dir *os.File, depth int) error {
@@ -247,20 +278,22 @@ func (b *scanBudget) entry(parent *os.File, name string, depth int) error {
 }
 
 func (b *scanBudget) validateEntry(st syscall.Stat_t) error {
-	if (st.Uid != 999 && st.Uid != 0) || (st.Gid != 999 && st.Gid != 0) || st.Mode&07022 != 0 {
+	if (st.Uid != 999 && st.Uid != 0) || (st.Gid != 999 && st.Gid != 0) || st.Mode&05022 != 0 {
 		return errors.New("unexpected ownership or writable/special mode inside persistent volume")
 	}
 	switch st.Mode & syscall.S_IFMT {
 	case syscall.S_IFREG:
-		if st.Nlink != 1 || st.Size < 0 {
-			return errors.New("linked or invalid persistent file")
+		if st.Nlink != 1 || st.Size < 0 || st.Mode&02000 != 0 {
+			return errors.New("linked, setgid or invalid persistent file")
 		}
-		if uint64(st.Size) > maxBytes-b.bytes {
-			return errors.New("volume exceeds preflight logical-size bound; retain data for inspection")
-		}
-		b.bytes += uint64(st.Size)
 		return nil
 	case syscall.S_IFDIR:
+		// The checked 02770/GID999 volume root makes child directories
+		// inherit SGID. Accept only that expected group on directories;
+		// retain the setuid/sticky/group-write/world-write refusals above.
+		if st.Mode&02000 != 0 && st.Gid != 999 {
+			return errors.New("unexpected setgid directory group inside persistent volume")
+		}
 		return nil
 	default:
 		return errors.New("symlink or special file inside persistent volume")

@@ -30,6 +30,7 @@ func persistentPurgeFixture(t *testing.T, data bool) (*location, *State) {
 		if err = recordData(l, s, "fixture-mapping"); err != nil {
 			t.Fatal(err)
 		}
+		setFixturePersistentMapping(t, l, s)
 	}
 	return l, s
 }

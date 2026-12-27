@@ -34,7 +34,11 @@ func snapshotTarget(ctx context.Context, m manager, o options) (generation, bool
 	if e != nil {
 		return generation{}, false, e
 	}
+	e = refusePendingPurge(d)
 	d.Close()
+	if e != nil {
+		return generation{}, false, e
+	}
 	l := &location{root: o.root, dir: filepath.Join(o.root, o.name), name: o.name}
 	s, e := l.read()
 	if errors.Is(e, os.ErrNotExist) {

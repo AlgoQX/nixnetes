@@ -1,18 +1,18 @@
 # Runs as namespace root only after independently establishing isolation.
 set -euo pipefail
 fail(){ printf 'nixnetes inner: %s\n' "$*" >&2; exit 1; }
-[[ "$#" -eq 9 || ( "$#" -eq 10 && "${10}" = learner ) || ( "$#" -eq 12 && "${10}" = persistent ) ]] || fail 'invalid inner arguments'
+[[ "$#" -eq 9 || ( "$#" -eq 10 && "${10}" = learner ) || ( "$#" -eq 13 && "${10}" = persistent ) ]] || fail 'invalid inner arguments'
 learner_args=()
 learner_layout=false
 [[ "$#" -ne 10 ]] || learner_layout=true
 persistent_layout=false
-[[ "$#" -ne 12 ]] || persistent_layout=true
+[[ "$#" -ne 13 ]] || persistent_layout=true
 data=$1; node=$2; hostnet=$3; hostmnt=$4; hostuser=$5; hostpid=$6; tasks=$7; podpids=$8; maxpods=$9
 [[ "$data" = /* && "$(readlink -f -- "$data")" = "$data" && -d "$data" && ! -L "$data" ]] || fail 'noncanonical managed data'
 [[ "$data" != /run && "$data" != /run/* ]] || fail 'managed data must be outside the isolated runtime mount'
 if "$persistent_layout"; then
-  [[ "${11}" =~ ^[0-9]+$ && "${12}" =~ ^[1-9][0-9]*$ ]] || fail 'invalid persistent volume identity'
-  case "$data" in /etc|/etc/*|/var/lib|/var/lib/*|/var/log|/var/log/*) fail 'managed data must be outside private mount paths';; esac
+  [[ "${11}" =~ ^[0-9]+$ && "${12}" =~ ^[1-9][0-9]*$ && "${13}" =~ ^[0-9a-f]{64}$ ]] || fail 'invalid persistent volume identity'
+  case "$data" in /etc|/etc/*|/var/lib|/var/lib/*|/var/log|/var/log/*|/tmp|/tmp/*|/var/tmp|/var/tmp/*|/dev/shm|/dev/shm/*) fail 'managed data must be outside private or temporary mount paths';; esac
 fi
 if "$learner_layout"; then
   case "$data" in /tmp|/tmp/*|/var|/var/*) fail 'managed data must be outside learner private tmp/var mounts';; esac
@@ -351,7 +351,7 @@ fi
 # No helper or API access is available outside the verified child namespace.
 if "$persistent_layout"; then
   [[ -x "${NIXNETES_VOLUME_GUARD:-}" && "$NIXNETES_VOLUME_GUARD" = /nix/store/* ]] || fail 'pinned volume guard unavailable'
-  "$NIXNETES_VOLUME_GUARD" "$data" "$hostuser" "${11}" "${12}" || fail 'persistent volume preflight refused; data retained'
+  "$NIXNETES_VOLUME_GUARD" "$data" "$hostuser" "${11}" "${12}" "${13}" || fail 'persistent volume preflight refused; data retained'
 fi
 # This is the first topology-changing point inside the child namespaces.
 if "$learner_layout"; then learner_private_layout; fi
@@ -369,6 +369,14 @@ mount --bind /dev/null /dev/kmsg
 printf '1\n' > /proc/sys/net/ipv4/ip_forward
 # Perform only the preflighted leaf replacements inside the private mounts.
 for d in "${private_children[@]}"; do private_child "$d"; done
+# Pure option predicate; both read/write and safety flags are required.
+# BEGIN persistent-mount-options
+persistent_mount_options(){
+  local opts="$1" opt
+  [[ ",$opts," = *",rw,"* && ",$opts," != *",ro,"* ]] || return 1
+  for opt in nosuid nodev noexec; do [[ ",$opts," = *",$opt,"* ]] || return 1; done
+}
+# END persistent-mount-options
 if "$persistent_layout"; then
   source="$data/persistent/postgres"; target=/var/lib/nixnetes-postgres
   [[ "$(readlink -f -- "$source")" = "$source" && "$(stat -Lc '%d:%i' -- "$source")" = "${11}:${12}" ]] || fail 'persistent volume source changed'
@@ -377,7 +385,7 @@ if "$persistent_layout"; then
   active_mount "$target" "$target" ""
   [[ "$(stat -Lc '%d:%i' -- "$target")" = "${11}:${12}" ]] || fail 'persistent mount source identity mismatch'
   opts="$(findmnt -rn -o OPTIONS --id "$active_mount_id" --target "$target")" || fail 'persistent mount options unreadable'
-  for opt in nosuid nodev noexec; do [[ ",$opts," = *",$opt,"* ]] || fail 'persistent mount option missing'; done
+  persistent_mount_options "$opts" || fail 'persistent mount not writable or safety options missing'
 fi
 mkdir -p -- "$data/kl" "$data/logs/pods" "$data/logs/containers"
 for d in "$data/kl" "$data/logs/pods" "$data/logs/containers"; do [[ "$(readlink -f -- "$d")" = "$d" && ! -L "$d" ]] || fail 'unsafe managed mount source'; done

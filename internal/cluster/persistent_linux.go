@@ -41,6 +41,11 @@ func persistentVolumeIdentity(data *os.File, s *State) (syscall.Stat_t, error) {
 	if e != nil || st.Ino == 0 || st.Uid != uint32(os.Getuid()) || (st.Mode&07777 != 0700 && st.Mode&07777 != 02770) || uint64(st.Dev) != s.DataDev {
 		return zero, errors.New("invalid persistent volume root")
 	}
+	if !s.mappingRecorded() ||
+		(st.Mode&07777 == 0700 && st.Gid != uint32(os.Getgid())) ||
+		(st.Mode&07777 == 02770 && st.Gid != s.PersistentMappedGID) {
+		return zero, errors.New("persistent volume group or recorded mapping mismatch")
+	}
 	return st, nil
 }
 
@@ -64,10 +69,37 @@ func verifyPersistentVolume(l *location, s *State) error {
 	return nil
 }
 
+// New operations against a running persistent generation must still match the
+// host allocation recorded before startup. A stopped/ordinary down deliberately
+// skips this check: it must remain possible to stop and retain old data after a
+// host mapping change. The lookup argument permits synthetic verification
+// without changing the host's subordinate ID files.
+func verifyLivePersistentVolume(l *location, s *State, lookup func() (volumeguard.Mapping, error)) error {
+	if !s.Persistent {
+		return nil
+	}
+	mapping, err := lookup()
+	if err != nil {
+		return errors.New("current persistent namespace mapping unavailable; stop and retain data")
+	}
+	digest, err := mapping.Digest()
+	if err != nil {
+		return errors.New("current persistent namespace mapping invalid; stop and retain data")
+	}
+	uid, gid, err := mapping.WorkloadIDs()
+	if err != nil || !s.mappingRecorded() || digest != s.PersistentMapDigest || uid != s.PersistentMappedUID || gid != s.PersistentMappedGID {
+		return errors.New("live persistent namespace mapping changed; stop and retain data")
+	}
+	return verifyPersistentVolume(l, s)
+}
+
 // Called only during stopped/exact-generation preparation under lifecycle lock.
 func preparePersistent(l *location, s *State) error {
 	if !s.Persistent {
 		return nil
+	}
+	if !s.mappingRecorded() {
+		return errors.New("persistent namespace mapping unavailable; retain data")
 	}
 	cluster, data, e := l.credentialDirectories(s, false)
 	if e != nil {

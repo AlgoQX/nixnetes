@@ -104,9 +104,9 @@ func parse(cmd string, args []string, errout io.Writer) (options, []string, erro
 		return o, nil, errors.New("learner and persistent modes are mutually exclusive")
 	}
 	if o.persistent {
-		for _, masked := range []string{"/run", "/etc", "/var/lib", "/var/log"} {
+		for _, masked := range []string{"/run", "/etc", "/var/lib", "/var/log", "/tmp", "/var/tmp", "/dev/shm"} {
 			if o.root == masked || strings.HasPrefix(o.root, masked+"/") {
-				return o, nil, errors.New("persistent state must be outside private mount paths")
+				return o, nil, errors.New("persistent state must be outside private or temporary mount paths")
 			}
 		}
 	}
@@ -457,6 +457,11 @@ func Run(args []string, out, errout io.Writer) (result error) {
 	if os.Geteuid() == 0 {
 		return errors.New("refusing root; only rootless Linux is supported")
 	}
+	if cmd != "doctor" {
+		if e = refusePendingPurgeAtPath(o.root); e != nil {
+			return e
+		}
+	}
 	ctx := context.Background()
 	if cmd == "down" {
 		var cancel context.CancelFunc
@@ -557,7 +562,7 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		return errors.New("active unit invocation not recorded; refuse adoption; private state retained for inspection")
 	}
 	if u.running() {
-		if e = verifyPersistentVolume(l, s); e != nil {
+		if e = verifyLivePersistentVolume(l, s, expectedPersistentMapping); e != nil {
 			return e
 		}
 		if u.CGroup != s.ServerCGroup {
@@ -722,6 +727,18 @@ func prepare(l *location, s *State, r runtimeConfig) (string, error) {
 	if e != nil {
 		return "", e
 	}
+	if s.Persistent {
+		if e = checkPersistentBacking(l); e != nil {
+			return "", e
+		}
+		mapping, err := expectedPersistentMapping()
+		if err != nil {
+			return "", err
+		}
+		if e = recordPersistentMapping(l, s, mapping); e != nil {
+			return "", e
+		}
+	}
 	if e = recordData(l, s, digest); e != nil {
 		return "", e
 	}
@@ -778,7 +795,7 @@ func serverArgs(l *location, s *State, rkstate string) []string {
 	if s.Learner {
 		args = append(args, "learner")
 	} else if s.Persistent {
-		args = append(args, "persistent", strconv.FormatUint(s.PersistentDev, 10), strconv.FormatUint(s.PersistentInode, 10))
+		args = append(args, "persistent", strconv.FormatUint(s.PersistentDev, 10), strconv.FormatUint(s.PersistentInode, 10), s.PersistentMapDigest)
 	}
 	return args
 }
@@ -950,7 +967,7 @@ func up(interrupt context.Context, m manager, l *location, o options, r runtimeC
 		return errors.New("active unit invocation not recorded; refuse adoption; private state retained for inspection")
 	}
 	if u.running() {
-		if e = verifyPersistentVolume(l, s); e != nil {
+		if e = verifyLivePersistentVolume(l, s, expectedPersistentMapping); e != nil {
 			return e
 		}
 		if u.CGroup != s.ServerCGroup {
@@ -1392,6 +1409,21 @@ func downContext(ctx context.Context, m manager, l *location, s *State, o option
 		if e := verifyPersistentPurge(l, s); e != nil {
 			return fmt.Errorf("stopped, but persistent purge refused; private state retained: %w", e)
 		}
+		if e := preflightPurgeMetadata(l, s, true, true); e != nil {
+			return fmt.Errorf("stopped, but purge metadata preflight refused; private state retained: %w", e)
+		}
+	}
+	// Persist a refusal-only intent before any credential or data mutation.
+	// It is deliberately left on every failure or interruption. Only this
+	// synchronous invocation can clear it after exact durable completion.
+	var intent *persistentPurgeIntent
+	if o.purge && s.Persistent {
+		var e error
+		intent, e = beginPersistentPurgeIntent(l, s)
+		if e != nil {
+			return fmt.Errorf("stopped, but persistent purge intent refused; private state retained: %w", e)
+		}
+		defer intent.close()
 	}
 	// Do not clear ownership metadata or touch nested files until the
 	// exact recorded directory and marker have been checked and anchored.
@@ -1430,33 +1462,37 @@ func downContext(ctx context.Context, m manager, l *location, s *State, o option
 		if contextExpired(ctx) {
 			return errors.New("down budget expired after data cleanup; state retained for retry")
 		}
+		if intent != nil {
+			if e := intent.confirmDataRemoved(); e != nil {
+				return fmt.Errorf("persistent purge completion unconfirmed; intent retained: %w", e)
+			}
+		}
 		// Check all remaining entries before removing the ownership marker,
 		// so a failed purge never discards metadata due to an unknown file.
-		entries, e := os.ReadDir(l.dir)
-		if e != nil {
-			return e
-		}
-		for _, entry := range entries {
-			switch entry.Name() {
-			case "state.json", "server.log", ".nixnetes-data-owner":
-			default:
-				return errors.New("unknown state entry; refusing deletion")
-			}
+		if e := preflightPurgeMetadata(l, s, false, false); e != nil {
+			return fmt.Errorf("stopped, but final metadata recheck refused; private state retained: %w", e)
 		}
 		if contextExpired(ctx) {
 			return errors.New("down budget expired before final metadata removal; state retained for retry")
 		}
+		if intent != nil {
+			if e := intent.finalize(); e != nil {
+				return fmt.Errorf("persistent purge finalization incomplete; inspect state root and intent status manually: %w", e)
+			}
+			fmt.Fprintf(out, "stopped and purged %s\n", s.Name)
+			return nil
+		}
 		// Final short local metadata operations form one phase: no external
 		// command and no deadline-induced interruption after marker unlink.
 		for _, name := range []string{"server.log", ".nixnetes-data-owner"} {
-			if e = os.Remove(l.path(name)); e != nil && !errors.Is(e, os.ErrNotExist) {
+			if e := os.Remove(l.path(name)); e != nil && !errors.Is(e, os.ErrNotExist) {
 				return e
 			}
 		}
-		if e = os.Remove(l.path("state.json")); e != nil {
+		if e := os.Remove(l.path("state.json")); e != nil {
 			return e
 		}
-		if e = os.Remove(l.dir); e != nil {
+		if e := os.Remove(l.dir); e != nil {
 			return e
 		}
 		fmt.Fprintf(out, "stopped and purged %s\n", s.Name)

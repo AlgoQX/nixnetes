@@ -301,7 +301,9 @@ rejects unrecorded/existing replacement roots, mount crossings and links;
 inside the already verified child user/mount/PID/network namespaces a
 pinned helper walks the tree descriptor-relative without following symlinks
 or opening devices and refuses hardlinked regular files, unexpected UID/GID,
-special/writable modes and unsupported mount identity. Root directory only
+special/writable modes and unsupported mount identity. Nested directories
+may inherit the root's setgid mode only with GID999; setuid, sticky,
+group/other write and setgid regular files remain refused. Root directory only
 is initialized from empty namespace-root-owned 0700 to namespace UID0,
 GID999 and 02770; this exact child root is bind-mounted on private
 `/var/lib/nixnetes-postgres` with identity plus nosuid/nodev/noexec readback.
@@ -329,8 +331,13 @@ spec:
       storage: 1Gi
 ```
 
-Use an official reviewed pre-cached PostgreSQL Debian image running UID/GID
-999, `imagePullPolicy: Never`, `PGDATA=/data/pgdata`, PVC mounted at `/data`,
+Use an official reviewed pre-cached PostgreSQL image whose exact immutable
+digest has been verified offline to support the PostgreSQL UID/GID 999
+contract (verify the image's postgres account and actual container effective
+UID/GID, not a tag or distribution assumption). A Debian variant may meet
+this contract, but a different UID/GID, including any Alpine variant that
+does not match, is unsupported; do not remap, chown or relax the guard to
+make an image fit. No image is claimed verified here. Use `imagePullPolicy: Never`, `PGDATA=/data/pgdata`, PVC mounted at `/data`,
 bounded separate emptyDir for `/tmp` and `/var/run/postgresql`, explicitly
 non-root, all capabilities dropped, no service-account token, read-only
 container root, requests/limits, fsync and synchronous_commit enabled.
@@ -344,11 +351,16 @@ before this experiment. No runtime pull, egress, host socket or ad hoc
 image import bypass is authorized by this profile.
 
 **Limits:** Kubernetes 1Gi capacity is scheduling metadata, not filesystem
-quota. The preflight scan bounds depth (64), entries (250,000), and logical
-regular-file bytes (1Gi) on startup; it does not enforce live disk quota,
-physical blocks or runtime growth. A large database may be refused on next
-boot with data retained. Use bounded synthetic data and monitor actual
-allocated bytes/free space; if real quota isolation is required, do not use
+quota. The metadata-only preflight scan bounds directory depth (64) and
+entries (250,000); it does not read file contents or enforce live disk quota,
+physical blocks or runtime growth. Valid accumulated database/WAL file
+sizes do not by themselves refuse restart. The checked volume descriptor
+must report at least 256 MiB available to unprivileged users at startup
+(this is minimal headroom, not sufficient capacity for every workload,
+a reservation or an enforceable quota). Low or unknown free space refuses
+startup with data retained; inspect safely rather than removing database
+files or purging to recover. Use bounded synthetic data and monitor actual
+allocated bytes/free space continuously; if real quota isolation is required, do not use
 this prototype. A real per-volume quota or dedicated separately approved
 storage filesystem requires additional design, host prerequisites and
 independent tests. No dynamic storage, CSI, encryption, HA, automatic
@@ -361,7 +373,18 @@ recover from a failed DB startup. **`down --purge` intentionally deletes
 verified PostgreSQL data** and the owned cluster, only after stop and
 listener/identity confirmation. Missing/mismatched volume root or uncertain
 unrecorded path refuses purge; inspect manually, never force-unlock or
-blindly remove paths. The Retain reclaim policy is not a backup; removing
+blindly remove paths. A persistent purge creates a private root-wide
+refusal marker before credential or data cleanup. An interrupted purge
+leaves that marker and blocks lifecycle operations, including new cluster
+creation, in the same state root. Only the original synchronous operation
+can clear it after confirmed data and cluster removal. No automatic
+recovery or resumed deletion is supported; inspect interrupted operations
+manually. Older binaries do not recognize this marker: do not mix versions
+or roll back to an older CLI against a pending state root. This guard is
+for cooperating current CLIs in trusted rootless development, not
+protection against same-UID filesystem manipulation, and actual process
+death/filesystem durability acceptance remains outstanding. The Retain
+reclaim policy is not a backup; removing
 a PVC can leave PV Released. Before an explicit purge, export and test
 restoring a synthetic backup into a fresh separately owned lab. Both pins
 must independently prove DB init, ordinary PVC binding, committed-row and

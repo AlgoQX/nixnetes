@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -174,6 +175,56 @@ func verifyPersistentPurge(l *location, s *State) error {
 	return nil
 }
 
+var purgeLearnerStageName = regexp.MustCompile(`^\.learner-stage-[0-9a-f]{32}$`)
+
+// Validate the entire cluster top-level inventory before any credential or
+// recursive data removal. Repeat after credential cleanup and after managed
+// data removal. Unknown or malformed entries are retained rather than
+// discovered only after the data tree is gone. This is not crash recovery;
+// the existing trust boundary excludes concurrent hostile same-UID changes.
+func preflightPurgeMetadata(l *location, s *State, allowData, allowExports bool) error {
+	cluster, data, e := l.credentialDirectories(s, true)
+	if e != nil {
+		return e
+	}
+	defer cluster.Close()
+	if data != nil {
+		defer data.Close()
+		if !allowData {
+			return errors.New("managed data still present; retain metadata")
+		}
+	}
+	names, e := cluster.Readdirnames(129)
+	if e != nil && e != io.EOF {
+		return e
+	}
+	if len(names) > 128 {
+		return errors.New("purge metadata entry bound exceeded")
+	}
+	for _, name := range names {
+		switch {
+		case name == "data":
+			if !allowData || data == nil {
+				return errors.New("unverified data entry; retain metadata")
+			}
+			continue
+		case name == "state.json", name == "server.log", name == ".nixnetes-data-owner":
+		case allowExports && name == "kubeconfig.json":
+		case allowExports && s.Learner && (name == learnerCredentialName || purgeLearnerStageName.MatchString(name)):
+		default:
+			return errors.New("unknown state entry; refusing deletion")
+		}
+		f, err := privateOpenAt(cluster, name)
+		if err != nil {
+			return fmt.Errorf("malformed purge metadata entry; retain metadata: %w", err)
+		}
+		if e = f.Close(); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
 // Caller has verified both exact service identities stopped and cgroups empty,
 // and retains the root-wide lifecycle lock. No shell evaluation is used.
 func purgeManagedData(l *location, s *State) error {
@@ -189,6 +240,21 @@ func purgeManagedDataContext(parent context.Context, l *location, s *State) erro
 	// missing-data shortcut. This also protects direct internal callers.
 	if e := verifyPersistentPurge(l, s); e != nil {
 		return e
+	}
+	if e := preflightPurgeMetadata(l, s, true, false); e != nil {
+		return fmt.Errorf("purge metadata recheck refused: %w", e)
+	}
+	if s.Persistent {
+		p := l.activePurgeIntent
+		if p == nil || p.record.Token != s.Token || p.record.Name != s.Name {
+			return errors.New("persistent purge has no live durable intent")
+		}
+		if e := p.verifyCluster(); e != nil {
+			return e
+		}
+		if e := p.verifyMarker(); e != nil {
+			return e
+		}
 	}
 	if _, e := os.Lstat(l.path("data")); errors.Is(e, os.ErrNotExist) {
 		return nil
@@ -221,7 +287,22 @@ func purgeManagedDataContext(parent context.Context, l *location, s *State) erro
 	// CommandContext.Run waits/reaps that data-mutating process before
 	// the caller can release its lifecycle lock. --kill-child implies
 	// --fork and would allow the wrapper to die before rm is reaped.
-	if e = runDirectCleanup(ctx, unshare, cleanupArgs(rm, l.path("data")), []string{"PATH=" + path, "LANG=C.UTF-8"}); e != nil {
+	args := cleanupArgs(rm, l.path("data"))
+	if s.Persistent {
+		guard := os.Getenv("NIXNETES_VOLUME_GUARD")
+		if !s.mappingRecorded() || !isStorePath(guard) || syscall.Access(guard, 1) != nil {
+			return errors.New("persistent cleanup mapping or pinned guard unavailable; retain data")
+		}
+		mapping, err := expectedPersistentMapping()
+		if err != nil {
+			return err
+		}
+		args, err = persistentCleanupArgs(guard, rm, l.path("data"), s, mapping)
+		if err != nil {
+			return err
+		}
+	}
+	if e = runDirectCleanup(ctx, unshare, args, []string{"PATH=" + path, "LANG=C.UTF-8"}); e != nil {
 		return fmt.Errorf("managed namespace cleanup incomplete; retaining ownership metadata: %w", e)
 	}
 	if _, e = os.Lstat(l.path("data")); !errors.Is(e, os.ErrNotExist) {

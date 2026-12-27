@@ -1,18 +1,18 @@
 # Sourced into a Nix-pinned shell executable; invoked only by owned user unit.
 set -euo pipefail
 fail(){ printf 'nixnetes outer: %s\n' "$*" >&2; exit 1; }
-[[ "$#" -eq 8 || ( "$#" -eq 9 && "${9}" = learner ) || ( "$#" -eq 11 && "${9}" = persistent ) ]] || fail 'invalid launcher arguments'
+[[ "$#" -eq 8 || ( "$#" -eq 9 && "${9}" = learner ) || ( "$#" -eq 12 && "${9}" = persistent ) ]] || fail 'invalid launcher arguments'
 mode_args=()
 if [[ "$#" -eq 9 ]]; then mode_args=(learner); fi
-if [[ "$#" -eq 11 ]]; then
-  [[ "${10}" =~ ^[0-9]+$ && "${11}" =~ ^[1-9][0-9]*$ ]] || fail 'invalid persistent volume identity'
-  mode_args=(persistent "${10}" "${11}")
+if [[ "$#" -eq 12 ]]; then
+  [[ "${10}" =~ ^[0-9]+$ && "${11}" =~ ^[1-9][0-9]*$ && "${12}" =~ ^[0-9a-f]{64}$ ]] || fail 'invalid persistent volume identity'
+  mode_args=(persistent "${10}" "${11}" "${12}")
 fi
 data=$1; api=$2; demo=$3; node=$4; rkstate=$5; tasks=$6; podpids=$7; maxpods=$8
 [[ "$data" = /* && "$(readlink -f -- "$data")" = "$data" && -d "$data" && ! -L "$data" ]] || fail 'noncanonical managed data'
 [[ "$data" != /run && "$data" != /run/* ]] || fail 'managed data must be outside the isolated runtime mount'
-if [[ "$#" -eq 11 ]]; then
-  case "$data" in /etc|/etc/*|/var/lib|/var/lib/*|/var/log|/var/log/*) fail 'managed data must be outside private mount paths';; esac
+if [[ "$#" -eq 12 ]]; then
+  case "$data" in /etc|/etc/*|/var/lib|/var/lib/*|/var/log|/var/log/*|/tmp|/tmp/*|/var/tmp|/var/tmp/*|/dev/shm|/dev/shm/*) fail 'managed data must be outside private or temporary mount paths';; esac
 fi
 if [[ "$#" -eq 9 ]]; then
   case "$data" in /tmp|/tmp/*|/var|/var/*) fail 'managed data must be outside learner private tmp/var mounts';; esac
