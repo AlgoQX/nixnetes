@@ -293,11 +293,17 @@ func validateKubectlArgs(args []string) error {
 	if len(args) == 0 {
 		return errors.New("provide kubectl arguments after --")
 	}
+	if strings.HasPrefix(args[0], "-") {
+		return errors.New("provide the kubectl subcommand first; place flags after it")
+	}
+	if args[0] == "plugin" || args[0] == "edit" || args[0] == "kuberc" {
+		return errors.New("host plugin, editor and kuberc commands are disabled in the private client")
+	}
 	if args[0] == "config" {
 		return errors.New("kubectl config is disabled; use the explicit project kubeconfig directly if desired")
 	}
 	for _, a := range args {
-		for _, flag := range []string{"--kubeconfig", "--server", "--context", "--cluster", "--user", "--token", "--certificate-authority", "--client-certificate", "--client-key", "--insecure-skip-tls-verify", "--tls-server-name", "--proxy-url", "--request-timeout", "--cache-dir"} {
+		for _, flag := range []string{"--kubeconfig", "--server", "--context", "--cluster", "--user", "--token", "--certificate-authority", "--client-certificate", "--client-key", "--insecure-skip-tls-verify", "--tls-server-name", "--proxy-url", "--request-timeout", "--cache-dir", "--kuberc", "--enable-alpha-plugins", "--enable-exec", "--enable-helm"} {
 			if a == flag || len(a) > len(flag) && a[:len(flag)+1] == flag+"=" {
 				return fmt.Errorf("%s override is not allowed", flag)
 			}

@@ -145,7 +145,7 @@ func TestStateGuard(t *testing.T) {
 	}
 }
 func TestArgumentProtection(t *testing.T) {
-	for _, args := range [][]string{{"get", "pods", "--server=x"}, {"get", "--kubeconfig", "/home/user/config"}, {"config", "view"}, {"get", "-shttps://evil"}, {"get", "--context=x"}, {"get", "--cache-dir=/tmp/unsafe"}} {
+	for _, args := range [][]string{{"get", "pods", "--server=x"}, {"get", "--kubeconfig", "/home/user/config"}, {"config", "view"}, {"get", "-shttps://evil"}, {"get", "--context=x"}, {"get", "--cache-dir=/tmp/unsafe"}, {"get", "--kuberc=/tmp/unsafe"}, {"plugin", "list"}, {"edit", "pod"}, {"kustomize", "--enable-exec"}, {"kuberc", "view"}, {"--namespace", "default", "edit", "pod"}} {
 		if validateKubectlArgs(args) == nil {
 			t.Fatalf("accepted: %v", args)
 		}
@@ -361,6 +361,8 @@ func TestPrivateStandaloneClientDeadline(t *testing.T) {
 	fake := "#!" + bash + "\n" + `set -eu
 [ "$HOME" = "$XDG_CACHE_HOME/.." ] || [ "${XDG_CACHE_HOME%/cache}" = "$HOME" ]
 [ "$KUBECONFIG" = /dev/null ]
+[ "$PATH" = "" ]
+[ "$KUBECTL_KUBERC" = false ]
 [ "$1" = --kubeconfig ]
 [ "$3" = --cache-dir ]
 [ "$4" = "$XDG_CACHE_HOME" ]
@@ -415,5 +417,68 @@ printf '%s\n' "$6" >> "$HOME/calls"
 	}
 	if _, e = clientEnvironment(l, s); e == nil {
 		t.Fatal("symlink config accepted")
+	}
+}
+
+func TestExactPinnedClientIdentity(t *testing.T) {
+	expected := "/nix/store/pinned-kubectl/bin/kubectl"
+	if e := validateClientIdentity(expected, expected); e != nil {
+		t.Fatal(e)
+	}
+	for _, got := range []string{"/tmp/kubectl", "/home/example/kubectl", "/nix/store/other/bin/kubectl", "/nix/store/pinned-kubectl/bin/../bin/kubectl", "/nix/store/legacy/bin/k3s"} {
+		if e := validateClientIdentity(got, expected); e == nil {
+			t.Fatalf("accepted %s", got)
+		}
+	}
+	l, e := openLocation(filepath.Join(t.TempDir(), "state"), "trial", true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.close()
+	s := &State{Schema: schema, Name: "trial", Token: "0123456789abcdef0123456789abcdef", Runtime: "1.36.6+k3s1", Client: "/tmp/kubectl", Launcher: "/nix/store/example/bin/launcher", Backend: "outer-stock-experimental", APIPort: 16443, DemoPort: 18080, Memory: 2048, Cores: 2}
+	if e = l.save(s); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = l.read(); e == nil {
+		t.Fatal("non-store absolute client accepted by state reader")
+	}
+	s.Client = "/nix/store/legacy/bin/k3s"
+	if e = l.save(s); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = l.read(); e != nil {
+		t.Fatal("legacy Nix-store state must remain readable for down", e)
+	}
+}
+func TestPrivateClientNestedCacheSymlink(t *testing.T) {
+	l, e := openLocation(filepath.Join(t.TempDir(), "state"), "trial", true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.close()
+	if e = os.Mkdir(l.path("data"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	s := &State{Client: "/nix/store/pinned-kubectl/bin/kubectl"}
+	if _, e = clientEnvironment(l, s); e != nil {
+		t.Fatal(e)
+	}
+	nested := l.path("data/client-home/cache/discovery")
+	if e = os.Mkdir(nested, 0700); e != nil {
+		t.Fatal(e)
+	}
+	outside := filepath.Join(t.TempDir(), "fixture")
+	if e = os.WriteFile(outside, []byte("untouched"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Symlink(outside, filepath.Join(nested, "file")); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = clientEnvironment(l, s); e == nil {
+		t.Fatal("nested cache link accepted")
+	}
+	b, e := os.ReadFile(outside)
+	if e != nil || string(b) != "untouched" {
+		t.Fatal("symlink target changed", e)
 	}
 }

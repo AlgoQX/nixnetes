@@ -91,9 +91,30 @@ func parse(cmd string, args []string, errout io.Writer) (options, []string, erro
 func isStorePath(p string) bool {
 	return filepath.IsAbs(p) && filepath.Clean(p) == p && strings.HasPrefix(p, "/nix/store/")
 }
+func validateClientIdentity(recorded, expected string) error {
+	if !isStorePath(recorded) || filepath.Base(recorded) != "kubectl" ||
+		!isStorePath(expected) || recorded != expected {
+		return errors.New("cluster client does not match this profile's pinned Nix store kubectl; stop and purge using the original profile, then create a new cluster")
+	}
+	return nil
+}
+func verifyPinnedClient(recorded, expected string) error {
+	if e := validateClientIdentity(recorded, expected); e != nil {
+		return e
+	}
+	resolved, e := filepath.EvalSymlinks(recorded)
+	if e != nil || !isStorePath(resolved) {
+		return errors.New("pinned kubectl cannot be resolved within the Nix store")
+	}
+	st, e := os.Stat(resolved)
+	if e != nil || !st.Mode().IsRegular() || syscall.Access(resolved, 1) != nil {
+		return errors.New("pinned kubectl is not an executable regular Nix store file")
+	}
+	return nil
+}
 func pinned() (runtimeConfig, error) {
 	r := runtimeConfig{os.Getenv("NIXNETES_CLIENT"), os.Getenv("NIXNETES_RUNTIME"), os.Getenv("NIXNETES_HELLO_IMAGE"), os.Getenv("NIXNETES_MANIFEST"), os.Getenv("NIXNETES_OUTER_LAUNCHER"), os.Getenv("NIXNETES_AIRGAP_IMAGES")}
-	if os.Getenv("NIXNETES_BACKEND") != "outer-stock-experimental" || !isStorePath(r.client) || filepath.Base(r.client) != "kubectl" || syscall.Access(r.client, 1) != nil || !isStorePath(r.launcher) || syscall.Access(r.launcher, 1) != nil || r.version == "" {
+	if os.Getenv("NIXNETES_BACKEND") != "outer-stock-experimental" || verifyPinnedClient(r.client, r.client) != nil || !isStorePath(r.launcher) || syscall.Access(r.launcher, 1) != nil || r.version == "" {
 		return r, errors.New("pinned runtime missing; run Nix flake package")
 	}
 	for _, p := range []string{r.image, r.manifest, r.airgap} {
@@ -348,7 +369,12 @@ func Run(args []string, out, errout io.Writer) error {
 		return e
 	}
 	if cmd == "down" {
+		// Stop/purge never executes the recorded client, including state
+		// created by the historical embedded-K3s profile.
 		return down(m, l, s, o, out)
+	}
+	if e = verifyPinnedClient(s.Client, os.Getenv("NIXNETES_CLIENT")); e != nil {
+		return e
 	}
 	u, e := m.show(s.serverUnit())
 	if e != nil {
@@ -617,6 +643,36 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 	}
 	return fmt.Errorf("readiness timed out; owned unit stopped, state/log retained; see %s", l.path("server.log"))
 }
+
+// Treat cache data as private, generated state, not user-provided executable
+// preferences. Check all existing entries without following symlinks or
+// reading file contents. Concurrent same-user mutation is outside the model.
+func validateClientTree(home string) error {
+	canonical, e := filepath.EvalSymlinks(home)
+	if e != nil || canonical != home {
+		return errors.New("noncanonical private client home")
+	}
+	count := 0
+	return filepath.WalkDir(home, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		count++
+		if count > 20000 {
+			return errors.New("private client cache exceeds entry limit; use a new cluster or purge")
+		}
+		info, e := entry.Info()
+		if e != nil {
+			return e
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || st.Uid != uint32(os.Getuid()) || info.Mode().Perm()&0022 != 0 ||
+			info.Mode()&os.ModeSymlink != 0 || (!info.IsDir() && !info.Mode().IsRegular()) {
+			return errors.New("unsafe private client cache entry; refuse to follow links or use unowned data")
+		}
+		return nil
+	})
+}
 func clientEnvironment(l *location, s *State) ([]string, error) {
 	// Do not execute the embedded K3s multicall client: it may unpack
 	// hundreds of MB per first invocation into the caller's real home.
@@ -636,7 +692,10 @@ func clientEnvironment(l *location, s *State) ([]string, error) {
 			return nil, e
 		}
 	}
-	return []string{"PATH=/nonexistent", "HOME=" + home, "XDG_CACHE_HOME=" + filepath.Join(home, "cache"), "XDG_CONFIG_HOME=" + filepath.Join(home, "config"), "XDG_STATE_HOME=" + filepath.Join(home, "state"), "LANG=C.UTF-8", "KUBECONFIG=/dev/null"}, nil
+	if e := validateClientTree(home); e != nil {
+		return nil, e
+	}
+	return []string{"PATH=", "KUBECTL_KUBERC=false", "HOME=" + home, "XDG_CACHE_HOME=" + filepath.Join(home, "cache"), "XDG_CONFIG_HOME=" + filepath.Join(home, "config"), "XDG_STATE_HOME=" + filepath.Join(home, "state"), "LANG=C.UTF-8", "KUBECONFIG=/dev/null"}, nil
 }
 func runClient(ctx context.Context, l *location, s *State, args ...string) error {
 	// Bound each client attempt by its parent readiness deadline, including

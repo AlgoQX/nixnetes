@@ -172,7 +172,10 @@ func (l *location) read() (*State, error) {
 	if err = json.Unmarshal(b, &s); err != nil {
 		return nil, err
 	}
-	if s.Schema != schema || s.Name != l.name || !filepath.IsAbs(s.Client) || !filepath.IsAbs(s.Launcher) || s.Backend != "outer-stock-experimental" || s.Runtime == "" || !validToken.MatchString(s.Token) || (s.ServerInvocation != "" && !validToken.MatchString(s.ServerInvocation)) || !validPort(s.APIPort) || !validPort(s.DemoPort) || s.APIPort == s.DemoPort || s.Memory < 1024 || s.Memory > 16384 || s.Cores < 2 || s.Cores > 16 {
+	if !isStorePath(s.Client) || !isStorePath(s.Launcher) {
+		return nil, errors.New("unsafe client or launcher outside Nix store; preserve state for inspection and do not run recorded binaries")
+	}
+	if s.Schema != schema || s.Name != l.name || s.Backend != "outer-stock-experimental" || s.Runtime == "" || !validToken.MatchString(s.Token) || (s.ServerInvocation != "" && !validToken.MatchString(s.ServerInvocation)) || !validPort(s.APIPort) || !validPort(s.DemoPort) || s.APIPort == s.DemoPort || s.Memory < 1024 || s.Memory > 16384 || s.Cores < 2 || s.Cores > 16 {
 		return nil, errors.New("invalid Nixnetes state")
 	}
 	return &s, nil

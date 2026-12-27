@@ -54,7 +54,16 @@ revision; its supported client skew covers both server profiles
 ([Kubernetes version-skew policy](https://kubernetes.io/releases/version-skew-policy/#kubectl)).
 Unlike the embedded K3s client, it does not extract a second runtime into
 the caller's home. Client HOME, XDG directories and discovery cache are
-confined to the managed 0700 data directory. The overall readiness
+confined to the managed 0700 data directory. A recorded client must match
+the current immutable Nix profile exactly; client trees reject unowned
+entries, writable-for-other entries, symlinks and special files. Host
+plugins, external editor and kuberc preferences are disabled. The
+readiness client runs the executable directly without a shell. Its process
+deadline cancels the direct command; arbitrary descendant/plugin process
+control is not claimed. The owned server service uses its own cgroup
+cleanup checks. Concurrent modification by another process with the same
+host UID and malicious manifests remain outside this project's threat
+model. The overall readiness
 deadline bounds subprocesses and the HTTP check; timeout performs the
 owned-unit stop and retains diagnostic state. Old experimental cluster
 state must be stopped/purged with its original profile before reuse.
