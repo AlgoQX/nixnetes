@@ -151,8 +151,15 @@ def fd_identity(source):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def schema2(doc, media):
-    return isinstance(doc, dict) and type(doc.get("schemaVersion")) is int and doc["schemaVersion"] == 2 and doc.get("mediaType") in (None, media)
+def string_annotations(value):
+    return isinstance(value, dict) and all(isinstance(v, str) for v in value.values())
+
+
+def schema2(doc, media, payload_keys):
+    return (isinstance(doc, dict) and type(doc.get("schemaVersion")) is int
+            and doc["schemaVersion"] == 2 and doc.get("mediaType") in (None, media)
+            and set(doc) <= {"schemaVersion", "mediaType", "annotations", *payload_keys}
+            and ("annotations" not in doc or string_annotations(doc["annotations"])))
 
 
 def desc_path(desc):
@@ -164,7 +171,7 @@ def desc_path(desc):
     require(set(desc) <= {"mediaType", "digest", "size", "annotations", "platform"}, "unsupported descriptor field")
     require(isinstance(desc.get("mediaType"), str), "invalid descriptor media type")
     if "annotations" in desc:
-        require(isinstance(desc["annotations"], dict) and all(isinstance(v, str) for v in desc["annotations"].values()), "invalid descriptor annotations")
+        require(string_annotations(desc["annotations"]), "invalid descriptor annotations")
     return "blobs/sha256/" + dgst[7:]
 
 
@@ -200,14 +207,14 @@ class Archive:
                     h, size = digest_stream(f)
                 require(h == name.rsplit("/", 1)[1] and size == member.size, "blob digest/size mismatch")
         index = self.read_json("index.json")
-        require(schema2(index, OCI_INDEX), "invalid root index")
+        require(schema2(index, OCI_INDEX, {"manifests"}), "invalid root index")
         manifests = index.get("manifests")
         require(isinstance(manifests, list) and len(manifests) == len(EXPECTED), "unexpected image inventory size")
         self.images = {}
         for d in manifests:
             desc_path(d)
             annotations = d.get("annotations")
-            require(isinstance(annotations, dict), "missing image name")
+            require(string_annotations(annotations) and set(annotations) == {IMAGE_NAME, REF_NAME}, "unexpected root image annotations")
             name = annotations.get(IMAGE_NAME)
             require(isinstance(name,str) and name in EXPECTED and name not in self.images, "unexpected/duplicate image name")
             # Containerd's full image-name annotation is authoritative;
@@ -244,7 +251,7 @@ class Archive:
             path = self.require_blob(current, INDEX_TYPES)
             closure.add(path)
             index = self.read_json(path)
-            require(schema2(index, media), "invalid platform index")
+            require(schema2(index, media, {"manifests"}), "invalid platform index")
             manifests = index.get("manifests")
             require(isinstance(manifests, list) and 0 < len(manifests) <= 128, "invalid platform descriptors")
             matches = []
@@ -259,8 +266,7 @@ class Archive:
         path = self.require_blob(current, MANIFEST_TYPES)
         closure.add(path)
         manifest = self.read_json(path)
-        require(schema2(manifest, current["mediaType"]), "invalid image manifest")
-        require(not manifest.get("subject") and not manifest.get("artifactType"), "unsupported artifact manifest")
+        require(schema2(manifest, current["mediaType"], {"config", "layers"}), "invalid image manifest")
         config = manifest.get("config")
         cfgpath = self.require_blob(config, CONFIG_TYPES)
         closure.add(cfgpath)

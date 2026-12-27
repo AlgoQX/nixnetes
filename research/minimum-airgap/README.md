@@ -61,7 +61,13 @@ Reject duplicated/out-of-inventory image names, conflicting Docker
 compatibility metadata, ambiguous/missing platform, missing/wrong-size
 or wrong-hash blobs, unexpected unreferenced source blobs, remote descriptor
 URLs/data, unknown descriptor fields, nonfinite JSON constants, noninteger
-schema versions, links, path traversal and unrecognized tar formats.
+schema versions, unknown index/manifest keys (including any `subject` or
+`artifactType` regardless of value), links, path traversal and unrecognized
+tar formats. At the export root, only the documented containerd image-name
+and OCI ref-name annotations are accepted. Other recognized document or
+nested descriptor annotation maps must contain string values, but their
+keys are not interpreted or independently authenticated by the splitter;
+the original pinned blobs remain content-addressed.
 An OCI export with unknown layout/referrers or extra platform blobs
 will fail closed pending review; never bypass validation to ship a kit.
 

@@ -40,7 +40,10 @@ def fixture(mode="valid"):
         config=blob({"architecture":"arm64" if mode=="wrong-config-arch" and name==pause else "amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[layer["digest"]] if mode!="bad-diffids" else []}},cfgmt)
         if mode=="external-descriptor" and name==pause:layer["urls"]=["https://example.invalid/blob"]
         if mode=="wrong-layer-size" and name==pause:layer["size"]+=1
-        manifest=blob({"schemaVersion":2,"mediaType":mt,"config":config,"layers":[layer]},mt)
+        manifest_doc={"schemaVersion":2,"mediaType":mt,"config":config,"layers":[layer]}
+        if name==pause and mode=="manifest-subject":manifest_doc["subject"]=None
+        if name==pause and mode=="manifest-artifact":manifest_doc["artifactType"]=""
+        manifest=blob(manifest_doc,mt)
         root=dict(manifest)
         if name==pause:
             amd=dict(manifest,platform={"os":"linux","architecture":"amd64"})
@@ -50,9 +53,13 @@ def fixture(mode="valid"):
             children=[amd,arm]
             if mode=="wrong-platform":children=[arm]
             if mode=="ambiguous-platform":children=[amd,dict(amd)]
-            root=blob({"schemaVersion":2,"mediaType":OCI_INDEX,"manifests":children},OCI_INDEX)
+            index_doc={"schemaVersion":2,"mediaType":OCI_INDEX,"manifests":children}
+            if mode=="nested-subject":index_doc["subject"]=None
+            if mode=="nested-unknown":index_doc["extra"]=False
+            root=blob(index_doc,OCI_INDEX)
         root["annotations"]={IMAGE_NAME:name,REF_NAME:name.rsplit(":",1)[1]}
         if mode=="wrong-alias" and name==pause:root["annotations"][REF_NAME]="other-tag"
+        if mode=="extra-root-annotation" and name==pause:root["annotations"]["annotation.example"]="x"
         roots.append(root)
         compatible.append({"Config":"blobs/sha256/"+config["digest"][7:],"RepoTags":[name.removeprefix("docker.io/")],"Layers":["blobs/sha256/"+layer["digest"][7:]]})
         if mode=="missing-layer" and name==pause:blobs.pop("blobs/sha256/"+layer["digest"][7:])
@@ -64,7 +71,12 @@ def fixture(mode="valid"):
     if mode=="extra-blob":blob(b"unreferenced",OCI_LAYER)
     if mode=="wrong-docker-alias":compatible[0]["RepoTags"]=["rancher/not-approved:latest"]
     if mode=="wrong-docker-layers":compatible[0]["Layers"]=[]
-    files={"oci-layout":encode({"imageLayoutVersion":"1.0.0"}),"index.json":encode({"schemaVersion":2,"mediaType":OCI_INDEX,"manifests":roots}),"manifest.json":encode(compatible),**blobs}
+    top={"schemaVersion":2,"mediaType":OCI_INDEX,"manifests":roots}
+    if mode=="top-subject":top["subject"]=None
+    if mode=="top-artifact":top["artifactType"]=""
+    if mode=="top-unknown":top["unknown"]=False
+    if mode=="top-annotations":top["annotations"]={"x":True}
+    files={"oci-layout":encode({"imageLayoutVersion":"1.0.0"}),"index.json":encode(top),"manifest.json":encode(compatible),**blobs}
     if mode=="extra-path":files["outside/unknown"]=b"x"
     if mode=="duplicate-json":files["oci-layout"]=b'{"imageLayoutVersion":"1.0.0","imageLayoutVersion":"1.0.0"}'
     return files
@@ -123,7 +135,7 @@ class KitTests(unittest.TestCase):
             self.assertEqual(json.loads((out/"inventory.json").read_bytes())["version"],"1.36.6+k3s1")
 
     def test_fail_closed(self):
-        modes=("wrong-config-arch","bad-diffids","external-descriptor","wrong-layer-size","wrong-platform","ambiguous-platform","wrong-alias","missing-layer","corrupt-blob","missing-image","extra-image","duplicate-name","unexpected-image","extra-blob","wrong-docker-alias","wrong-docker-layers","extra-path","duplicate-json","duplicate-member","symlink")
+        modes=("wrong-config-arch","bad-diffids","external-descriptor","wrong-layer-size","wrong-platform","ambiguous-platform","wrong-alias","missing-layer","corrupt-blob","missing-image","extra-image","duplicate-name","unexpected-image","extra-blob","wrong-docker-alias","wrong-docker-layers","extra-path","duplicate-json","duplicate-member","symlink","manifest-subject","manifest-artifact","nested-subject","nested-unknown","extra-root-annotation","top-subject","top-artifact","top-unknown","top-annotations")
         for mode in modes:
             with self.subTest(mode=mode),tempfile.TemporaryDirectory() as tmp:
                 root=Path(tmp);src=root/"source.tar";archive(src,mode);out=root/"out"
