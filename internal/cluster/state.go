@@ -27,6 +27,7 @@ type State struct {
 	APIPort          int    `json:"api_port"`
 	DemoPort         int    `json:"demo_port"`
 	Memory           int    `json:"memory_mib"`
+	SwapMiB          *int   `json:"swap_mib,omitempty"`
 	Cores            int    `json:"cores"`
 	Token            string `json:"token"`
 	ServerInvocation string `json:"server_invocation"`
@@ -175,7 +176,7 @@ func (l *location) read() (*State, error) {
 	if !isStorePath(s.Client) || !isStorePath(s.Launcher) {
 		return nil, errors.New("unsafe client or launcher outside Nix store; preserve state for inspection and do not run recorded binaries")
 	}
-	if s.Schema != schema || s.Name != l.name || s.Backend != "outer-stock-experimental" || s.Runtime == "" || !validToken.MatchString(s.Token) || (s.ServerInvocation != "" && !validToken.MatchString(s.ServerInvocation)) || !validPort(s.APIPort) || !validPort(s.DemoPort) || s.APIPort == s.DemoPort || s.Memory < 1024 || s.Memory > 16384 || s.Cores < 2 || s.Cores > 16 {
+	if s.Schema != schema || s.Name != l.name || s.Backend != "outer-stock-experimental" || s.Runtime == "" || !validToken.MatchString(s.Token) || (s.ServerInvocation != "" && !validToken.MatchString(s.ServerInvocation)) || !validPort(s.APIPort) || !validPort(s.DemoPort) || s.APIPort == s.DemoPort || s.Memory < 1024 || s.Memory > 16384 || s.Cores < 2 || s.Cores > 16 || (s.SwapMiB != nil && (*s.SwapMiB < 0 || *s.SwapMiB > 4096)) {
 		return nil, errors.New("invalid Nixnetes state")
 	}
 	return &s, nil

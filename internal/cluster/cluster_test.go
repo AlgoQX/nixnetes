@@ -154,7 +154,7 @@ func TestArgumentProtection(t *testing.T) {
 	if validateKubectlArgs([]string{"get", "pods", "-A", "--selector=app=my_app"}) != nil {
 		t.Fatal("valid command rejected")
 	}
-	for _, args := range [][]string{{"--name", "../x"}, {"--api-port", "80"}, {"--api-port", "18080"}, {"--memory", "1"}, {"--cores", "0"}, {"--state-dir", "relative"}} {
+	for _, args := range [][]string{{"--name", "../x"}, {"--api-port", "80"}, {"--api-port", "18080"}, {"--memory", "1"}, {"--swap-memory", "-1"}, {"--swap-memory", "4097"}, {"--cores", "0"}, {"--state-dir", "relative"}} {
 		if _, _, e := parse("up", args, io.Discard); e == nil {
 			t.Fatalf("accepted %v", args)
 		}
@@ -692,7 +692,8 @@ func TestPostLaunchFailureScopedRecovery(t *testing.T) {
 				t.Fatal(e)
 			}
 			defer l.close()
-			s := &State{Token: "0123456789abcdef0123456789abcdef", ServerInvocation: "abcdef0123456789abcdef0123456789"}
+			zero := 0
+			s := &State{Token: "0123456789abcdef0123456789abcdef", ServerInvocation: "abcdef0123456789abcdef0123456789", SwapMiB: &zero}
 			// Force save failure by making the target an existing directory,
 			// not by modifying the real filesystem outside this fixture.
 			if mode == "save-failure" {
@@ -705,6 +706,13 @@ func TestPostLaunchFailureScopedRecovery(t *testing.T) {
 			observed := filepath.Join(testdir, "observed")
 			stopped := filepath.Join(testdir, "stopped")
 			cg := "/user.slice/nixnetes-test-fixture/" + s.serverUnit()
+			cgroupRoot := t.TempDir()
+			if e = os.MkdirAll(filepath.Join(cgroupRoot, cg), 0700); e != nil {
+				t.Fatal(e)
+			}
+			if e = os.WriteFile(filepath.Join(cgroupRoot, cg, "memory.swap.max"), []byte("0\n"), 0600); e != nil {
+				t.Fatal(e)
+			}
 			script := "#!" + bash + "\n" + fmt.Sprintf("MODE=%q\nOBSERVED=%q\nSTOPPED=%q\nDESC=%q\nINVOCATION=%q\nCGROUP=%q\n", mode, observed, stopped, s.description(), s.ServerInvocation, cg) + `set -eu
 if [[ "$2" == stop ]]; then
     printf 'stop' > "$STOPPED"
@@ -735,7 +743,7 @@ ControlGroup=%s
 			if mode == "unknown-invocation" {
 				s.ServerInvocation = ""
 			}
-			e = recordLaunched(manager{ctl: fake}, l, s)
+			e = recordLaunched(manager{ctl: fake, cgroupRoot: cgroupRoot}, l, s)
 			if e == nil {
 				t.Fatal("post-launch failure accepted")
 			}
@@ -750,5 +758,46 @@ ControlGroup=%s
 				}
 			}
 		})
+	}
+}
+
+func TestSwapCapVerification(t *testing.T) {
+	root := t.TempDir()
+	zero := 0
+	s := &State{Token: "0123456789abcdef0123456789abcdef", SwapMiB: &zero}
+	s.ServerCGroup = "/user.slice/lab/" + s.serverUnit()
+	path := filepath.Join(root, s.ServerCGroup)
+	if e := os.MkdirAll(path, 0700); e != nil {
+		t.Fatal(e)
+	}
+	m := manager{cgroupRoot: root}
+	if e := m.verifySwapLimit(s); e == nil {
+		t.Fatal("missing cap accepted")
+	}
+	for _, v := range []string{"max", "1048576", "garbage"} {
+		if e := os.WriteFile(filepath.Join(path, "memory.swap.max"), []byte(v), 0600); e != nil {
+			t.Fatal(e)
+		}
+		if e := m.verifySwapLimit(s); e == nil {
+			t.Fatalf("unverified cap accepted %s", v)
+		}
+	}
+	if e := os.WriteFile(filepath.Join(path, "memory.swap.max"), []byte("0\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := m.verifySwapLimit(s); e != nil {
+		t.Fatal(e)
+	}
+	swap := 128
+	s.SwapMiB = &swap
+	if e := os.WriteFile(filepath.Join(path, "memory.swap.max"), []byte("134217728"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := m.verifySwapLimit(s); e != nil {
+		t.Fatal(e)
+	}
+	s.SwapMiB = nil
+	if e := m.verifySwapLimit(s); e == nil {
+		t.Fatal("legacy policy accepted")
 	}
 }

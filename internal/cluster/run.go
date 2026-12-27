@@ -31,16 +31,16 @@ Usage: nixnetes <command> [flags]
   kubectl     run pinned client against this cluster
   doctor      check rootless prerequisites without changing system settings
 All commands accept --name (default: default) and --state-dir.
-up accepts --api-port 16443 --demo-port 18080 --memory 2048 --cores 2
+up accepts --api-port 16443 --demo-port 18080 --memory 2048 --swap-memory 0 --cores 2
            --timeout 300s; --experimental-low-memory permits 1024–2047 MiB only for benchmarks.
 down accepts --timeout 60s --force (abrupt owned unit kill) --purge (delete managed data).
 `
 
 type options struct {
-	root, name               string
-	api, demo, memory, cores int
-	timeout                  time.Duration
-	lowMemory, force, purge  bool
+	root, name                        string
+	api, demo, memory, swapMiB, cores int
+	timeout                           time.Duration
+	lowMemory, force, purge           bool
 }
 type runtimeConfig struct{ client, version, image, manifest, launcher, airgap string }
 
@@ -54,6 +54,7 @@ func parse(cmd string, args []string, errout io.Writer) (options, []string, erro
 		f.IntVar(&o.api, "api-port", 16443, "loopback API port")
 		f.IntVar(&o.demo, "demo-port", 18080, "loopback demo port")
 		f.IntVar(&o.memory, "memory", 2048, "cluster cgroup RAM limit MiB")
+		f.IntVar(&o.swapMiB, "swap-memory", 0, "cluster cgroup swap limit MiB (0 disables swap)")
 		f.IntVar(&o.cores, "cores", 2, "cluster CPU quota in cores")
 		f.DurationVar(&o.timeout, "timeout", 300*time.Second, "readiness timeout")
 		f.BoolVar(&o.lowMemory, "experimental-low-memory", false, "unsupported experiments only")
@@ -80,7 +81,7 @@ func parse(cmd string, args []string, errout io.Writer) (options, []string, erro
 	if strings.ContainsAny(o.root, "\r\n\x00") {
 		return o, nil, errors.New("invalid state path")
 	}
-	if cmd == "up" && (!validPort(o.api) || !validPort(o.demo) || o.api == o.demo || o.memory < 1024 || o.memory > 16384 || (!o.lowMemory && o.memory < 2048) || o.cores < 2 || o.cores > 16 || o.timeout < time.Second || o.timeout > 30*time.Minute) {
+	if cmd == "up" && (!validPort(o.api) || !validPort(o.demo) || o.api == o.demo || o.memory < 1024 || o.memory > 16384 || o.swapMiB < 0 || o.swapMiB > 4096 || (!o.lowMemory && o.memory < 2048) || o.cores < 2 || o.cores > 16 || o.timeout < time.Second || o.timeout > 30*time.Minute) {
 		return o, nil, errors.New("invalid ports, memory, cores or timeout")
 	}
 	if cmd == "down" && (o.timeout < time.Second || o.timeout > 10*time.Minute) {
@@ -386,6 +387,14 @@ func Run(args []string, out, errout io.Writer) error {
 	if u.running() && !validToken.MatchString(s.ServerInvocation) {
 		return errors.New("active unit invocation not recorded; refuse adoption; private state retained for inspection")
 	}
+	if u.running() {
+		if u.CGroup != s.ServerCGroup {
+			return errors.New("active unit cgroup changed; stop and inspect")
+		}
+		if e = m.verifySwapLimit(s); e != nil {
+			return e
+		}
+	}
 	if cmd == "status" {
 		if !u.running() {
 			fmt.Fprintf(out, "%s: stopped (%s)\n", s.Name, s.Runtime)
@@ -558,6 +567,9 @@ func recordLaunched(m manager, l *location, s *State) error {
 		return recoverFailure(errors.New("owned unit returned invalid cgroup identity"))
 	}
 	s.ServerCGroup = owned.CGroup
+	if e = m.verifySwapLimit(s); e != nil {
+		return recoverFailure(e)
+	}
 	if e = l.save(s); e != nil {
 		return recoverFailure(e)
 	}
@@ -577,15 +589,15 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 		if _, e = rand.Read(b); e != nil {
 			return e
 		}
-		s = &State{Schema: schema, Name: o.name, Runtime: r.version, Client: r.client, Launcher: r.launcher, Backend: "outer-stock-experimental", APIPort: o.api, DemoPort: o.demo, Memory: o.memory, Cores: o.cores, Token: hex.EncodeToString(b)}
+		s = &State{Schema: schema, Name: o.name, Runtime: r.version, Client: r.client, Launcher: r.launcher, Backend: "outer-stock-experimental", APIPort: o.api, DemoPort: o.demo, Memory: o.memory, SwapMiB: &o.swapMiB, Cores: o.cores, Token: hex.EncodeToString(b)}
 		if e = l.save(s); e != nil {
 			return e
 		}
 	} else if e != nil {
 		return e
 	}
-	if s.Client != r.client || s.Launcher != r.launcher || s.Backend != "outer-stock-experimental" || s.Runtime != r.version || s.APIPort != o.api || s.DemoPort != o.demo || s.Memory != o.memory || s.Cores != o.cores {
-		return errors.New("reuse same profile/resources or choose a new name")
+	if s.Client != r.client || s.Launcher != r.launcher || s.Backend != "outer-stock-experimental" || s.Runtime != r.version || s.APIPort != o.api || s.DemoPort != o.demo || s.Memory != o.memory || s.SwapMiB == nil || *s.SwapMiB != o.swapMiB || s.Cores != o.cores {
+		return errors.New("reuse same profile/resources or choose a new name; legacy uncapped state must be stopped and purged before reuse")
 	}
 	u, e := m.show(s.serverUnit())
 	if e != nil {
@@ -596,6 +608,14 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 	}
 	if u.running() && !validToken.MatchString(s.ServerInvocation) {
 		return errors.New("active unit invocation not recorded; refuse adoption; private state retained for inspection")
+	}
+	if u.running() {
+		if u.CGroup != s.ServerCGroup {
+			return errors.New("active unit cgroup changed; stop and inspect")
+		}
+		if e = m.verifySwapLimit(s); e != nil {
+			return e
+		}
 	}
 	if !u.running() {
 		if e = m.stopped(s, false, 60*time.Second); e != nil {

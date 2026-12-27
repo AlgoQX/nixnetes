@@ -48,10 +48,10 @@ func verifyOwned(u unitInfo, description, expected string) error {
 	return nil
 }
 
-type manager struct{ ctl, run, probe string }
+type manager struct{ ctl, run, probe, cgroupRoot string }
 
 func managerFromEnv() (manager, error) {
-	m := manager{os.Getenv("NIXNETES_SYSTEMCTL"), os.Getenv("NIXNETES_SYSTEMD_RUN"), os.Getenv("NIXNETES_DELEGATION_PROBE")}
+	m := manager{ctl: os.Getenv("NIXNETES_SYSTEMCTL"), run: os.Getenv("NIXNETES_SYSTEMD_RUN"), probe: os.Getenv("NIXNETES_DELEGATION_PROBE"), cgroupRoot: "/sys/fs/cgroup"}
 	for _, p := range []string{m.ctl, m.run, m.probe} {
 		if !isStorePath(p) || syscall.Access(p, 1) != nil {
 			return m, errors.New("systemd tools missing; use the Nix flake package")
@@ -104,7 +104,7 @@ func (m manager) ensureBus() error {
 	if _, e := m.call(5*time.Second, m.ctl, "--user", "show", "--property=Version"); e != nil {
 		return errors.New("systemd user manager inaccessible; no global changes made")
 	}
-	if out, e := m.call(10*time.Second, m.run, "--user", "--collect", "--wait", "--pipe", "--quiet", "--property=Type=exec", "--property=Delegate=yes", "--property=MemoryMax=64M", "--property=CPUQuota=25%", "--", m.probe); e != nil {
+	if out, e := m.call(10*time.Second, m.run, "--user", "--collect", "--wait", "--pipe", "--quiet", "--property=Type=exec", "--property=Delegate=yes", "--property=MemoryMax=64M", "--property=MemorySwapMax=0", "--property=CPUQuota=25%", "--", m.probe); e != nil {
 		// The controlled probe emits which controller is unavailable; no host setup requested.
 		msg := strings.TrimSpace(out)
 		if len(msg) > 512 {
@@ -133,10 +133,17 @@ func (m manager) launch(l *location, s *State, argv []string, hostPath string) (
 		return "", e
 	}
 	memory, quota := s.Memory, s.Cores*100
+	if s.SwapMiB == nil {
+		return "", errors.New("missing swap policy; choose a new cluster")
+	}
+	swap := strconv.Itoa(*s.SwapMiB) + "M"
+	if *s.SwapMiB == 0 {
+		swap = "0"
+	}
 	args := []string{"--user", "--quiet", "--collect", "--unit=" + name, "--description=" + s.description(),
 		"--property=Type=exec", "--property=KillMode=control-group", "--property=TimeoutStopSec=45s", "--property=Restart=no",
 		"--property=UMask=0077", "--property=StandardOutput=append:" + log, "--property=StandardError=append:" + log,
-		"--property=MemoryMax=" + strconv.Itoa(memory) + "M", "--property=CPUQuota=" + strconv.Itoa(quota) + "%",
+		"--property=MemoryMax=" + strconv.Itoa(memory) + "M", "--property=MemorySwapMax=" + swap, "--property=CPUQuota=" + strconv.Itoa(quota) + "%",
 		"--setenv=PATH=" + hostPath, "--setenv=KUBECONFIG=/dev/null", "--property=Delegate=yes"}
 	args = append(args, "--")
 	args = append(args, argv...)
@@ -154,6 +161,31 @@ func (m manager) launch(l *location, s *State, argv []string, hostPath string) (
 		return "", fmt.Errorf("owned unit exited during launch; see %s", log)
 	}
 	return u.Invocation, nil
+}
+
+// Read the actual owned cgroup cap, not only the configured property.
+// The parent service limit applies to its descendants through cgroup v2.
+func (m manager) verifySwapLimit(s *State) error {
+	if s.SwapMiB == nil {
+		return errors.New("legacy state has no verified swap cap; stop and recreate")
+	}
+	cg := s.ServerCGroup
+	if !strings.HasPrefix(cg, "/user.slice/") || filepath.Clean(cg) != cg || !strings.HasSuffix(cg, "/"+s.serverUnit()) {
+		return errors.New("invalid managed cgroup for swap verification")
+	}
+	root := m.cgroupRoot
+	if root == "" {
+		root = "/sys/fs/cgroup"
+	}
+	raw, e := os.ReadFile(filepath.Join(root, cg, "memory.swap.max"))
+	if e != nil {
+		return fmt.Errorf("delegated memory.swap.max unavailable; swap limit unverified: %w", e)
+	}
+	want := strconv.FormatInt(int64(*s.SwapMiB)*1024*1024, 10)
+	if strings.TrimSpace(string(raw)) != want {
+		return errors.New("managed service swap cap differs from requested limit; stop and inspect")
+	}
+	return nil
 }
 func (m manager) stopped(s *State, force bool, timeout time.Duration) error {
 	name, expected := s.serverUnit(), s.ServerInvocation

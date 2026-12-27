@@ -37,6 +37,10 @@
             exit 1
           fi
         done
+        if ! test -r "/sys/fs/cgroup$cg/memory.swap.max" || ! test "$(${pkgs.coreutils}/bin/cat "/sys/fs/cgroup$cg/memory.swap.max")" = 0; then
+          echo "delegated memory.swap.max=0 not verified" >&2
+          exit 1
+        fi
       '';
       mkProfile = runtime: let
         inner = pkgs.writeShellScript "nixnetes-inner" ''

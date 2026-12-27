@@ -35,8 +35,20 @@ actual import and startup on both pins need verification.
     nix run .#v1-36 -- down
     nix run .#v1-36 -- down --purge
 
-Default server unit limit 2 GiB and two CPU equivalents includes RootlessKit,
-K3s/containerd and port driver. Upstream documents two cores/2 GiB minimum.
+Default server unit limit 2 GiB RAM, two CPU equivalents and zero swap includes
+RootlessKit, K3s/containerd and port driver. An explicit `--swap-memory`
+in MiB (0–4096) allows a bounded swap budget, not a reservation or performance
+guarantee. The transient doctor probe requires readable
+`memory.swap.max=0` under the existing delegated memory controller;
+actual service limit is checked against the requested byte value before
+reporting readiness. Hosts without a working swap-limit interface fail
+closed. No host swap settings change. Existing experimental state without
+a recorded swap policy can only be stopped/purged before reuse.
+See [systemd resource control](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html#MemorySwapMax=)
+and [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html).
+These settings cover the owned service cgroup, not host-wide swap or
+arbitrary escaped processes. Runtime enforcement is not yet independently
+verified for this candidate. Upstream documents two cores/2 GiB minimum.
 1–1.5 GiB caps only explicit experimental benchmark mode. No 4 GiB-host
 support claim. Rootless shares kernel; trusted workloads only. Network policy
 and local storage controllers are disabled; there is no external interface. Kernel-module autoload may persist on the host after use, as observed in independent testing; no zero-host-state-change claim. This is not a hostile-workload or production tenant security boundary.
