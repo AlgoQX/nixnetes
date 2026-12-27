@@ -3,6 +3,7 @@
 package cluster
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -80,4 +81,34 @@ func (m manager) verifyResourceLimits(s *State) error {
 		return err
 	}
 	return m.verifyPIDLimit(s)
+}
+
+// confirmReadyGeneration rechecks the exact unit and both recorded caps at
+// the terminal readiness boundary. allowStop permits only a scoped cleanup
+// attempt of an already-recorded invocation; that path must verify it again.
+// A positive identity mismatch never triggers cleanup.
+func (m manager) confirmReadyGeneration(ctx context.Context, s *State) (allowStop bool, err error) {
+	if !validToken.MatchString(s.ServerInvocation) {
+		return false, errors.New("active unit invocation not recorded")
+	}
+	u, err := m.showContext(ctx, s.serverUnit())
+	if err != nil {
+		return true, err
+	}
+	if err := verifyOwned(u, s.description(), s.ServerInvocation); err != nil {
+		return false, err
+	}
+	if !u.running() {
+		return true, errors.New("owned unit no longer running")
+	}
+	if u.CGroup == "" || u.CGroup != s.ServerCGroup {
+		return false, errors.New("owned unit cgroup identity changed")
+	}
+	if err := m.verifyResourceLimits(s); err != nil {
+		return true, err
+	}
+	if ctx.Err() != nil {
+		return true, ctx.Err()
+	}
+	return true, nil
 }

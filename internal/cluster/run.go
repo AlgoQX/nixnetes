@@ -559,6 +559,13 @@ func Run(args []string, out, errout io.Writer) (result error) {
 			}
 			ready = probeReady && demoOK(ctx, s.DemoPort)
 		}
+		if ready {
+			_, e := m.confirmReadyGeneration(ctx, s)
+			if e != nil {
+				cancel()
+				return fmt.Errorf("%s: running; final readiness verification refused: %w", s.Name, e)
+			}
+		}
 		cancel()
 		if ready {
 			fmt.Fprintf(out, "%s: ready (%s); hello http://127.0.0.1:%d/\n", s.Name, s.Runtime, s.DemoPort)
@@ -915,6 +922,12 @@ func waitReadiness(interrupt context.Context, m manager, l *location, s *State, 
 			}
 		}
 		if probeReady && demoOK(ctx, s.DemoPort) {
+			// The cap or invocation may change during lengthy API/Hello
+			// probes. Never commit readiness from their earlier snapshot.
+			allowStop, e := m.confirmReadyGeneration(ctx, s)
+			if e != nil {
+				return finishCheckFailure(m, l, s, gate, endpoint.close, e, allowStop, launchedHere)
+			}
 			o.timing.mark(markerHelloHTTP)
 			if gate.commitReady() {
 				endpoint.close()

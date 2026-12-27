@@ -54,7 +54,9 @@ Allowed ranges are 1024–8192 total tasks, 64–512 per pod and 4–30 pods;
 This is a conservative budget, not a scheduler reservation. The doctor
 requires a finite 64-task test unit; launch checks the actual service's
 `pids.max` before starting RootlessKit, and the host CLI verifies the exact
-recorded cap before readiness and every live command. Missing, unlimited,
+recorded cap before readiness and every live command. It rechecks exact
+unit generation and both recorded caps after successful API/Hello probes,
+before reporting readiness or ready status. Missing, unlimited,
 or changed caps fail closed. Legacy state lacking a PID budget can still
 be stopped/purged via owned identity; recreate before reuse. Actual
 per-pod enforcement and service capacity must be tested on both pins.

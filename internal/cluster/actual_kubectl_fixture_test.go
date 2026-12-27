@@ -276,6 +276,22 @@ func TestActualPinnedKubectlSyntheticReadiness(t *testing.T) {
 	s.ServerInvocation = "abcdef0123456789abcdef0123456789"
 	s.ServerCGroup = "/user.slice/nixnetes-fixture/" + s.serverUnit()
 	m, stop := fakeBusyManager(t, s)
+	// The terminal gate now checks exact live caps. Keep the real pinned
+	// client + synthetic manager fixture independent of any host cgroup.
+	zero := 0
+	budget := defaultPIDLimits
+	s.SwapMiB = &zero
+	s.PIDLimits = &budget
+	m.cgroupRoot = t.TempDir()
+	cg := filepath.Join(m.cgroupRoot, s.ServerCGroup)
+	if err := os.MkdirAll(cg, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{"memory.swap.max": "0\n", "pids.max": "2048\n"} {
+		if err := os.WriteFile(filepath.Join(cg, name), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var trace bytes.Buffer
 	timing := newPhaseTiming(&trace)
 	timing.mark(markerUpStart)
