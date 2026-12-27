@@ -247,3 +247,48 @@ it is not independently verified against actual K3s yet.
 [threat model](docs/THREAT_MODEL.md), [contributing](CONTRIBUTING.md),
 [governance](GOVERNANCE.md), [security](SECURITY.md), [releasing](RELEASING.md).
 Licensed [Apache-2.0](LICENSE).
+
+### Experimental minimum airgap profiles (not the default)
+
+The stock `v1-35`, `v1-36` and default full-archive packages retain the
+original official archive, launcher and readiness checks. The minimum
+profiles are an explicit separate experiment for the same two stock K3s
+pins, with no patched runtime or weaker health check:
+
+    nix run .#v1-35-minimal-experimental -- up --name min35 --timing
+    nix run .#v1-36-minimal-experimental -- up --name min36 --timing
+
+The only initial image archives in the minimum profile are the pinned
+pause and CoreDNS exports, plus the **same** immutable Hello archive.
+Traefik, metrics-server, local-path-provisioner, klipper-helm, klipper-lb
+and BusyBox are intentionally absent. The existing launcher continues
+to disable the corresponding optional system components. There is no
+registry fallback or ability to fetch omitted images. A separate
+`v1-35-minimal-lab-experimental` or `v1-36-minimal-lab-experimental`
+profile adds only the pinned BusyBox lab probe image; never confuse it
+with Hello or claim it is needed by the ordinary minimum profile.
+
+The Nix derivation verifies the exact compressed official input hash,
+then the reviewed deterministic splitter verifies the OCI identities
+and digest closure. Before startup, the CLI checks the immutable kit's
+version/platform/official hash, expected image list, canonical
+inventory, file sizes and content hashes; the profile and kit identity
+(including the Hello store path) are bound in cluster state. Reusing a
+name with a different profile or kit fails closed before launch/adoption.
+Separate names or an explicitly owned stop/purge are required. The
+minimum import directory is preflighted: only exact expected archive
+links are accepted, with no deletion, stale full archive, cache flag,
+or previous cluster data copied in. Warm restarts of the **same** kit
+may reuse existing state and are not cold-start measurements.
+
+First Nix realization still requires the full official source archive
+and build space; do not attempt it on a disk-pressured machine. The
+published research recipe is retained under `research/minimum-airgap`.
+Its independent root VM archive-import and DNS checks are separate
+from this integration. Both rootless pinned profiles require independent
+cold/warm acceptance, proper loopback/API/node/Hello readiness, actual
+CoreDNS service lookup, no unapproved image pulls, verified resource
+limits, cancellation, and teardown before any default or performance
+claim. Profile-specific timing reports distinguish first Nix build
+from empty-state `up`; no <60-second result is established by source
+or synthetic fixture checks.

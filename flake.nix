@@ -46,7 +46,11 @@
           exit 1
         fi
       '';
-      mkProfile = runtime: let
+      # Lazy, distinct opt-in outputs. The full profile does not reference a
+      # minimal derivation or its build-time archive tooling.
+      minimumKit = import ./research/minimum-airgap/kit.nix { inherit pkgs; };
+      minimumLabKit = import ./research/minimum-airgap/kit.nix { inherit pkgs; labProbe = true; };
+      mkProfile = runtime: imageProfile: airgap: let
         inner = pkgs.writeShellScript "nixnetes-inner" ''
           export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.util-linux pkgs.iproute2 pkgs.gnugrep ]}:$PATH
           export NIXNETES_K3S=${runtime}/bin/k3s
@@ -59,7 +63,7 @@
           ${builtins.readFile ./scripts/outer-launch.sh}
         '';
       in pkgs.symlinkJoin {
-          name = "nixnetes-${runtime.version}";
+          name = "nixnetes-${runtime.version}${if imageProfile == "full" then "" else "-${imageProfile}"}";
           paths = [ cli ];
           nativeBuildInputs = [ pkgs.makeWrapper ];
           postBuild = ''
@@ -72,7 +76,8 @@
               --set NIXNETES_CLIENT ${pkgs.kubectl}/bin/kubectl \
               --set NIXNETES_K3S ${runtime}/bin/k3s \
               --set NIXNETES_RUNTIME ${runtime.version} \
-              --set NIXNETES_AIRGAP_IMAGES ${runtime."airgap-images-amd64-tar-zst"} \
+              --set NIXNETES_IMAGE_PROFILE ${imageProfile} \
+              --set NIXNETES_AIRGAP_IMAGES ${airgap} \
               --set NIXNETES_HELLO_IMAGE ${image} \
               --set NIXNETES_MANIFEST ${./nix/demo.yaml} \
               --set NIXNETES_SYSTEMCTL ${pkgs.systemdMinimal}/bin/systemctl \
@@ -83,8 +88,12 @@
         };
     in {
       packages.${system} = rec {
-        v1-35 = mkProfile pkgs.k3s_1_35;
-        v1-36 = mkProfile pkgs.k3s_1_36;
+        v1-35 = mkProfile pkgs.k3s_1_35 "full" pkgs.k3s_1_35."airgap-images-amd64-tar-zst";
+        v1-36 = mkProfile pkgs.k3s_1_36 "full" pkgs.k3s_1_36."airgap-images-amd64-tar-zst";
+        v1-35-minimal-experimental = mkProfile pkgs.k3s_1_35 "minimal-experimental" minimumKit.v1-35;
+        v1-36-minimal-experimental = mkProfile pkgs.k3s_1_36 "minimal-experimental" minimumKit.v1-36;
+        v1-35-minimal-lab-experimental = mkProfile pkgs.k3s_1_35 "minimal-lab-experimental" minimumLabKit.v1-35;
+        v1-36-minimal-lab-experimental = mkProfile pkgs.k3s_1_36 "minimal-lab-experimental" minimumLabKit.v1-36;
         default = v1-35;
       };
       checks.${system} = { go-unit = cli; };

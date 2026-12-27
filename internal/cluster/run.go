@@ -50,7 +50,11 @@ type options struct {
 	timingEnabled                     bool
 	timing                            *phaseTiming
 }
-type runtimeConfig struct{ client, version, image, manifest, launcher, airgap string }
+type runtimeConfig struct {
+	client, version, image, manifest, launcher, airgap string
+	imageProfile, imageKitIdentity                     string
+	archiveLinks                                       []archiveLink
+}
 
 func parse(cmd string, args []string, errout io.Writer) (options, []string, error) {
 	var o options
@@ -131,7 +135,10 @@ func verifyPinnedClient(recorded, expected string) error {
 	return nil
 }
 func pinned() (runtimeConfig, error) {
-	r := runtimeConfig{os.Getenv("NIXNETES_CLIENT"), os.Getenv("NIXNETES_RUNTIME"), os.Getenv("NIXNETES_HELLO_IMAGE"), os.Getenv("NIXNETES_MANIFEST"), os.Getenv("NIXNETES_OUTER_LAUNCHER"), os.Getenv("NIXNETES_AIRGAP_IMAGES")}
+	r := runtimeConfig{client: os.Getenv("NIXNETES_CLIENT"), version: os.Getenv("NIXNETES_RUNTIME"),
+		image: os.Getenv("NIXNETES_HELLO_IMAGE"), manifest: os.Getenv("NIXNETES_MANIFEST"),
+		launcher: os.Getenv("NIXNETES_OUTER_LAUNCHER"), airgap: os.Getenv("NIXNETES_AIRGAP_IMAGES"),
+		imageProfile: os.Getenv("NIXNETES_IMAGE_PROFILE")}
 	if os.Getenv("NIXNETES_BACKEND") != "outer-stock-experimental" || verifyPinnedClient(r.client, r.client) != nil || !isStorePath(r.launcher) || syscall.Access(r.launcher, 1) != nil || r.version == "" {
 		return r, errors.New("pinned runtime missing; run Nix flake package")
 	}
@@ -139,6 +146,21 @@ func pinned() (runtimeConfig, error) {
 		if !isStorePath(p) || syscall.Access(p, 4) != nil {
 			return r, errors.New("pinned demo artifact missing")
 		}
+	}
+	switch r.imageProfile {
+	case "full":
+	case minimalProfile, minimalLabProfile:
+		if resolved, err := filepath.EvalSymlinks(r.airgap); err != nil || resolved != r.airgap {
+			return r, errors.New("noncanonical pinned image kit")
+		}
+		links, inventoryDigest, err := verifyImageKit(r.airgap, r.version, r.imageProfile)
+		if err != nil {
+			return r, err
+		}
+		r.archiveLinks = append(links, archiveLink{"20-hello.tar.gz", r.image})
+		r.imageKitIdentity = kitIdentity(r.airgap, r.image, inventoryDigest)
+	default:
+		return r, errors.New("unsupported pinned image profile; use an explicit Nix flake package")
 	}
 	return r, nil
 }
@@ -569,6 +591,9 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		}
 		cancel()
 		if ready {
+			if normalizedImageProfile(s.ImageProfile) != "full" {
+				fmt.Fprintf(out, "experimental image profile: %s\n", s.ImageProfile)
+			}
 			fmt.Fprintf(out, "%s: ready (%s); hello http://127.0.0.1:%d/\n", s.Name, s.Runtime, s.DemoPort)
 			return nil
 		}
@@ -680,10 +705,15 @@ func prepare(l *location, s *State, r runtimeConfig) (string, error) {
 	if e = writePrivate(l.path("data/config.yaml"), []byte("{}\n")); e != nil {
 		return "", e
 	}
-	if e = linkArchive(l.path("data/k3s/agent/images/k3s-airgap.tar.zst"), r.airgap); e != nil {
-		return "", e
-	}
-	if e = linkArchive(l.path("data/k3s/agent/images/hello.tar.gz"), r.image); e != nil {
+	if normalizedImageProfile(r.imageProfile) == "full" {
+		// Keep the stock full archive and its original filenames unchanged.
+		if e = linkArchive(l.path("data/k3s/agent/images/k3s-airgap.tar.zst"), r.airgap); e != nil {
+			return "", e
+		}
+		if e = linkArchive(l.path("data/k3s/agent/images/hello.tar.gz"), r.image); e != nil {
+			return "", e
+		}
+	} else if e = prepareKitLinks(l.path("data/k3s/agent/images"), r.archiveLinks); e != nil {
 		return "", e
 	}
 	if e = copyPrivate(l.path("data/k3s/server/manifests/nixnetes-demo.yaml"), r.manifest); e != nil {
@@ -779,14 +809,14 @@ func up(interrupt context.Context, m manager, l *location, o options, r runtimeC
 		if _, e = rand.Read(b); e != nil {
 			return e
 		}
-		s = &State{Schema: schema, Name: o.name, Runtime: r.version, Client: r.client, Launcher: r.launcher, Backend: "outer-stock-experimental", APIPort: o.api, DemoPort: o.demo, Memory: o.memory, SwapMiB: &o.swapMiB, Cores: o.cores, PIDLimits: &o.pidLimits, Token: hex.EncodeToString(b)}
+		s = &State{Schema: schema, Name: o.name, Runtime: r.version, Client: r.client, Launcher: r.launcher, Backend: "outer-stock-experimental", ImageProfile: normalizedImageProfile(r.imageProfile), ImageKitIdentity: r.imageKitIdentity, APIPort: o.api, DemoPort: o.demo, Memory: o.memory, SwapMiB: &o.swapMiB, Cores: o.cores, PIDLimits: &o.pidLimits, Token: hex.EncodeToString(b)}
 		if e = l.save(s); e != nil {
 			return e
 		}
 	} else if e != nil {
 		return e
 	}
-	if s.Client != r.client || s.Launcher != r.launcher || s.Backend != "outer-stock-experimental" || s.Runtime != r.version || s.APIPort != o.api || s.DemoPort != o.demo || s.Memory != o.memory || s.SwapMiB == nil || *s.SwapMiB != o.swapMiB || s.Cores != o.cores || s.PIDLimits == nil || *s.PIDLimits != o.pidLimits {
+	if s.Client != r.client || s.Launcher != r.launcher || s.Backend != "outer-stock-experimental" || s.Runtime != r.version || !sameImageProfile(s, r) || s.APIPort != o.api || s.DemoPort != o.demo || s.Memory != o.memory || s.SwapMiB == nil || *s.SwapMiB != o.swapMiB || s.Cores != o.cores || s.PIDLimits == nil || *s.PIDLimits != o.pidLimits {
 		return errors.New("reuse same profile/resources or choose a new name; legacy uncapped state must be stopped and purged before reuse")
 	}
 	u, e := m.show(s.serverUnit())
@@ -933,6 +963,9 @@ func waitReadiness(interrupt context.Context, m manager, l *location, s *State, 
 			o.timing.mark(markerHelloHTTP)
 			if gate.commitReady() {
 				endpoint.close()
+				if normalizedImageProfile(s.ImageProfile) != "full" {
+					fmt.Fprintf(out, "experimental image profile: %s\n", s.ImageProfile)
+				}
 				fmt.Fprintf(out, "ready: %s\napi: https://127.0.0.1:%d\nhello: http://127.0.0.1:%d/\nkubeconfig: %s\n", s.Name, s.APIPort, s.DemoPort, l.path("kubeconfig.json"))
 				return nil
 			}

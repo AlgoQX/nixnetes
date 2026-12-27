@@ -24,6 +24,8 @@ type State struct {
 	Client           string     `json:"client"`
 	Launcher         string     `json:"launcher"`
 	Backend          string     `json:"backend"`
+	ImageProfile     string     `json:"image_profile,omitempty"`
+	ImageKitIdentity string     `json:"image_kit_identity,omitempty"`
 	APIPort          int        `json:"api_port"`
 	DemoPort         int        `json:"demo_port"`
 	Memory           int        `json:"memory_mib"`
@@ -204,6 +206,9 @@ func (l *location) read() (*State, error) {
 	}
 	if s.Schema != schema || s.Name != l.name || s.Backend != "outer-stock-experimental" || s.Runtime == "" || !validToken.MatchString(s.Token) || (s.ServerInvocation != "" && !validToken.MatchString(s.ServerInvocation)) || !validPort(s.APIPort) || !validPort(s.DemoPort) || s.APIPort == s.DemoPort || s.Memory < 1024 || s.Memory > 16384 || s.Cores < 2 || s.Cores > 16 || (s.SwapMiB != nil && (*s.SwapMiB < 0 || *s.SwapMiB > 4096)) {
 		return nil, errors.New("invalid Nixnetes state")
+	}
+	if !validImageProfile(s.ImageProfile, s.ImageKitIdentity) {
+		return nil, errors.New("invalid stored image profile")
 	}
 	// Legacy state with no explicit PID budget remains readable only so
 	// down/purge can clean the exact owned unit. Up and live reads fail closed.
