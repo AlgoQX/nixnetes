@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 )
@@ -216,6 +217,26 @@ func (l *location) removeCredentials(s *State, allowMissing bool) error {
 		defer data.Close()
 		if e = privateUnlinkAt(data, "kubeconfig"); e != nil {
 			return e
+		}
+	}
+	if s.Learner {
+		if e = privateUnlinkAt(cluster, learnerCredentialName); e != nil {
+			return e
+		}
+		entries, e := cluster.Readdirnames(129)
+		if e != nil && e != io.EOF {
+			return e
+		}
+		if len(entries) > 128 {
+			return errors.New("learner cleanup entry bound exceeded")
+		}
+		pattern := regexp.MustCompile(`^\.learner-stage-[0-9a-f]{32}$`)
+		for _, n := range entries {
+			if pattern.MatchString(n) {
+				if e = privateUnlinkAt(cluster, n); e != nil {
+					return e
+				}
+			}
 		}
 	}
 	return privateUnlinkAt(cluster, "kubeconfig.json")

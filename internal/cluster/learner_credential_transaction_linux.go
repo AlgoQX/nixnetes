@@ -19,6 +19,7 @@ import (
 	"os"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -61,45 +62,108 @@ type learnerConfigShape struct {
 	}
 }
 
-func validateLearnerConfig(raw []byte, port int) error {
+// Reject duplicate object keys before decoding typed values. JSON field
+// matching in encoding/json is case-insensitive; a separate exact-key
+// comparison with the reconstructed object below prevents aliases.
+func learnerUniqueJSON(raw []byte) bool {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	count := 0
+	var value func(int) bool
+	value = func(depth int) bool {
+		if depth > 16 || count > 256 {
+			return false
+		}
+		count++
+		t, e := d.Token()
+		if e != nil {
+			return false
+		}
+		delim, ok := t.(json.Delim)
+		if !ok {
+			return true
+		}
+		switch delim {
+		case '{':
+			keys := map[string]bool{}
+			for d.More() {
+				k, e := d.Token()
+				key, ok := k.(string)
+				if e != nil || !ok || keys[key] {
+					return false
+				}
+				keys[key] = true
+				if !value(depth + 1) {
+					return false
+				}
+			}
+			t, e = d.Token()
+			return e == nil && t == json.Delim('}')
+		case '[':
+			for d.More() {
+				if !value(depth + 1) {
+					return false
+				}
+			}
+			t, e = d.Token()
+			return e == nil && t == json.Delim(']')
+		default:
+			return false
+		}
+	}
+	if !value(0) {
+		return false
+	}
+	_, e := d.Token()
+	return e == io.EOF
+}
+func checkedLearnerConfig(raw []byte, port int) (map[string]any, error) {
 	bad := errors.New("learner config refused")
-	if len(raw) == 0 || len(raw) > 262144 || !validPort(port) {
-		return bad
+	if len(raw) == 0 || len(raw) > 262144 || !validPort(port) || !learnerUniqueJSON(raw) {
+		return nil, bad
 	}
 	var typed learnerConfigShape
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&typed) != nil || typed.Kind != "Config" || typed.APIVersion != "v1" || typed.Current != "learner" || len(typed.Clusters) != 1 || len(typed.Users) != 1 || len(typed.Contexts) != 1 {
-		return bad
-	}
-	// Ensure one JSON object and no trailing document. The staged output
-	// is rebuilt through a map, so nested key order/duplicate encodings do
-	// not propagate to kubectl; unknown auth fields are rejected above.
-	var obj map[string]any
-	if json.Unmarshal(raw, &obj) != nil {
-		return bad
+		return nil, bad
 	}
 	cl, u, c := typed.Clusters[0], typed.Users[0], typed.Contexts[0]
 	if cl.Name != "cluster" || cl.Cluster.Server != "https://127.0.0.1:"+strconv.Itoa(port) || u.Name != "learner" || len(u.User.Token) > 16384 || !learnerJWT.MatchString(u.User.Token) || c.Name != "learner" || c.Context.Cluster != "cluster" || c.Context.User != "learner" || c.Context.Namespace != learnerNamespace {
-		return bad
+		return nil, bad
 	}
 	ca, e := base64.StdEncoding.DecodeString(cl.Cluster.CA)
 	if e != nil || len(ca) > 65536 || !x509.NewCertPool().AppendCertsFromPEM(ca) {
-		return bad
+		return nil, bad
 	}
-	return nil
+	// Build entirely from checked typed fields. Compare exact key spellings
+	// against this independently reconstructed structure, regardless of order.
+	checked := map[string]any{"apiVersion": "v1", "kind": "Config", "current-context": "learner",
+		"clusters": []any{map[string]any{"name": "cluster", "cluster": map[string]string{"server": cl.Cluster.Server, "certificate-authority-data": cl.Cluster.CA}}},
+		"users":    []any{map[string]any{"name": "learner", "user": map[string]string{"token": u.User.Token}}},
+		"contexts": []any{map[string]any{"name": "learner", "context": map[string]string{"cluster": "cluster", "user": "learner", "namespace": learnerNamespace}}}}
+	var actual map[string]any
+	if json.Unmarshal(raw, &actual) != nil {
+		return nil, bad
+	}
+	a, e := json.Marshal(actual)
+	b, e2 := json.Marshal(checked)
+	if e != nil || e2 != nil || !bytes.Equal(a, b) {
+		return nil, bad
+	}
+	return checked, nil
+}
+func validateLearnerConfig(raw []byte, port int) error {
+	_, e := checkedLearnerConfig(raw, port)
+	return e
 }
 func learnerCredentialBytes(raw []byte, port int, g generation, now, expiry time.Time) ([]byte, error) {
-	if validateLearnerConfig(raw, port) != nil || !expiry.After(now) || expiry.Sub(now) > 16*time.Minute {
+	obj, checkErr := checkedLearnerConfig(raw, port)
+	if checkErr != nil || !expiry.After(now) || expiry.Sub(now) > 16*time.Minute {
 		return nil, errors.New("learner credential refused")
 	}
 	digest, e := learnerGenerationDigest(g)
 	if e != nil {
 		return nil, e
-	}
-	var obj map[string]any
-	if json.Unmarshal(raw, &obj) != nil {
-		return nil, errors.New("learner config invalid")
 	}
 	obj["extensions"] = []any{map[string]any{"name": learnerExtensionName, "extension": map[string]any{"generation": digest, "expires": expiry.UTC()}}}
 	return json.MarshalIndent(obj, "", "  ")
@@ -130,6 +194,16 @@ func readPublishedLearner(d *os.File, port int, g generation, now time.Time) ([]
 	expected, e := learnerGenerationDigest(g)
 	if e != nil || dec.Decode(&extensions) != nil || len(extensions) != 1 || extensions[0].Name != learnerExtensionName || extensions[0].Extension.Generation != expected || !extensions[0].Extension.Expires.After(now) || extensions[0].Extension.Expires.Sub(now) > 16*time.Minute {
 		return nil, errors.New("learner credential generation or expiry invalid")
+	}
+	expectedExt := []any{map[string]any{"name": learnerExtensionName, "extension": map[string]any{"generation": expected, "expires": extensions[0].Extension.Expires.UTC()}}}
+	var actualExt any
+	if json.Unmarshal(obj["extensions"], &actualExt) != nil {
+		return nil, errors.New("learner extension invalid")
+	}
+	actualBytes, e := json.Marshal(actualExt)
+	expectedBytes, e2 := json.Marshal(expectedExt)
+	if e != nil || e2 != nil || !bytes.Equal(actualBytes, expectedBytes) {
+		return nil, errors.New("learner extension keys invalid")
 	}
 	delete(obj, "extensions")
 	raw, e := json.MarshalIndent(obj, "", "  ")
@@ -262,6 +336,19 @@ func (g *readinessGate) commitLearnerReady(s *learnerStaged, expected generation
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.expireLocked()
+	if g.state == readyCommitted {
+		// Already committed: never invoke rollback/discard on the live
+		// same staged object. A duplicate terminal call cannot revoke it.
+		if s.published && s.generation.matches(expected) && expected.known() && s.same(learnerCredentialName) == nil {
+			return true, nil
+		}
+		if !s.published {
+			if e := s.discard(); e != nil {
+				return false, e
+			}
+		}
+		return false, errors.New("learner terminal result already committed")
+	}
 	fail := func(cause error) (bool, error) {
 		if g.state == waiting {
 			g.state = timedOut
@@ -294,4 +381,38 @@ func (g *readinessGate) commitLearnerReady(s *learnerStaged, expected generation
 	}
 	g.state = readyCommitted
 	return true, nil
+}
+
+func (l *location) checkLearnerCredential(s *State) error {
+	if !s.Learner || s.Schema != learnerSchema {
+		return errors.New("not the learner profile")
+	}
+	cluster, data, e := l.credentialDirectories(s, false)
+	if e != nil {
+		return e
+	}
+	defer cluster.Close()
+	defer data.Close()
+	_, e = readPublishedLearner(cluster, s.APIPort, generationOf(l.root, l.name, s), time.Now())
+	return e
+}
+func (l *location) learnerClientArgs(args ...string) []string {
+	return append([]string{"--kubeconfig", l.path(learnerCredentialName), "--cache-dir", l.path("data/learner-client-home/cache"), "--request-timeout=5s"}, args...)
+}
+func validateLearnerClientArgs(args []string) error {
+	if len(args) == 0 {
+		return errors.New("learner subcommand required")
+	}
+	switch args[0] {
+	case "proxy", "port-forward", "exec", "attach", "debug", "cp":
+		return errors.New("learner client subcommand not permitted")
+	}
+	for _, a := range args {
+		for _, f := range []string{"--as", "--as-group", "--as-uid", "--namespace", "-n", "--all-namespaces", "-A"} {
+			if a == f || strings.HasPrefix(a, f+"=") {
+				return errors.New("learner identity or namespace override refused")
+			}
+		}
+	}
+	return nil
 }

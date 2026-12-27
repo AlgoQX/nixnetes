@@ -14,11 +14,13 @@ import (
 )
 
 const schema = 4
+const learnerSchema = 5
 
 var validName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
 
 type State struct {
 	Schema           int        `json:"schema"`
+	Learner          bool       `json:"learner,omitempty"`
 	Name             string     `json:"name"`
 	Runtime          string     `json:"runtime"`
 	Client           string     `json:"client"`
@@ -202,7 +204,7 @@ func (l *location) read() (*State, error) {
 	if !isStorePath(s.Client) || !isStorePath(s.Launcher) {
 		return nil, errors.New("unsafe client or launcher outside Nix store; preserve state for inspection and do not run recorded binaries")
 	}
-	if s.Schema != schema || s.Name != l.name || s.Backend != "outer-stock-experimental" || s.Runtime == "" || !validToken.MatchString(s.Token) || (s.ServerInvocation != "" && !validToken.MatchString(s.ServerInvocation)) || !validPort(s.APIPort) || !validPort(s.DemoPort) || s.APIPort == s.DemoPort || s.Memory < 1024 || s.Memory > 16384 || s.Cores < 2 || s.Cores > 16 || (s.SwapMiB != nil && (*s.SwapMiB < 0 || *s.SwapMiB > 4096)) {
+	if !((s.Schema == schema && !s.Learner) || (s.Schema == learnerSchema && s.Learner)) || s.Name != l.name || s.Backend != "outer-stock-experimental" || s.Runtime == "" || !validToken.MatchString(s.Token) || (s.ServerInvocation != "" && !validToken.MatchString(s.ServerInvocation)) || !validPort(s.APIPort) || !validPort(s.DemoPort) || s.APIPort == s.DemoPort || s.Memory < 1024 || s.Memory > 16384 || s.Cores < 2 || s.Cores > 16 || (s.SwapMiB != nil && (*s.SwapMiB < 0 || *s.SwapMiB > 4096)) {
 		return nil, errors.New("invalid Nixnetes state")
 	}
 	// Legacy state with no explicit PID budget remains readable only so

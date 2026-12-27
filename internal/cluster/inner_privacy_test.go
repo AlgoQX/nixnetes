@@ -33,7 +33,7 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 	if err != nil {
 		t.Skip("head unavailable")
 	}
-	for _, mode := range []string{"symlink", "dangling", "absent", "empty", "file", "nonempty", "mounted", "nested-mount", "bad-parent", "mixed-mount", "unowned", "home-nonempty", "home-dangling", "bad-proc", "bad-supervisor", "bad-var-run", "bad-supervisor-root", "ambiguous-mount", "reuse-runtime", "fresh-alias-mismatch", "fresh-options", "resolver-mismatch", "resolver-absolute", "resolver-relative-run", "resolver-dangling", "resolver-absent", "resolver-real-file", "resolver-directory", "resolver-mounted", "resolver-submount", "runtime-hidden", "runtime-visible", "runtime-visible-fresh", "runtime-stacked-fresh", "runtime-escaped-hidden", "runtime-escaped-visible", "runtime-bad-escape", "runtime-cycle", "runtime-missing-parent", "runtime-duplicate", "runtime-missing-active", "runtime-root-mismatch", "runtime-type-mismatch", "runtime-self-root", "runtime-bad-separator", "runtime-inconsistent-path", "runtime-self-cycle", "runtime-nsfs-root", "runtime-root-bad-escape", "runtime-old-copyup", "runtime-opaque-roots", "runtime-ambiguous-attachment", "runtime-no-final-newline", "runtime-read-error", "runtime-overlimit"} {
+	for _, mode := range []string{"symlink", "dangling", "absent", "empty", "file", "nonempty", "mounted", "nested-mount", "bad-parent", "mixed-mount", "unowned", "home-nonempty", "home-dangling", "bad-proc", "bad-supervisor", "bad-var-run", "bad-supervisor-root", "ambiguous-mount", "reuse-runtime", "fresh-alias-mismatch", "fresh-options", "resolver-mismatch", "resolver-absolute", "resolver-relative-run", "resolver-dangling", "resolver-absent", "resolver-real-file", "resolver-directory", "resolver-mounted", "resolver-submount", "runtime-hidden", "runtime-visible", "runtime-visible-fresh", "runtime-stacked-fresh", "runtime-escaped-hidden", "runtime-escaped-visible", "runtime-bad-escape", "runtime-cycle", "runtime-missing-parent", "runtime-duplicate", "runtime-missing-active", "runtime-root-mismatch", "runtime-type-mismatch", "runtime-self-root", "runtime-bad-separator", "runtime-inconsistent-path", "runtime-self-cycle", "runtime-nsfs-root", "runtime-root-bad-escape", "runtime-old-copyup", "runtime-opaque-roots", "runtime-ambiguous-attachment", "runtime-no-final-newline", "runtime-read-error", "runtime-overlimit", "learner-policy", "learner-missing", "learner-symlink", "learner-bad-mode"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			root, err := filepath.EvalSymlinks(root)
@@ -59,6 +59,18 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 				t.Helper()
 				if err := os.WriteFile(path, []byte(body), perm); err != nil {
 					t.Fatal(err)
+				}
+			}
+			if mode == "learner-policy" || mode == "learner-bad-mode" {
+				payload, e := learnerAdmission("1.35.10+k3s1")
+				if e != nil {
+					t.Fatal(e)
+				}
+				put(filepath.Join(data, "learner-admission.json"), string(payload), 0600)
+			}
+			if mode == "learner-symlink" {
+				if e := os.Symlink(asset, filepath.Join(data, "learner-admission.json")); e != nil {
+					t.Fatal(e)
 				}
 			}
 			put(asset, "host asset must remain untouched\n", 0700)
@@ -159,7 +171,7 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 esac`)
 			mock("stat", `case "$2" in
 %a:%u) if [[ "${@: -1}" = "$SAFE/run" ]]; then echo 755:0; else echo 700:0; fi;;
-%a:%u:%h) echo 644:0:1;;
+%a:%u:%h) if [[ "${@: -1}" = "$DATA/learner-admission.json" && "$MOCK_MODE" != learner-bad-mode ]]; then echo 600:0:1; else echo 644:0:1; fi;;
 %d:%i)
  path="${@: -1}"
  if [[ "$path" = "/proc/1/root/run" ]]; then
@@ -280,6 +292,7 @@ fi`)
 			// The stand-in confirms the child server inherits no host home/cache
 			// lookup, and that the host fallback is absent at its normal path.
 			mock("k3s", `set -eu
+if [[ "$MOCK_MODE" = learner-policy ]]; then [[ " $* " = *" --kube-apiserver-arg=admission-control-config-file=$DATA/learner-admission.json "* ]]; else [[ " $* " != *"admission-control-config-file="* ]]; fi
 [[ " $* " = *" --kubelet-arg=cgroups-per-qos=true "* && " $* " = *" --kubelet-arg=pod-max-pids=128 "* && " $* " = *" --kubelet-arg=max-pods=10 "* ]]
 [[ ! -L "$LEAF" && -d "$LEAF" && ! -e "$LEAF/k3s" ]]
 [[ "$HOME" = "$SAFE/run/nixnetes-home" && -d "$HOME" && ! -L "$HOME" ]]
@@ -305,10 +318,14 @@ printf 'server invoked\n' > "$EXECUTED"`)
 			).Replace(script)
 			testScript := filepath.Join(root, "inner.sh")
 			put(testScript, script, 0700)
-			cmd := exec.Command(bash, testScript, data, "nn-0123456789ab", "net:[1]", "mnt:[2]", "user:[3]", "pid:[4]", "2048", "128", "10")
+			args := []string{testScript, data, "nn-0123456789ab", "net:[1]", "mnt:[2]", "user:[3]", "pid:[4]", "2048", "128", "10"}
+			if strings.HasPrefix(mode, "learner-") {
+				args = append(args, "learner")
+			}
+			cmd := exec.Command(bash, args...)
 			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "REAL_READLINK="+readlink, "REAL_STAT="+realStat, "REAL_HEAD="+realHead, "MOCK_MODE="+mode, "LEAF="+leaf, "SAFE="+safe, "DATA="+data, "MUTATION="+mutation, "MOUNTINFO="+filepath.Join(root, "mountinfo"), "EXECUTED="+executed, "NIXNETES_K3S="+filepath.Join(bin, "k3s"), "HOME="+foreignHome, "XDG_RUNTIME_DIR="+foreignHome, "XDG_CONFIG_HOME="+foreignHome, "XDG_CACHE_HOME="+foreignHome, "XDG_STATE_HOME="+foreignHome, "XDG_DATA_HOME="+foreignHome, "XDG_CONFIG_DIRS="+foreignHome, "XDG_DATA_DIRS="+foreignHome, "LISTEN_FDS=2", "NOTIFY_SOCKET="+foreignHome, "SSH_AUTH_SOCK="+foreignHome)
 			out, err := cmd.CombinedOutput()
-			success := mode == "symlink" || mode == "dangling" || mode == "absent" || mode == "empty" || mode == "home-dangling" || mode == "resolver-absolute" || mode == "resolver-relative-run" || mode == "resolver-dangling" || mode == "resolver-absent" || mode == "runtime-hidden" || mode == "runtime-escaped-hidden" || mode == "runtime-self-root" || mode == "runtime-nsfs-root" || mode == "runtime-old-copyup" || mode == "runtime-opaque-roots" || mode == "home-nonempty"
+			success := mode == "symlink" || mode == "dangling" || mode == "absent" || mode == "empty" || mode == "home-dangling" || mode == "resolver-absolute" || mode == "resolver-relative-run" || mode == "resolver-dangling" || mode == "resolver-absent" || mode == "runtime-hidden" || mode == "runtime-escaped-hidden" || mode == "runtime-self-root" || mode == "runtime-nsfs-root" || mode == "runtime-old-copyup" || mode == "runtime-opaque-roots" || mode == "home-nonempty" || mode == "learner-policy"
 			if success {
 				if err != nil {
 					t.Fatalf("private replacement failed: %v %s", err, out)

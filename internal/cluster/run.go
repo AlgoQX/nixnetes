@@ -38,6 +38,8 @@ up accepts --api-port 16443 --demo-port 18080 --memory 2048 --swap-memory 0 --co
            --tasks-max 2048 --pod-max-pids 128 --max-pods 10
            --timeout 300s; --timing emits opt-in stderr milestone JSON.
            --experimental-low-memory permits 1024–2047 MiB only for benchmarks.
+           --experimental-learner requires fresh state, no renewal or reuse.
+kubeconfig/kubectl: --trusted-admin explicitly selects owner-private admin credentials for learner clusters.
 down accepts --timeout 60s --force (abrupt owned unit kill) --purge (delete managed data).
 `
 
@@ -48,6 +50,7 @@ type options struct {
 	lowMemory, force, purge           bool
 	pidLimits                         pidLimits
 	timingEnabled                     bool
+	learner, trustedAdmin             bool
 	timing                            *phaseTiming
 }
 type runtimeConfig struct{ client, version, image, manifest, launcher, airgap string }
@@ -70,6 +73,10 @@ func parse(cmd string, args []string, errout io.Writer) (options, []string, erro
 		f.DurationVar(&o.timeout, "timeout", 300*time.Second, "readiness timeout")
 		f.BoolVar(&o.lowMemory, "experimental-low-memory", false, "unsupported experiments only")
 		f.BoolVar(&o.timingEnabled, "timing", false, "emit redacted monotonic up milestone JSON on stderr")
+		f.BoolVar(&o.learner, "experimental-learner", false, "fresh restricted learner experiment; no reuse or renewal")
+	}
+	if cmd == "kubectl" || cmd == "kubeconfig" {
+		f.BoolVar(&o.trustedAdmin, "trusted-admin", false, "explicit trusted admin credentials")
 	}
 	if cmd == "down" {
 		f.DurationVar(&o.timeout, "timeout", 60*time.Second, "stop timeout")
@@ -569,6 +576,11 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		}
 		cancel()
 		if ready {
+			if s.Learner {
+				if e := l.checkLearnerCredential(s); e != nil {
+					return errors.New("running; learner credential unavailable or expired; renewal unsupported, use explicit down --purge")
+				}
+			}
 			fmt.Fprintf(out, "%s: ready (%s); hello http://127.0.0.1:%d/\n", s.Name, s.Runtime, s.DemoPort)
 			return nil
 		}
@@ -583,21 +595,47 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		return errors.New("owned loopback API not listening")
 	}
 
-	if e = l.exportKubeconfig(s); e != nil {
-		return errors.New("cluster kubeconfig unavailable")
+	learner := s.Learner && !o.trustedAdmin
+	if o.trustedAdmin && !s.Learner {
+		return errors.New("--trusted-admin applies only to learner experiment")
+	}
+	if learner {
+		if e = l.checkLearnerCredential(s); e != nil {
+			return errors.New("learner credential unavailable or expired; renewal unsupported; no admin fallback")
+		}
+	} else {
+		if e = l.exportKubeconfig(s); e != nil {
+			return errors.New("cluster kubeconfig unavailable")
+		}
+		if s.Learner {
+			fmt.Fprintln(errout, "Trusted admin: privileged cluster access is outside learner restrictions.")
+		}
 	}
 	if cmd == "kubeconfig" {
-		fmt.Fprintln(out, l.path("kubeconfig.json"))
+		name := "kubeconfig.json"
+		if learner {
+			name = learnerCredentialName
+		}
+		fmt.Fprintln(out, l.path(name))
 		return nil
 	}
 	if e = validateKubectlArgs(rest); e != nil {
 		return e
 	}
-	env, e := clientEnvironment(l, s)
+	if learner {
+		if e = validateLearnerClientArgs(rest); e != nil {
+			return e
+		}
+	}
+	env, e := clientEnvironmentForMode(l, s, learner)
 	if e != nil {
 		return e
 	}
-	c := exec.Command(s.Client, l.clientArgs(s, rest...)...)
+	clientArgs := l.clientArgs(s, rest...)
+	if learner {
+		clientArgs = l.learnerClientArgs(rest...)
+	}
+	c := exec.Command(s.Client, clientArgs...)
 	releaseThread := retainClientLock(c, l)
 	defer releaseThread()
 	c.Env = env
@@ -677,6 +715,21 @@ func prepare(l *location, s *State, r runtimeConfig) (string, error) {
 			return "", fmt.Errorf("unsafe managed data subdirectory %s", d)
 		}
 	}
+	if s.Learner {
+		cfg, e := learnerAdmission(s.Runtime)
+		if e != nil {
+			return "", e
+		}
+		cluster, data, e := l.credentialDirectories(s, false)
+		if e != nil {
+			return "", e
+		}
+		defer cluster.Close()
+		defer data.Close()
+		if e = privateWriteAt(data, "learner-admission.json", cfg); e != nil {
+			return "", e
+		}
+	}
 	if e = writePrivate(l.path("data/config.yaml"), []byte("{}\n")); e != nil {
 		return "", e
 	}
@@ -692,7 +745,11 @@ func prepare(l *location, s *State, r runtimeConfig) (string, error) {
 	return os.MkdirTemp(l.path("data"), "rk-")
 }
 func serverArgs(l *location, s *State, rkstate string) []string {
-	return []string{s.Launcher, l.path("data"), strconv.Itoa(s.APIPort), strconv.Itoa(s.DemoPort), "nn-" + s.Token[:12], rkstate, strconv.Itoa(s.PIDLimits.TasksMax), strconv.Itoa(s.PIDLimits.PodMaxPIDs), strconv.Itoa(s.PIDLimits.MaxPods)}
+	args := []string{s.Launcher, l.path("data"), strconv.Itoa(s.APIPort), strconv.Itoa(s.DemoPort), "nn-" + s.Token[:12], rkstate, strconv.Itoa(s.PIDLimits.TasksMax), strconv.Itoa(s.PIDLimits.PodMaxPIDs), strconv.Itoa(s.PIDLimits.MaxPods)}
+	if s.Learner {
+		args = append(args, "learner")
+	}
+	return args
 }
 
 // A transient unit has already been launched and its invocation was
@@ -759,6 +816,14 @@ func finishReadinessFailure(m manager, l *location, s *State, gate *readinessGat
 	return fmt.Errorf("readiness failed; exact owned unit stopped; state/log retained; see %s: %w", l.path("server.log"), cause)
 }
 func up(interrupt context.Context, m manager, l *location, o options, r runtimeConfig, hostPath string, out io.Writer) error {
+	if o.learner {
+		if runtime.GOARCH != "amd64" {
+			return errors.New("learner experiment requires x86_64 Linux")
+		}
+		if _, e := learnerPolicyVersion(r.version); e != nil {
+			return e
+		}
+	}
 	if e := o.pidLimits.validate(); e != nil {
 		return e
 	}
@@ -780,11 +845,17 @@ func up(interrupt context.Context, m manager, l *location, o options, r runtimeC
 			return e
 		}
 		s = &State{Schema: schema, Name: o.name, Runtime: r.version, Client: r.client, Launcher: r.launcher, Backend: "outer-stock-experimental", APIPort: o.api, DemoPort: o.demo, Memory: o.memory, SwapMiB: &o.swapMiB, Cores: o.cores, PIDLimits: &o.pidLimits, Token: hex.EncodeToString(b)}
+		if o.learner {
+			s.Learner = true
+			s.Schema = learnerSchema
+		}
 		if e = l.save(s); e != nil {
 			return e
 		}
 	} else if e != nil {
 		return e
+	} else if o.learner || s.Learner {
+		return errors.New("learner experiment forbids reuse or renewal; down --purge using exact profile")
 	}
 	if s.Client != r.client || s.Launcher != r.launcher || s.Backend != "outer-stock-experimental" || s.Runtime != r.version || s.APIPort != o.api || s.DemoPort != o.demo || s.Memory != o.memory || s.SwapMiB == nil || *s.SwapMiB != o.swapMiB || s.Cores != o.cores || s.PIDLimits == nil || *s.PIDLimits != o.pidLimits {
 		return errors.New("reuse same profile/resources or choose a new name; legacy uncapped state must be stopped and purged before reuse")
@@ -931,6 +1002,49 @@ func waitReadiness(interrupt context.Context, m manager, l *location, s *State, 
 				return finishCheckFailure(m, l, s, gate, endpoint.close, e, allowStop, launchedHere)
 			}
 			o.timing.mark(markerHelloHTTP)
+			if s.Learner {
+				if !launchedHere {
+					return finishCheckFailure(m, l, s, gate, endpoint.close, errors.New("learner generation must be fresh"), false, launchedHere)
+				}
+				cluster, data, e := l.credentialDirectories(s, false)
+				if e != nil {
+					return finishCheckFailure(m, l, s, gate, endpoint.close, e, allowStop, launchedHere)
+				}
+				data.Close()
+				admin, e := privateReadAt(cluster, "kubeconfig.json", 262144)
+				if e != nil {
+					cluster.Close()
+					return finishCheckFailure(m, l, s, gate, endpoint.close, e, allowStop, launchedHere)
+				}
+				factory := func(token string) (learnerHTTP, error) { return newLearnerHTTP(admin, s.APIPort, token) }
+				raw, expiry, e := learnerActivate(ctx, s.Runtime, admin, s.APIPort, true, factory, time.Now)
+				if e != nil {
+					cluster.Close()
+					return finishCheckFailure(m, l, s, gate, endpoint.close, e, allowStop, launchedHere)
+				}
+				gen := generationOf(l.root, l.name, s)
+				stage, e := stageLearnerCredential(ctx, cluster, raw, s.APIPort, gen, time.Now(), expiry)
+				if e != nil {
+					cluster.Close()
+					return finishCheckFailure(m, l, s, gate, endpoint.close, e, allowStop, launchedHere)
+				}
+				allowStop, e = m.confirmReadyGeneration(ctx, s)
+				if e != nil {
+					if ce := stage.discard(); ce != nil {
+						e = ce
+					}
+					cluster.Close()
+					return finishCheckFailure(m, l, s, gate, endpoint.close, e, allowStop, launchedHere)
+				}
+				ok, e := gate.commitLearnerReady(stage, gen)
+				cluster.Close()
+				if !ok {
+					return finishCheckFailure(m, l, s, gate, endpoint.close, e, allowStop, launchedHere)
+				}
+				endpoint.close()
+				fmt.Fprintf(out, "ready: %s (experimental restricted learner)\napi: https://127.0.0.1:%d\nhello: http://127.0.0.1:%d/\nkubeconfig: %s\n", s.Name, s.APIPort, s.DemoPort, l.path(learnerCredentialName))
+				return nil
+			}
 			if gate.commitReady() {
 				endpoint.close()
 				fmt.Fprintf(out, "ready: %s\napi: https://127.0.0.1:%d\nhello: http://127.0.0.1:%d/\nkubeconfig: %s\n", s.Name, s.APIPort, s.DemoPort, l.path("kubeconfig.json"))
@@ -997,20 +1111,27 @@ func validateClientTree(home string, homeDir *os.File, port int) error {
 	})
 }
 func clientEnvironment(l *location, s *State) ([]string, error) {
+	return clientEnvironmentForMode(l, s, false)
+}
+func clientEnvironmentForMode(l *location, s *State, learner bool) ([]string, error) {
 	// Do not execute the embedded K3s multicall client: it may unpack
 	// hundreds of MB per first invocation into the caller's real home.
 	// Standalone kubectl is pinned by the same immutable Nixpkgs input.
 	if filepath.Base(s.Client) != "kubectl" {
 		return nil, errors.New("legacy embedded client state: down --purge with the original profile, then create a new cluster")
 	}
-	home := l.path("data/client-home")
+	homeName := "client-home"
+	if learner {
+		homeName = "learner-client-home"
+	}
+	home := l.path("data/" + homeName)
 	cluster, data, e := l.credentialDirectories(s, false)
 	if e != nil {
 		return nil, e
 	}
 	defer cluster.Close()
 	defer data.Close()
-	homeDir, e := ensurePrivateChild(data, "client-home")
+	homeDir, e := ensurePrivateChild(data, homeName)
 	if e != nil {
 		return nil, e
 	}

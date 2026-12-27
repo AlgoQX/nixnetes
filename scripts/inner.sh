@@ -1,7 +1,8 @@
 # Runs as namespace root only after independently establishing isolation.
 set -euo pipefail
 fail(){ printf 'nixnetes inner: %s\n' "$*" >&2; exit 1; }
-[ "$#" -eq 9 ] || fail 'invalid inner arguments'
+[[ "$#" -eq 9 || ( "$#" -eq 10 && "${10}" = learner ) ]] || fail 'invalid inner arguments'
+learner_args=()
 data=$1; node=$2; hostnet=$3; hostmnt=$4; hostuser=$5; hostpid=$6; tasks=$7; podpids=$8; maxpods=$9
 [[ "$data" = /* && "$(readlink -f -- "$data")" = "$data" && -d "$data" && ! -L "$data" ]] || fail 'noncanonical managed data'
 [[ "$data" != /run && "$data" != /run/* ]] || fail 'managed data must be outside the isolated runtime mount'
@@ -267,6 +268,11 @@ runtime_preflight
 # child instead of inheriting the CLI/service's restrictive umask.
 # API credentials remain explicitly 0600 below.
 umask 022
+if [[ "$#" -eq 10 ]]; then
+  policy="$data/learner-admission.json"
+  [[ -f "$policy" && ! -L "$policy" && "$(readlink -f -- "$policy")" = "$policy" && "$(stat -c '%a:%u:%h' -- "$policy")" = 600:0:1 ]] || fail 'invalid learner admission file'
+  learner_args=("--kube-apiserver-arg=admission-control-config-file=$policy")
+fi
 # This is the first state-changing point inside the child namespaces.
 fresh_runtime
 for d in "${private_children[@]}"; do
@@ -310,4 +316,4 @@ exec "$NIXNETES_K3S" server --config "$data/config.yaml" --data-dir "$data/k3s" 
   --snapshotter overlayfs --tls-san 127.0.0.1 \
   --kubelet-arg=cgroups-per-qos=true --kubelet-arg="pod-max-pids=$podpids" --kubelet-arg="max-pods=$maxpods" \
   --kubelet-arg=feature-gates=KubeletInUserNamespace=true --kube-proxy-arg=conntrack-max-per-core=0 \
-  --kube-proxy-arg=masquerade-all=true
+  --kube-proxy-arg=masquerade-all=true "${learner_args[@]}"

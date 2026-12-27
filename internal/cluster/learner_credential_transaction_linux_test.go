@@ -92,6 +92,9 @@ func TestLearnerCredentialTransaction(t *testing.T) {
 				if !ok || e != nil || gate.result() != readyCommitted {
 					t.Fatal("valid commit failed", e)
 				}
+				if ok, e := gate.commitLearnerReady(stage, g); !ok || e != nil {
+					t.Fatal("duplicate commit revoked credential", e)
+				}
 				b, e := readPublishedLearner(dir, 16443, g, now)
 				if e != nil || !strings.Contains(string(b), "fake.test.token") || strings.Contains(string(b), "client-key-data") {
 					t.Fatal("invalid learner publication", e)
@@ -147,5 +150,18 @@ func TestLearnerCredentialRefusesAdminAndBadPermissions(t *testing.T) {
 	}
 	if _, e = readPublishedLearner(dir, 16443, g, now); e == nil {
 		t.Fatal("insecure credential accepted")
+	}
+}
+
+func TestLearnerCanonicalKeysRejectDuplicatesAndAliases(t *testing.T) {
+	now := time.Now()
+	raw, e := learnerKubeconfig(fixture(t, 16443), 16443, "fake.test.token", now, now.Add(time.Minute), learnerSubject, []string{"system:serviceaccounts", "system:serviceaccounts:" + learnerNamespace, "system:authenticated"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, bad := range []string{strings.Replace(string(raw), `"token": "fake.test.token"`, `"token":"fake.test.token","token":"fake.test.token"`, 1), strings.Replace(string(raw), `"token":`, `"Token":`, 1), strings.Replace(string(raw), `"clusters":`, `"Clusters":`, 1)} {
+		if _, e = learnerCredentialBytes([]byte(bad), 16443, learnerTestGeneration(), now, now.Add(time.Minute)); e == nil {
+			t.Fatal("duplicate or alias accepted")
+		}
 	}
 }
