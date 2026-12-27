@@ -4,6 +4,7 @@ fail(){ printf 'nixnetes inner: %s\n' "$*" >&2; exit 1; }
 [ "$#" -eq 6 ] || fail 'invalid inner arguments'
 data=$1; node=$2; hostnet=$3; hostmnt=$4; hostuser=$5; hostpid=$6
 [[ "$data" = /* && "$(readlink -f -- "$data")" = "$data" && -d "$data" && ! -L "$data" ]] || fail 'noncanonical managed data'
+[[ "$(stat -c '%a:%u' -- "$data")" = 700:0 ]] || fail 'managed data must be namespace-root-owned mode 0700'
 [[ "$node" =~ ^nn-[0-9a-f]{12}$ ]] || fail 'invalid node name'
 [[ "$hostnet" =~ ^net:\[[0-9]+\]$ && "$hostmnt" =~ ^mnt:\[[0-9]+\]$ && "$hostuser" =~ ^user:\[[0-9]+\]$ && "$hostpid" =~ ^pid:\[[0-9]+\]$ ]] || fail 'invalid parent identifiers'
 uid="$(id -u)" || fail 'unable to identify child user'
@@ -31,6 +32,11 @@ r4="$(ip -4 route show default)" || fail 'IPv4 route probe failed'
 r6="$(ip -6 route show default)" || fail 'IPv6 route probe failed'
 [[ -z "$r4" && -z "$r6" ]] || fail 'unexpected initial default route'
 [[ -e /dev/kmsg && ! -L /dev/kmsg ]] || fail 'isolated bind target /dev/kmsg missing'
+# The host state root stays 0700. K3s extracts files used by non-root
+# pods (notably CoreDNS), so use normal permissions inside the isolated
+# child instead of inheriting the CLI/service's restrictive umask.
+# API credentials remain explicitly 0600 below.
+umask 022
 # This is the first state-changing point inside the child namespaces.
 ip link set lo up
 ip link add dummy0 type veth peer name dummy1
@@ -68,4 +74,5 @@ exec "$NIXNETES_K3S" server --config "$data/config.yaml" --data-dir "$data/k3s" 
   --disable traefik,servicelb,metrics-server,local-storage --disable-network-policy --disable-helm-controller \
   --node-name "$node" --node-ip 10.0.2.100 --flannel-iface dummy0 --flannel-backend host-gw \
   --snapshotter overlayfs --tls-san 127.0.0.1 \
-  --kubelet-arg=feature-gates=KubeletInUserNamespace=true --kube-proxy-arg=conntrack-max-per-core=0
+  --kubelet-arg=feature-gates=KubeletInUserNamespace=true --kube-proxy-arg=conntrack-max-per-core=0 \
+  --kube-proxy-arg=masquerade-all=true

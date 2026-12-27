@@ -219,7 +219,7 @@ func TestInnerGuardsBeforeMutation(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	for _, mode := range []string{"same-net", "unreadable-net", "shared-mount", "bad-copyup", "extra-interface"} {
+	for _, mode := range []string{"bad-state-perms", "same-net", "unreadable-net", "shared-mount", "bad-copyup", "extra-interface"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			data := filepath.Join(dir, "data")
@@ -237,6 +237,7 @@ func TestInnerGuardsBeforeMutation(t *testing.T) {
 				}
 			}
 			put("id", "printf '0\n'")
+			put("stat", `if [ "$MOCK_MODE" = bad-state-perms ]; then echo 755:0; else echo 700:0; fi`)
 			put("readlink", `if [ "$1" = "-f" ]; then printf '%s\n' "${@: -1}"; exit; fi
 case "$1" in
  /proc/self/ns/net) if [ "$MOCK_MODE" = same-net ]; then echo 'net:[1]'; elif [ "$MOCK_MODE" = unreadable-net ]; then exit 1; else echo 'net:[101]'; fi;;

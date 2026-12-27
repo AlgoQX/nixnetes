@@ -92,8 +92,25 @@ while inner was 1; cgroup peak ~1.43 GB including cache and process memory
 ~442 MB near end. Host sysctls, mount, link, route and nftables checks matched,
 but ten kernel modules remained loaded. This is separate stock-invocation
 evidence, not integrated CLI proof, not a complete zero-host-change claim,
-and not a cross-platform or resource benchmark. Exact preloaded image/hash
-and comparative results still outstanding.
+and not a cross-platform or resource benchmark. The independent operator later supplied the exact stock 1.36.6 official
+airgap archive SHA-256:
+`b3029b1a682b8597587e89f5b1c48493e579a6ea1d0ec6a9aac718a8c356e5be`.
+Our built demo image differs. Neither this hash nor their successful
+manual import proves the integrated CLI's import.
+
+The same independent lab also observed that inherited umask 077 broke
+CoreDNS and that kube-proxy's masquerade-all setting was needed for its
+cluster DNS. The candidate therefore checks namespace-root ownership and
+0700 on the outer state directory, changes the inner umask to 022 only
+after isolation guards, and retains explicit 0600 for the kubeconfig.
+A separate experimental patched 1.36.6 run without cpuset served Hello;
+the corrected isolation fixture confirmed host reachability to a LAN
+service while the pod could not reach it. CPU/memory limit and forced-kill
+recovery observations apply to that disposable experiment. They do not
+establish stock support without cpuset, which remains fail-closed.
+The lab's rootless kind/Podman 1.35 comparison worked without cpuset and
+could reach another LAN machine; an image store remained. Different
+versions, environment and workload prohibit a performance ranking.
 
 A harmless read-only net=none RootlessKit 2.3.6 probe on the user's laptop
 verified distinct actual service-parent net/mnt/user/PID IDs, namespace root,

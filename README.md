@@ -45,7 +45,11 @@ Selected host loopback API and Hello ports map to child 6443 and 30080 via
 RootlessKit builtin port driver; no wildcard direct rootless K3s bind. The
 inner script checks distinct actual service-parent namespace IDs, private root
 propagation, private tmpfs copy-ups and initial lo-only network/no route before
-any mounting, network changes or namespace-local sysctl. Config/data/logs/
+any mounting, network changes or namespace-local sysctl. The host state
+root must remain 0700; the isolated child uses umask 022 for runtime
+files consumed by non-root pods, with explicit 0600 for credentials.
+Kube-proxy masquerade-all supports in-cluster DNS in the isolated network.
+Config/data/logs/
 kubelet state private; no host sysctl or global mounts adjusted. Private
 kubeconfig YAML is strictly parsed and rewritten to the selected loopback
 forward. Owned service identity/cgroup/ports are checked before teardown;
