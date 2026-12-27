@@ -3,12 +3,14 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -264,4 +266,27 @@ func TestActualPinnedKubectlSyntheticReadiness(t *testing.T) {
 		t.Fatal("actual normalized cache files not observed", e)
 	}
 	t.Logf("actual standalone kubectl readiness passes repeated cycle; %d expected generated cache files normalized 0600", fixtures)
+	// Full gate/Hello path, still entirely synthetic: real standalone
+	// kubectl, fake manager, and local HTTP fixture. No system service.
+	demo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("Hello from Nixnetes!\n")) }))
+	defer demo.Close()
+	demoURL, _ := url.Parse(demo.URL)
+	s.DemoPort, _ = strconv.Atoi(demoURL.Port())
+	s.Name = l.name
+	s.ServerInvocation = "abcdef0123456789abcdef0123456789"
+	s.ServerCGroup = "/user.slice/nixnetes-fixture/" + s.serverUnit()
+	m, stop := fakeBusyManager(t, s)
+	var trace bytes.Buffer
+	timing := newPhaseTiming(&trace)
+	timing.mark(markerUpStart)
+	e = waitReadiness(context.Background(), m, l, s, options{timeout: 8 * time.Second, timing: timing}, io.Discard, false)
+	timing.finish(e)
+	if e != nil {
+		t.Fatal("synthetic complete readiness gate failed", e)
+	}
+	if _, e = os.Stat(stop); !os.IsNotExist(e) {
+		t.Fatal("existing synthetic unit stopped")
+	}
+	assertTimingMessages(t, trace.String(), []phaseMarker{markerUpStart, markerAPIReady, markerNodeReady, markerRolloutReady, markerHelloHTTP, markerUpSuccess})
+
 }

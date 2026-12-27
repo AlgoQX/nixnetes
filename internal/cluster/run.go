@@ -34,7 +34,8 @@ Usage: nixnetes <command> [flags]
   doctor      check rootless prerequisites without changing system settings
 All commands accept --name (default: default) and --state-dir.
 up accepts --api-port 16443 --demo-port 18080 --memory 2048 --swap-memory 0 --cores 2
-           --timeout 300s; --experimental-low-memory permits 1024–2047 MiB only for benchmarks.
+           --timeout 300s; --timing emits opt-in stderr milestone JSON.
+           --experimental-low-memory permits 1024–2047 MiB only for benchmarks.
 down accepts --timeout 60s --force (abrupt owned unit kill) --purge (delete managed data).
 `
 
@@ -43,6 +44,8 @@ type options struct {
 	api, demo, memory, swapMiB, cores int
 	timeout                           time.Duration
 	lowMemory, force, purge           bool
+	timingEnabled                     bool
+	timing                            *phaseTiming
 }
 type runtimeConfig struct{ client, version, image, manifest, launcher, airgap string }
 
@@ -60,6 +63,7 @@ func parse(cmd string, args []string, errout io.Writer) (options, []string, erro
 		f.IntVar(&o.cores, "cores", 2, "cluster CPU quota in cores")
 		f.DurationVar(&o.timeout, "timeout", 300*time.Second, "readiness timeout")
 		f.BoolVar(&o.lowMemory, "experimental-low-memory", false, "unsupported experiments only")
+		f.BoolVar(&o.timingEnabled, "timing", false, "emit redacted monotonic up milestone JSON on stderr")
 	}
 	if cmd == "down" {
 		f.DurationVar(&o.timeout, "timeout", 60*time.Second, "stop timeout")
@@ -382,7 +386,7 @@ func startupInterruptContext() (context.Context, context.CancelFunc) {
 	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 }
 
-func Run(args []string, out, errout io.Writer) error {
+func Run(args []string, out, errout io.Writer) (result error) {
 	syscall.Umask(0077)
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		fmt.Fprint(out, help)
@@ -406,6 +410,11 @@ func Run(args []string, out, errout io.Writer) error {
 	}
 	if e != nil {
 		return e
+	}
+	if cmd == "up" && o.timingEnabled {
+		o.timing = newPhaseTiming(errout)
+		o.timing.mark(markerUpStart)
+		defer func() { o.timing.finish(result) }()
 	}
 	if os.Geteuid() == 0 {
 		return errors.New("refusing root; only rootless Linux is supported")
@@ -456,6 +465,7 @@ func Run(args []string, out, errout io.Writer) error {
 				return e
 			}
 		}
+		o.timing.mark(markerPreflightDone)
 	}
 	if cmd == "up" && ctx.Err() != nil {
 		return errors.New("startup canceled before cluster state creation")
@@ -801,6 +811,7 @@ func up(interrupt context.Context, m manager, l *location, o options, r runtimeC
 		if e = l.removeCredentials(s, false); e != nil {
 			return e
 		}
+		o.timing.mark(markerArchivePrepareDone)
 		if interrupt.Err() != nil {
 			return errors.New("startup canceled before launch; private state retained")
 		}
@@ -827,6 +838,7 @@ func up(interrupt context.Context, m manager, l *location, o options, r runtimeC
 			return e
 		}
 		launchedHere = true
+		o.timing.mark(markerUnitLaunchObserved)
 	}
 	return waitReadiness(interrupt, m, l, s, o, out, launchedHere)
 }
@@ -884,15 +896,18 @@ func waitReadiness(interrupt context.Context, m manager, l *location, s *State, 
 		}
 		probeReady := false
 		if apiLoop && demoLoop {
-			probeReady, e = apiReady(ctx, l, s)
+			probeReady, e = apiReadyWithTiming(ctx, l, s, o.timing)
 			if e != nil {
 				return finishCheckFailure(m, l, s, gate, endpoint.close, e, true, launchedHere)
 			}
 		}
-		if probeReady && demoOK(ctx, s.DemoPort) && gate.commitReady() {
-			endpoint.close()
-			fmt.Fprintf(out, "ready: %s\napi: https://127.0.0.1:%d\nhello: http://127.0.0.1:%d/\nkubeconfig: %s\n", s.Name, s.APIPort, s.DemoPort, l.path("kubeconfig.json"))
-			return nil
+		if probeReady && demoOK(ctx, s.DemoPort) {
+			o.timing.mark(markerHelloHTTP)
+			if gate.commitReady() {
+				endpoint.close()
+				fmt.Fprintf(out, "ready: %s\napi: https://127.0.0.1:%d\nhello: http://127.0.0.1:%d/\nkubeconfig: %s\n", s.Name, s.APIPort, s.DemoPort, l.path("kubeconfig.json"))
+				return nil
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -1055,6 +1070,9 @@ func exportReadinessKubeconfig(ctx context.Context, export func() error, grace, 
 }
 
 func apiReady(parent context.Context, l *location, s *State) (bool, error) {
+	return apiReadyWithTiming(parent, l, s, nil)
+}
+func apiReadyWithTiming(parent context.Context, l *location, s *State, timing *phaseTiming) (bool, error) {
 	if contextExpired(parent) {
 		return false, nil
 	}
@@ -1064,7 +1082,7 @@ func apiReady(parent context.Context, l *location, s *State) (bool, error) {
 		}
 		return false, &localReadinessFailure{"private kubeconfig validation/export failed; inspect managed state and server log"}
 	}
-	for _, args := range [][]string{
+	for i, args := range [][]string{
 		{"get", "--raw=/readyz"},
 		{"wait", "--for=condition=Ready", "nodes", "--all", "--timeout=2s"},
 		{"rollout", "status", "deployment/nixnetes-hello", "-n", "nixnetes-demo", "--timeout=2s"},
@@ -1082,6 +1100,8 @@ func apiReady(parent context.Context, l *location, s *State) (bool, error) {
 			}
 			return false, nil
 		}
+		// Successful observed probe, not an internal K3s timestamp.
+		timing.mark([3]phaseMarker{markerAPIReady, markerNodeReady, markerRolloutReady}[i])
 	}
 	return !contextExpired(parent), nil
 }
