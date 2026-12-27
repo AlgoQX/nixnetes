@@ -493,7 +493,15 @@ printf '%s\n' "$6" >> "$HOME/calls"
 	ctx, deadlineCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 	defer deadlineCancel()
 	started := time.Now()
-	if ready, err := apiReady(ctx, l, s); ready || err != nil || ctx.Err() != context.DeadlineExceeded {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("absolute parent deadline missing")
+	}
+	ready, err := apiReady(ctx, l, s)
+	// The production gate also compares the monotonic deadline directly.
+	// Its wall-clock fallback may return before the context timer goroutine
+	// publishes DeadlineExceeded; require the actual deadline to have passed.
+	if ready || err != nil || time.Now().Before(deadline) {
 		t.Fatal("slow client did not respect absolute parent deadline", ready, err, ctx.Err())
 	}
 	if time.Since(started) > time.Second {
