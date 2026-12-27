@@ -5,7 +5,6 @@ package cluster
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -72,19 +71,11 @@ func rootPath(explicit string) (string, error) {
 }
 
 func secureDir(path string, create bool) error {
-	if create {
-		if err := os.MkdirAll(path, 0700); err != nil {
-			return err
-		}
-	}
-	st, err := os.Lstat(path)
+	f, err := openPrivateDirectoryMode(path, create)
 	if err != nil {
 		return err
 	}
-	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 || st.Mode().Perm() != 0700 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
-		return fmt.Errorf("%s must be an owned, non-symlink 0700 directory", path)
-	}
-	return nil
+	return f.Close()
 }
 
 var errLifecycleBusy = errors.New("another lifecycle command is active")
@@ -99,11 +90,9 @@ func openLocationMaybeAbsent(root, name string, create, allowAbsent bool) (*loca
 	if root == "/" || root == "/tmp" || root == "/home" || root == "/var" {
 		return nil, errors.New("unsafe state root")
 	}
-	if err := secureDir(root, create); err != nil {
-		return nil, err
-	}
 	// Root-wide lock serializes port allocation, create, and deletion. Never delete the lock.
-	rootDir, err := openPrivateDirectory(root)
+	// Use the same anchored root descriptor for creation, flock, and child.
+	rootDir, err := openPrivateDirectoryMode(root, create)
 	if err != nil {
 		return nil, err
 	}
@@ -127,10 +116,15 @@ func openLocationMaybeAbsent(root, name string, create, allowAbsent bool) (*loca
 		return nil, err
 	}
 	l := &location{root: root, dir: filepath.Join(root, name), name: name, lock: f}
-	if err = secureDir(l.dir, create); err != nil {
+	child, err := openPrivateChild(rootDir, name, create)
+	if err != nil {
 		if allowAbsent && errors.Is(err, os.ErrNotExist) {
 			return l, nil
 		}
+		l.close()
+		return nil, err
+	}
+	if err = child.Close(); err != nil {
 		l.close()
 		return nil, err
 	}

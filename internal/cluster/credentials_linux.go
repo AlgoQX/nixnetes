@@ -18,6 +18,13 @@ import (
 // Open every component relative to its already-open parent; no symlink
 // component can redirect the final directory descriptor.
 func openPrivateDirectory(path string) (*os.File, error) {
+	return openPrivateDirectoryMode(path, false)
+}
+
+// Missing components are created relative to the already opened parent,
+// never via MkdirAll on an untrusted path. Existing ancestors need not
+// be private, but every opened component must be a directory, not a link.
+func openPrivateDirectoryMode(path string, create bool) (*os.File, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
 		return nil, errors.New("invalid managed directory path")
 	}
@@ -26,10 +33,30 @@ func openPrivateDirectory(path string) (*os.File, error) {
 		return nil, err
 	}
 	for _, part := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
-		next, e := syscall.Openat(fd, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		flags := syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+		next, e := syscall.Openat(fd, part, flags, 0)
+		created := false
+		if create && errors.Is(e, os.ErrNotExist) {
+			mkdirErr := syscall.Mkdirat(fd, part, 0700)
+			if mkdirErr != nil && !errors.Is(mkdirErr, os.ErrExist) {
+				syscall.Close(fd)
+				return nil, mkdirErr
+			}
+			// A competing creator may have won, but its entry must still
+			// pass no-follow and private ownership checks.
+			created = true
+			next, e = syscall.Openat(fd, part, flags, 0)
+		}
 		syscall.Close(fd)
 		if e != nil {
 			return nil, e
+		}
+		if created {
+			var st syscall.Stat_t
+			if e = syscall.Fstat(next, &st); e != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR || st.Mode&07777 != 0700 || st.Uid != uint32(os.Getuid()) {
+				syscall.Close(next)
+				return nil, errors.New("new managed directory must be owned, mode 0700")
+			}
 		}
 		fd = next
 	}
@@ -42,11 +69,17 @@ func openPrivateDirectory(path string) (*os.File, error) {
 }
 
 func ensurePrivateChild(parent *os.File, name string) (*os.File, error) {
+	return openPrivateChild(parent, name, true)
+}
+
+func openPrivateChild(parent *os.File, name string, create bool) (*os.File, error) {
 	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') {
 		return nil, errors.New("invalid child directory")
 	}
-	if e := syscall.Mkdirat(int(parent.Fd()), name, 0700); e != nil && !errors.Is(e, os.ErrExist) {
-		return nil, e
+	if create {
+		if e := syscall.Mkdirat(int(parent.Fd()), name, 0700); e != nil && !errors.Is(e, os.ErrExist) {
+			return nil, e
+		}
 	}
 	fd, e := syscall.Openat(int(parent.Fd()), name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if e != nil {
