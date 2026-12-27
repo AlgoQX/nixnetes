@@ -11,7 +11,6 @@ import (
 	"go.yaml.in/yaml/v3"
 	"io"
 	"net"
-	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -276,7 +275,13 @@ func sanitizeKubeconfigFromGuest(raw []byte, expectedPort, hostPort int) ([]byte
 	return json.MarshalIndent(c, "", "  ")
 }
 func (l *location) exportKubeconfig(s *State) error {
-	b, e := secureRead(filepath.Join(l.dir, "data", "kubeconfig"), 262144)
+	cluster, data, e := l.credentialDirectories(s, false)
+	if e != nil {
+		return e
+	}
+	defer cluster.Close()
+	defer data.Close()
+	b, e := privateReadAt(data, "kubeconfig", 262144)
 	if e != nil {
 		return e
 	}
@@ -284,7 +289,7 @@ func (l *location) exportKubeconfig(s *State) error {
 	if e != nil {
 		return e
 	}
-	return writePrivate(l.path("kubeconfig.json"), safe)
+	return privateWriteAt(cluster, "kubeconfig.json", safe)
 }
 func (l *location) clientArgs(s *State, args ...string) []string {
 	return append([]string{"--kubeconfig", l.path("kubeconfig.json"), "--cache-dir", l.path("data/client-home/cache"), "--request-timeout=5s"}, args...)
@@ -308,7 +313,12 @@ func validateKubectlArgs(args []string) error {
 				return fmt.Errorf("%s override is not allowed", flag)
 			}
 		}
-		if a == "-s" || len(a) > 2 && a[:2] == "-s" {
+		// Never allow bundled shorthand: pflag can interpret a later
+		// character as -s (server override). Require separate flags/values.
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 2 {
+			return errors.New("bundled/attached short flags are disabled; use separate flags and values")
+		}
+		if a == "-s" {
 			return errors.New("server override is not allowed")
 		}
 	}

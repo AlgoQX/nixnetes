@@ -1,0 +1,222 @@
+//go:build linux
+
+package cluster
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+)
+
+// Open every component relative to its already-open parent; no symlink
+// component can redirect the final directory descriptor.
+func openPrivateDirectory(path string) (*os.File, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
+		return nil, errors.New("invalid managed directory path")
+	}
+	fd, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, part := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
+		next, e := syscall.Openat(fd, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		syscall.Close(fd)
+		if e != nil {
+			return nil, e
+		}
+		fd = next
+	}
+	f := os.NewFile(uintptr(fd), path)
+	if _, err = privateDirIdentity(f); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func ensurePrivateChild(parent *os.File, name string) (*os.File, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') {
+		return nil, errors.New("invalid child directory")
+	}
+	if e := syscall.Mkdirat(int(parent.Fd()), name, 0700); e != nil && !errors.Is(e, os.ErrExist) {
+		return nil, e
+	}
+	fd, e := syscall.Openat(int(parent.Fd()), name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if e != nil {
+		return nil, e
+	}
+	f := os.NewFile(uintptr(fd), name)
+	if _, e = privateDirIdentity(f); e != nil {
+		f.Close()
+		return nil, e
+	}
+	return f, nil
+}
+
+func privateDirIdentity(f *os.File) (syscall.Stat_t, error) {
+	var st syscall.Stat_t
+	err := syscall.Fstat(int(f.Fd()), &st)
+	if err != nil {
+		return st, err
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR || st.Mode&07777 != 0700 || st.Uid != uint32(os.Getuid()) {
+		return st, errors.New("managed directory must be owned, mode 0700")
+	}
+	return st, nil
+}
+
+func privateOpenAt(d *os.File, name string) (*os.File, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') {
+		return nil, errors.New("invalid relative file")
+	}
+	fd, e := syscall.Openat(int(d.Fd()), name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if e != nil {
+		return nil, e
+	}
+	f := os.NewFile(uintptr(fd), name)
+	var st syscall.Stat_t
+	if e = syscall.Fstat(fd, &st); e != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Mode&07777 != 0600 || st.Uid != uint32(os.Getuid()) || st.Nlink != 1 {
+		f.Close()
+		return nil, errors.New("managed credential/marker must be a single-link owned 0600 regular file")
+	}
+	return f, nil
+}
+
+func privateReadAt(d *os.File, name string, max int64) ([]byte, error) {
+	f, e := privateOpenAt(d, name)
+	if e != nil {
+		return nil, e
+	}
+	defer f.Close()
+	b, e := io.ReadAll(io.LimitReader(f, max+1))
+	if e != nil {
+		return nil, e
+	}
+	if int64(len(b)) > max {
+		return nil, errors.New("managed file too large")
+	}
+	return b, nil
+}
+
+func privateUnlinkAt(d *os.File, name string) error {
+	f, e := privateOpenAt(d, name)
+	if errors.Is(e, os.ErrNotExist) {
+		return nil
+	}
+	if e != nil {
+		return e
+	}
+	f.Close()
+	// Even if the final entry changes after validation, unlinkat does not
+	// follow a symlink or resolve a different parent path.
+	if e = syscall.Unlinkat(int(d.Fd()), name); errors.Is(e, os.ErrNotExist) {
+		return nil
+	}
+	return e
+}
+
+func privateWriteAt(d *os.File, name string, b []byte) error {
+	var nonce [16]byte
+	if _, e := rand.Read(nonce[:]); e != nil {
+		return e
+	}
+	tmp := ".nixnetes-" + hex.EncodeToString(nonce[:])
+	fd, e := syscall.Openat(int(d.Fd()), tmp, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if e != nil {
+		return e
+	}
+	defer syscall.Unlinkat(int(d.Fd()), tmp)
+	f := os.NewFile(uintptr(fd), tmp)
+	if _, e = f.Write(b); e == nil {
+		e = f.Sync()
+	}
+	closeErr := f.Close()
+	if e == nil {
+		e = closeErr
+	}
+	if e != nil {
+		return e
+	}
+	// Never replace a malformed existing entry, even though rename itself
+	// would not follow a destination symlink.
+	old, e := privateOpenAt(d, name)
+	if e == nil {
+		old.Close()
+	} else if !errors.Is(e, os.ErrNotExist) {
+		return e
+	}
+	return syscall.Renameat(int(d.Fd()), tmp, int(d.Fd()), name)
+}
+
+// Called with the lifecycle lock. Validate marker and recorded data inode
+// before opening credentials. The returned descriptors anchor all sensitive
+// nested file operations. No path-based access to data/kubeconfig.
+func (l *location) credentialDirectories(s *State, allowMissing bool) (*os.File, *os.File, error) {
+	cluster, e := openPrivateDirectory(l.dir)
+	if e != nil {
+		return nil, nil, e
+	}
+	fail := func(err error) (*os.File, *os.File, error) { cluster.Close(); return nil, nil, err }
+	fd, e := syscall.Openat(int(cluster.Fd()), "data", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if errors.Is(e, os.ErrNotExist) && allowMissing {
+		// Pre-prepare failure legitimately has no marker; after recorded
+		// data was removed, only matching retained metadata permits cleanup.
+		if s.DataInode == 0 {
+			_, markerErr := privateReadAt(cluster, ".nixnetes-data-owner", 128)
+			if !errors.Is(markerErr, os.ErrNotExist) {
+				return fail(errors.New("unrecorded missing data with ownership marker"))
+			}
+		} else {
+			marker, markerErr := privateReadAt(cluster, ".nixnetes-data-owner", 128)
+			if markerErr != nil || strings.TrimSpace(string(marker)) != s.Token {
+				return fail(errors.New("missing data with mismatched ownership marker"))
+			}
+		}
+		return cluster, nil, nil
+	}
+	if e != nil {
+		return fail(fmt.Errorf("managed data unavailable or linked: %w", e))
+	}
+	data := os.NewFile(uintptr(fd), "data")
+	bad := func(err error) (*os.File, *os.File, error) { data.Close(); return fail(err) }
+	st, e := privateDirIdentity(data)
+	if e != nil {
+		return bad(e)
+	}
+	if s.DataInode == 0 || st.Ino != s.DataInode || uint64(st.Dev) != s.DataDev || s.MappingDigest == "" {
+		return bad(errors.New("managed data inode/device or ownership record changed"))
+	}
+	marker, e := privateReadAt(cluster, ".nixnetes-data-owner", 128)
+	if e != nil || strings.TrimSpace(string(marker)) != s.Token {
+		return bad(errors.New("managed data ownership marker missing/mismatched"))
+	}
+	mounts, e := os.ReadFile("/proc/self/mountinfo")
+	if e != nil {
+		return bad(e)
+	}
+	if mountInside(string(mounts), l.path("data")) {
+		return bad(errors.New("mount within managed data; refusing credential access"))
+	}
+	return cluster, data, nil
+}
+
+func (l *location) removeCredentials(s *State, allowMissing bool) error {
+	cluster, data, e := l.credentialDirectories(s, allowMissing)
+	if e != nil {
+		return e
+	}
+	defer cluster.Close()
+	if data != nil {
+		defer data.Close()
+		if e = privateUnlinkAt(data, "kubeconfig"); e != nil {
+			return e
+		}
+	}
+	return privateUnlinkAt(cluster, "kubeconfig.json")
+}

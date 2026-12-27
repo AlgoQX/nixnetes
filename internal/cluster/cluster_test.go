@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -145,7 +146,7 @@ func TestStateGuard(t *testing.T) {
 	}
 }
 func TestArgumentProtection(t *testing.T) {
-	for _, args := range [][]string{{"get", "pods", "--server=x"}, {"get", "--kubeconfig", "/home/user/config"}, {"config", "view"}, {"get", "-shttps://evil"}, {"get", "--context=x"}, {"get", "--cache-dir=/tmp/unsafe"}, {"get", "--kuberc=/tmp/unsafe"}, {"plugin", "list"}, {"edit", "pod"}, {"kustomize", "--enable-exec"}, {"kuberc", "view"}, {"--namespace", "default", "edit", "pod"}} {
+	for _, args := range [][]string{{"get", "pods", "--server=x"}, {"get", "--kubeconfig", "/home/user/config"}, {"config", "view"}, {"get", "-shttps://evil"}, {"get", "-Ashttps://evil"}, {"get", "--context=x"}, {"get", "--cache-dir=/tmp/unsafe"}, {"get", "--kuberc=/tmp/unsafe"}, {"plugin", "list"}, {"edit", "pod"}, {"kustomize", "--enable-exec"}, {"kuberc", "view"}, {"--namespace", "default", "edit", "pod"}} {
 		if validateKubectlArgs(args) == nil {
 			t.Fatalf("accepted: %v", args)
 		}
@@ -343,7 +344,8 @@ func TestPrivateStandaloneClientDeadline(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer l.close()
-	if e = os.Mkdir(l.path("data"), 0700); e != nil {
+	s := &State{Token: "0123456789abcdef0123456789abcdef", APIPort: 16443}
+	if e = recordData(l, s, "fixture-mapping"); e != nil {
 		t.Fatal(e)
 	}
 	if e = writePrivate(l.path("data/kubeconfig"), fixture(t, 6443)); e != nil {
@@ -369,7 +371,7 @@ func TestPrivateStandaloneClientDeadline(t *testing.T) {
 [ "$5" = --request-timeout=5s ]
 printf '%s\n' "$6" >> "$HOME/calls"
 `
-	s := &State{Client: binary, APIPort: 16443}
+	s.Client = binary
 	if e = os.WriteFile(binary, []byte(fake+"exec "+sleeper+" 0.04\n"), 0700); e != nil {
 		t.Fatal(e)
 	}
@@ -456,10 +458,10 @@ func TestPrivateClientNestedCacheSymlink(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer l.close()
-	if e = os.Mkdir(l.path("data"), 0700); e != nil {
+	s := &State{Client: "/nix/store/pinned-kubectl/bin/kubectl", Token: "0123456789abcdef0123456789abcdef"}
+	if e = recordData(l, s, "fixture-mapping"); e != nil {
 		t.Fatal(e)
 	}
-	s := &State{Client: "/nix/store/pinned-kubectl/bin/kubectl"}
 	if _, e = clientEnvironment(l, s); e != nil {
 		t.Fatal(e)
 	}
@@ -480,5 +482,199 @@ func TestPrivateClientNestedCacheSymlink(t *testing.T) {
 	b, e := os.ReadFile(outside)
 	if e != nil || string(b) != "untouched" {
 		t.Fatal("symlink target changed", e)
+	}
+}
+
+func TestAnchoredCredentialsOutsideSentinel(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "state")
+	l, e := openLocation(root, "trial", true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.close()
+	s := &State{Token: "0123456789abcdef0123456789abcdef"}
+	ports := []int{}
+	listeners := []net.Listener{}
+	for i := 0; i < 2; i++ {
+		ln, e := net.Listen("tcp4", "127.0.0.1:0")
+		if e != nil {
+			t.Fatal(e)
+		}
+		listeners = append(listeners, ln)
+		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
+	}
+	for _, ln := range listeners {
+		ln.Close()
+	}
+	s.APIPort, s.DemoPort = ports[0], ports[1]
+	if e = recordData(l, s, "fixture-mapping"); e != nil {
+		t.Fatal(e)
+	}
+	if e = writePrivate(l.path("data/kubeconfig"), fixture(t, 6443)); e != nil {
+		t.Fatal(e)
+	}
+	if e = l.exportKubeconfig(s); e != nil {
+		t.Fatal("valid export", e)
+	}
+	outside := t.TempDir()
+	sentinel := fixture(t, 6443)
+	if e = writePrivate(filepath.Join(outside, "kubeconfig"), sentinel); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Rename(l.path("data"), l.path("original-data")); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Symlink(outside, l.path("data")); e != nil {
+		t.Fatal(e)
+	}
+	if e = l.exportKubeconfig(s); e == nil {
+		t.Fatal("linked data accepted for export")
+	}
+	bash, e := exec.LookPath("bash")
+	if e != nil {
+		t.Skip("bash unavailable")
+	}
+	fake := filepath.Join(t.TempDir(), "systemctl")
+	if e = os.WriteFile(fake, []byte("#!"+bash+"\nprintf 'LoadState=not-found\nActiveState=inactive\n'\n"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	m := manager{ctl: fake}
+	before, e := os.ReadFile(l.path("state.json"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = down(m, l, s, options{timeout: time.Second}, io.Discard); e == nil {
+		t.Fatal("down no-purge accepted linked data")
+	}
+	after, e := os.ReadFile(l.path("state.json"))
+	if e != nil || !bytes.Equal(before, after) {
+		t.Fatal("state changed on credential refusal", e)
+	}
+	got, e := os.ReadFile(filepath.Join(outside, "kubeconfig"))
+	if e != nil || !bytes.Equal(got, sentinel) {
+		t.Fatal("outside sentinel changed", e)
+	}
+	// A directory replacement with unrelated inode must fail as well.
+	if e = os.Remove(l.path("data")); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Mkdir(l.path("data"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e = writePrivate(l.path("data/kubeconfig"), sentinel); e != nil {
+		t.Fatal(e)
+	}
+	if e = l.exportKubeconfig(s); e == nil {
+		t.Fatal("changed inode accepted for export")
+	}
+	if e = l.removeCredentials(s, true); e == nil {
+		t.Fatal("changed inode accepted for cleanup")
+	}
+	if _, e = os.Stat(l.path("data/kubeconfig")); e != nil {
+		t.Fatal("replacement file removed", e)
+	}
+	if e = os.Remove(l.path("data/kubeconfig")); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Remove(l.path("data")); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Rename(l.path("original-data"), l.path("data")); e != nil {
+		t.Fatal(e)
+	}
+	if e = down(m, l, s, options{timeout: time.Second}, io.Discard); e != nil {
+		t.Fatal("valid down failed", e)
+	}
+	if _, e = os.Stat(l.path("data/kubeconfig")); !os.IsNotExist(e) {
+		t.Fatal("valid credential retained", e)
+	}
+	if _, e = os.Stat(l.path("kubeconfig.json")); !os.IsNotExist(e) {
+		t.Fatal("valid export retained", e)
+	}
+}
+func TestClientCacheHardlink(t *testing.T) {
+	l, e := openLocation(filepath.Join(t.TempDir(), "state"), "trial", true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.close()
+	s := &State{Client: "/nix/store/pinned-kubectl/bin/kubectl", Token: "0123456789abcdef0123456789abcdef"}
+	if e = recordData(l, s, "fixture-mapping"); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = clientEnvironment(l, s); e != nil {
+		t.Fatal(e)
+	}
+	outside := filepath.Join(t.TempDir(), "fixture")
+	if e = os.WriteFile(outside, []byte("untouched"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Link(outside, l.path("data/client-home/cache/hardlink")); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = clientEnvironment(l, s); e == nil {
+		t.Fatal("hardlink accepted")
+	}
+}
+
+func TestAnchoredCredentialDirectorySubstitution(t *testing.T) {
+	l, e := openLocation(filepath.Join(t.TempDir(), "state"), "trial", true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.close()
+	s := &State{Token: "0123456789abcdef0123456789abcdef"}
+	if e = recordData(l, s, "fixture-mapping"); e != nil {
+		t.Fatal(e)
+	}
+	if e = writePrivate(l.path("data/kubeconfig"), []byte("owned")); e != nil {
+		t.Fatal(e)
+	}
+	cluster, data, e := l.credentialDirectories(s, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer cluster.Close()
+	defer data.Close()
+	external := t.TempDir()
+	if e = writePrivate(filepath.Join(external, "kubeconfig"), []byte("external")); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Rename(l.path("data"), l.path("original-data")); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Symlink(external, l.path("data")); e != nil {
+		t.Fatal(e)
+	}
+	b, e := privateReadAt(data, "kubeconfig", 128)
+	if e != nil || string(b) != "owned" {
+		t.Fatal("descriptor followed changed parent", e)
+	}
+	if e = privateUnlinkAt(data, "kubeconfig"); e != nil {
+		t.Fatal(e)
+	}
+	b, e = os.ReadFile(filepath.Join(external, "kubeconfig"))
+	if e != nil || string(b) != "external" {
+		t.Fatal("outside file changed", e)
+	}
+}
+func TestMissingStoppedCredentials(t *testing.T) {
+	l, e := openLocation(filepath.Join(t.TempDir(), "state"), "trial", true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.close()
+	s := &State{Token: "0123456789abcdef0123456789abcdef"}
+	if e = l.removeCredentials(s, true); e != nil {
+		t.Fatal("legitimate pre-prepare stop failed", e)
+	}
+	if e = l.exportKubeconfig(s); e == nil {
+		t.Fatal("missing live data accepted")
+	}
+	if e = writePrivate(l.path(".nixnetes-data-owner"), []byte("other")); e != nil {
+		t.Fatal(e)
+	}
+	if e = l.removeCredentials(s, true); e == nil {
+		t.Fatal("unrecorded marker accepted")
 	}
 }

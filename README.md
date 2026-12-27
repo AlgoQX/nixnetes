@@ -56,7 +56,12 @@ Unlike the embedded K3s client, it does not extract a second runtime into
 the caller's home. Client HOME, XDG directories and discovery cache are
 confined to the managed 0700 data directory. A recorded client must match
 the current immutable Nix profile exactly; client trees reject unowned
-entries, writable-for-other entries, symlinks and special files. Host
+entries, writable-for-other entries, symlinks, hardlinked regular files and special files.
+Credential export and teardown anchor the cluster/data directories with
+relative no-follow opens, verify the recorded data inode/device and
+ownership marker, and use descriptor-relative read, replace and unlink.
+A changed or linked data path retains metadata and refuses nested access.
+Attached/bundled shorthand flags are not accepted; use separate flags and values. Host
 plugins, external editor and kuberc preferences are disabled. The
 readiness client runs the executable directly without a shell. Its process
 deadline cancels the direct command; arbitrary descendant/plugin process

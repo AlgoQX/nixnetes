@@ -570,10 +570,8 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 		if e != nil {
 			return e
 		}
-		for _, p := range []string{l.path("data/kubeconfig"), l.path("kubeconfig.json")} {
-			if e = os.Remove(p); e != nil && !errors.Is(e, os.ErrNotExist) {
-				return e
-			}
+		if e = l.removeCredentials(s, false); e != nil {
+			return e
 		}
 		s.ServerInvocation, e = m.launch(l, s, serverArgs(l, s, rkstate), hostPath)
 		if e != nil {
@@ -667,7 +665,7 @@ func validateClientTree(home string) error {
 		}
 		st, ok := info.Sys().(*syscall.Stat_t)
 		if !ok || st.Uid != uint32(os.Getuid()) || info.Mode().Perm()&0022 != 0 ||
-			info.Mode()&os.ModeSymlink != 0 || (!info.IsDir() && !info.Mode().IsRegular()) {
+			info.Mode()&os.ModeSymlink != 0 || (!info.IsDir() && (!info.Mode().IsRegular() || st.Nlink != 1)) {
 			return errors.New("unsafe private client cache entry; refuse to follow links or use unowned data")
 		}
 		return nil
@@ -681,16 +679,26 @@ func clientEnvironment(l *location, s *State) ([]string, error) {
 		return nil, errors.New("legacy embedded client state: down --purge with the original profile, then create a new cluster")
 	}
 	home := l.path("data/client-home")
-	if e := secureDir(l.path("data"), false); e != nil {
+	cluster, data, e := l.credentialDirectories(s, false)
+	if e != nil {
 		return nil, e
 	}
-	if e := secureDir(home, true); e != nil {
+	defer cluster.Close()
+	defer data.Close()
+	homeDir, e := ensurePrivateChild(data, "client-home")
+	if e != nil {
 		return nil, e
 	}
-	for _, d := range []string{"cache", "config", "state"} {
-		if e := secureDir(filepath.Join(home, d), true); e != nil {
+	defer homeDir.Close()
+	if e := validateClientTree(home); e != nil {
+		return nil, e
+	}
+	for _, name := range []string{"cache", "config", "state"} {
+		dir, e := ensurePrivateChild(homeDir, name)
+		if e != nil {
 			return nil, e
 		}
+		dir.Close()
 	}
 	if e := validateClientTree(home); e != nil {
 		return nil, e
@@ -763,16 +771,17 @@ func down(m manager, l *location, s *State, o options, out io.Writer) error {
 		}
 	}
 
+	// Do not clear ownership metadata or touch nested files until the
+	// exact recorded directory and marker have been checked and anchored.
+	if e := l.removeCredentials(s, true); e != nil {
+		return fmt.Errorf("stopped, but managed credential cleanup refused; private state retained: %w", e)
+	}
 	s.ServerInvocation = ""
 	s.ServerCGroup = ""
 	if e := l.save(s); e != nil {
 		return e
 	}
-	for _, p := range []string{l.path("data/kubeconfig"), l.path("kubeconfig.json")} {
-		if e := os.Remove(p); e != nil && !errors.Is(e, os.ErrNotExist) {
-			return e
-		}
-	}
+
 	if o.purge {
 		for _, p := range []int{s.APIPort, s.DemoPort} {
 			found, e := loopbackState(p)
