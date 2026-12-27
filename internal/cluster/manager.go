@@ -214,19 +214,36 @@ func (m manager) stoppedContext(ctx context.Context, s *State, force bool) error
 	if e = verifyOwned(u, s.description(), expected); e != nil {
 		return e
 	}
-	group := u.CGroup
-	if group == "" {
-		group = recorded
+	canonicalGroup := func(group string) bool {
+		return strings.HasPrefix(group, "/user.slice/") && filepath.Clean(group) == group && strings.HasSuffix(group, "/"+name)
 	}
-	if group != "" && !strings.HasSuffix(group, "/"+name) {
-		return errors.New("mismatched user unit cgroup")
+	if recorded != "" && !canonicalGroup(recorded) {
+		return errors.New("invalid recorded user cgroup; stop refused, private state retained")
+	}
+	if u.CGroup != "" && (!canonicalGroup(u.CGroup) || (recorded != "" && u.CGroup != recorded)) {
+		return errors.New("observed user cgroup differs from recorded identity; stop refused, private state retained")
 	}
 	if !u.running() {
+		// A collected/inactive unit may no longer expose ControlGroup;
+		// only here fall back to the recorded path to check emptiness.
+		group := u.CGroup
+		if group == "" {
+			group = recorded
+		}
 		return cgroupEmpty(group)
 	}
 	if !validToken.MatchString(expected) {
 		return errors.New("active unit invocation not recorded; stop refused, private state retained for inspection")
 	}
+	if !canonicalGroup(u.CGroup) || (recorded != "" && u.CGroup != recorded) {
+		return errors.New("active unit cgroup missing or mismatched; stop refused, private state retained")
+	}
+	// An empty recorded group is permitted solely for recovery immediately
+	// after launch: exact known invocation + description were verified
+	// above and the observed cgroup is canonical. Preserve the observed
+	// path for the post-stop emptiness check.
+	group := u.CGroup
+
 	if force {
 		if _, e = m.callContext(ctx, 5*time.Second, m.ctl, "--user", "kill", "--kill-whom=all", "--signal=SIGKILL", "--", name); e != nil {
 			return e
@@ -247,6 +264,9 @@ func (m manager) stoppedContext(ctx context.Context, s *State, force bool) error
 	}
 	if e = verifyOwned(u, s.description(), expected); e != nil {
 		return e
+	}
+	if u.CGroup != "" && u.CGroup != group {
+		return errors.New("user cgroup identity changed after stop; cleanup unconfirmed, private state retained")
 	}
 	return cgroupEmpty(group)
 }

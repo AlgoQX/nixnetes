@@ -352,3 +352,73 @@ func TestCanceledFailureRetainsTerminalOutcome(t *testing.T) {
 		})
 	}
 }
+
+func TestStopRequiresExactRecordedCgroup(t *testing.T) {
+	for _, mode := range []string{"different", "missing", "missing-pre-save", "noncanonical", "pre-save-valid", "recorded-valid"} {
+		t.Run(mode, func(t *testing.T) {
+			s := fixtureState(t, "trial")
+			observed := s.ServerCGroup
+			switch mode {
+			case "different":
+				observed = "/user.slice/elsewhere/" + s.serverUnit()
+			case "missing":
+				observed = ""
+			case "missing-pre-save":
+				observed = ""
+				s.ServerCGroup = ""
+			case "noncanonical":
+				observed = "/user.slice/lab/../" + s.serverUnit()
+				s.ServerCGroup = ""
+			case "pre-save-valid":
+				s.ServerCGroup = ""
+			}
+			bash, e := exec.LookPath("bash")
+			if e != nil {
+				t.Skip("bash unavailable")
+			}
+			dir := t.TempDir()
+			calls := filepath.Join(dir, "mutations")
+			fake := filepath.Join(dir, "systemctl")
+			body := "#!" + bash + "\n" + fmt.Sprintf("CALLS=%q\nDESC=%q\nINV=%q\nCG=%q\n", calls, s.description(), s.ServerInvocation, observed) + `set -eu
+case "$2" in
+kill) printf 'kill
+' >> "$CALLS";exit;;
+stop) printf 'stop
+' >> "$CALLS";exit;;
+show) :;;
+*) exit 90;;
+esac
+if [[ -e "$CALLS" ]];then
+  # Force kill is followed by scoped stop; show collected only afterwards.
+  while IFS= read -r cmd;do
+    if [[ "$cmd" == stop ]];then printf 'LoadState=not-found
+ActiveState=inactive
+';exit;fi
+  done < "$CALLS"
+fi
+printf 'LoadState=loaded
+ActiveState=active
+Description=%s
+InvocationID=%s
+ControlGroup=%s
+' "$DESC" "$INV" "$CG"
+`
+			if e = os.WriteFile(fake, []byte(body), 0700); e != nil {
+				t.Fatal(e)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			e = (manager{ctl: fake}).stoppedContext(ctx, s, true)
+			b, readErr := os.ReadFile(calls)
+			if mode == "pre-save-valid" || mode == "recorded-valid" {
+				if e != nil || readErr != nil || string(b) != "kill\nstop\n" {
+					t.Fatal("valid exact group recovery failed", e, readErr, string(b))
+				}
+			} else {
+				if e == nil || !os.IsNotExist(readErr) {
+					t.Fatal("unverified cgroup signaled or accepted", e, readErr, string(b))
+				}
+			}
+		})
+	}
+}
