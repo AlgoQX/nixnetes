@@ -92,8 +92,8 @@ func isStorePath(p string) bool {
 	return filepath.IsAbs(p) && filepath.Clean(p) == p && strings.HasPrefix(p, "/nix/store/")
 }
 func pinned() (runtimeConfig, error) {
-	r := runtimeConfig{os.Getenv("NIXNETES_K3S"), os.Getenv("NIXNETES_RUNTIME"), os.Getenv("NIXNETES_HELLO_IMAGE"), os.Getenv("NIXNETES_MANIFEST"), os.Getenv("NIXNETES_OUTER_LAUNCHER"), os.Getenv("NIXNETES_AIRGAP_IMAGES")}
-	if os.Getenv("NIXNETES_BACKEND") != "outer-stock-experimental" || !isStorePath(r.client) || syscall.Access(r.client, 1) != nil || !isStorePath(r.launcher) || syscall.Access(r.launcher, 1) != nil || r.version == "" {
+	r := runtimeConfig{os.Getenv("NIXNETES_CLIENT"), os.Getenv("NIXNETES_RUNTIME"), os.Getenv("NIXNETES_HELLO_IMAGE"), os.Getenv("NIXNETES_MANIFEST"), os.Getenv("NIXNETES_OUTER_LAUNCHER"), os.Getenv("NIXNETES_AIRGAP_IMAGES")}
+	if os.Getenv("NIXNETES_BACKEND") != "outer-stock-experimental" || !isStorePath(r.client) || filepath.Base(r.client) != "kubectl" || syscall.Access(r.client, 1) != nil || !isStorePath(r.launcher) || syscall.Access(r.launcher, 1) != nil || r.version == "" {
 		return r, errors.New("pinned runtime missing; run Nix flake package")
 	}
 	for _, p := range []string{r.image, r.manifest, r.airgap} {
@@ -370,7 +370,10 @@ func Run(args []string, out, errout io.Writer) error {
 		if e != nil {
 			return e
 		}
-		if apiLoop && demoLoop && apiReady(l, s) && demoOK(s.DemoPort) {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		ready := apiLoop && demoLoop && apiReady(ctx, l, s) && demoOK(ctx, s.DemoPort)
+		cancel()
+		if ready {
 			fmt.Fprintf(out, "%s: ready (%s); hello http://127.0.0.1:%d/\n", s.Name, s.Runtime, s.DemoPort)
 			return nil
 		}
@@ -395,8 +398,12 @@ func Run(args []string, out, errout io.Writer) error {
 	if e = validateKubectlArgs(rest); e != nil {
 		return e
 	}
+	env, e := clientEnvironment(l, s)
+	if e != nil {
+		return e
+	}
 	c := exec.Command(s.Client, l.clientArgs(s, rest...)...)
-	c.Env = clientEnvironment()
+	c.Env = env
 	c.Stdin = os.Stdin
 	c.Stdout = out
 	c.Stderr = errout
@@ -561,10 +568,17 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 			return e
 		}
 	}
-	deadline := time.Now().Add(o.timeout)
-	for time.Now().Before(deadline) {
-		u, e = m.show(s.serverUnit())
+	ctx, cancel := context.WithTimeout(context.Background(), o.timeout)
+	defer cancel()
+	for ctx.Err() == nil {
+		u, e = m.showContext(ctx, s.serverUnit())
 		if e != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			if stopErr := m.stopped(s, false, 60*time.Second); stopErr != nil {
+				return fmt.Errorf("cannot inspect owned unit and cleanup unconfirmed: %v; %w", stopErr, e)
+			}
 			return e
 		}
 		if e = verifyOwned(u, s.description(), s.ServerInvocation); e != nil {
@@ -589,45 +603,92 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 			}
 			return fmt.Errorf("unsafe demo listener; scoped unit stopped: %w", err)
 		}
-		if apiLoop && demoLoop && apiReady(l, s) && demoOK(s.DemoPort) {
+		if apiLoop && demoLoop && apiReady(ctx, l, s) && demoOK(ctx, s.DemoPort) && ctx.Err() == nil {
 			fmt.Fprintf(out, "ready: %s\napi: https://127.0.0.1:%d\nhello: http://127.0.0.1:%d/\nkubeconfig: %s\n", s.Name, s.APIPort, s.DemoPort, l.path("kubeconfig.json"))
 			return nil
 		}
-		time.Sleep(time.Second)
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
 	}
 	if e = m.stopped(s, false, 60*time.Second); e != nil {
 		return fmt.Errorf("readiness timed out and cleanup unconfirmed: %w; see %s", e, l.path("server.log"))
 	}
 	return fmt.Errorf("readiness timed out; owned unit stopped, state/log retained; see %s", l.path("server.log"))
 }
-func clientEnvironment() []string {
-	return []string{"PATH=/nonexistent", "HOME=" + os.Getenv("HOME"), "LANG=C.UTF-8", "KUBECONFIG=/dev/null"}
+func clientEnvironment(l *location, s *State) ([]string, error) {
+	// Do not execute the embedded K3s multicall client: it may unpack
+	// hundreds of MB per first invocation into the caller's real home.
+	// Standalone kubectl is pinned by the same immutable Nixpkgs input.
+	if filepath.Base(s.Client) != "kubectl" {
+		return nil, errors.New("legacy embedded client state: down --purge with the original profile, then create a new cluster")
+	}
+	home := l.path("data/client-home")
+	if e := secureDir(l.path("data"), false); e != nil {
+		return nil, e
+	}
+	if e := secureDir(home, true); e != nil {
+		return nil, e
+	}
+	for _, d := range []string{"cache", "config", "state"} {
+		if e := secureDir(filepath.Join(home, d), true); e != nil {
+			return nil, e
+		}
+	}
+	return []string{"PATH=/nonexistent", "HOME=" + home, "XDG_CACHE_HOME=" + filepath.Join(home, "cache"), "XDG_CONFIG_HOME=" + filepath.Join(home, "config"), "XDG_STATE_HOME=" + filepath.Join(home, "state"), "LANG=C.UTF-8", "KUBECONFIG=/dev/null"}, nil
 }
 func runClient(ctx context.Context, l *location, s *State, args ...string) error {
+	// Bound each client attempt by its parent readiness deadline, including
+	// process startup and shutdown, not an independently reset total budget.
+	if e := ctx.Err(); e != nil {
+		return e
+	}
+	env, e := clientEnvironment(l, s)
+	if e != nil {
+		return e
+	}
 	c := exec.CommandContext(ctx, s.Client, l.clientArgs(s, args...)...)
-	c.Env = clientEnvironment()
+	c.Env = env
 	c.Stdout = io.Discard
 	c.Stderr = io.Discard
 	return c.Run()
 }
-func apiReady(l *location, s *State) bool {
-	if l.exportKubeconfig(s) != nil {
+func apiReady(parent context.Context, l *location, s *State) bool {
+	if parent.Err() != nil || l.exportKubeconfig(s) != nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	return runClient(ctx, l, s, "get", "--raw=/readyz") == nil && runClient(ctx, l, s, "wait", "--for=condition=Ready", "nodes", "--all", "--timeout=2s") == nil && runClient(ctx, l, s, "rollout", "status", "deployment/nixnetes-hello", "-n", "nixnetes-demo", "--timeout=2s") == nil
+	// Separate per-command budgets under the one readiness deadline. A
+	// slower first command cannot consume or reset the subsequent commands'
+	// budget relative to the outer operation.
+	for _, args := range [][]string{
+		{"get", "--raw=/readyz"},
+		{"wait", "--for=condition=Ready", "nodes", "--all", "--timeout=2s"},
+		{"rollout", "status", "deployment/nixnetes-hello", "-n", "nixnetes-demo", "--timeout=2s"},
+	} {
+		ctx, cancel := context.WithTimeout(parent, 8*time.Second)
+		err := runClient(ctx, l, s, args...)
+		cancel()
+		if err != nil {
+			return false
+		}
+	}
+	return parent.Err() == nil
 }
-func demoOK(port int) bool {
+func demoOK(ctx context.Context, port int) bool {
 	c := http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer c.CloseIdleConnections()
-	resp, e := c.Get("http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(port)) + "/")
+	req, e := http.NewRequestWithContext(ctx, "GET", "http://"+net.JoinHostPort("127.0.0.1", strconv.Itoa(port))+"/", nil)
+	if e != nil {
+		return false
+	}
+	resp, e := c.Do(req)
 	if e != nil {
 		return false
 	}
 	defer resp.Body.Close()
 	b, e := io.ReadAll(io.LimitReader(resp.Body, 1024))
-	return e == nil && resp.StatusCode == 200 && string(b) == "Hello from Nixnetes!\n"
+	return e == nil && ctx.Err() == nil && resp.StatusCode == 200 && string(b) == "Hello from Nixnetes!\n"
 }
 func down(m manager, l *location, s *State, o options, out io.Writer) error {
 	if e := m.stopped(s, o.force, o.timeout); e != nil {

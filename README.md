@@ -49,6 +49,17 @@ any mounting, network changes or namespace-local sysctl. The host state
 root must remain 0700; the isolated child uses umask 022 for runtime
 files consumed by non-root pods, with explicit 0600 for credentials.
 Kube-proxy masquerade-all supports in-cluster DNS in the isolated network.
+The standalone host kubectl 1.36.3 is pinned by the same immutable Nixpkgs
+revision; its supported client skew covers both server profiles
+([Kubernetes version-skew policy](https://kubernetes.io/releases/version-skew-policy/#kubectl)).
+Unlike the embedded K3s client, it does not extract a second runtime into
+the caller's home. Client HOME, XDG directories and discovery cache are
+confined to the managed 0700 data directory. The overall readiness
+deadline bounds subprocesses and the HTTP check; timeout performs the
+owned-unit stop and retains diagnostic state. Old experimental cluster
+state must be stopped/purged with its original profile before reuse.
+This correction is not independently runtime-tested yet.
+
 Config/data/logs/
 kubelet state private; no host sysctl or global mounts adjusted. Private
 kubeconfig YAML is strictly parsed and rewritten to the selected loopback

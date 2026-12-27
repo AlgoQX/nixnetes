@@ -61,6 +61,7 @@
               --set NIXNETES_UNSHARE ${pkgs.util-linux}/bin/unshare \
               --set NIXNETES_RM ${pkgs.coreutils}/bin/rm \
               --set NIXNETES_TRUE ${pkgs.coreutils}/bin/true \
+              --set NIXNETES_CLIENT ${pkgs.kubectl}/bin/kubectl \
               --set NIXNETES_K3S ${runtime}/bin/k3s \
               --set NIXNETES_RUNTIME ${runtime.version} \
               --set NIXNETES_AIRGAP_IMAGES ${runtime."airgap-images-amd64-tar-zst"} \

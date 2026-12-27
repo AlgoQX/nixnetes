@@ -70,7 +70,10 @@ func systemdEnv() []string {
 	return env
 }
 func (m manager) call(timeout time.Duration, p string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	return m.callContext(context.Background(), timeout, p, args...)
+}
+func (m manager) callContext(parent context.Context, timeout time.Duration, p string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, p, args...)
 	cmd.Env = systemdEnv()
@@ -81,7 +84,10 @@ func (m manager) call(timeout time.Duration, p string, args ...string) (string, 
 	return string(b), e
 }
 func (m manager) show(name string) (unitInfo, error) {
-	out, e := m.call(5*time.Second, m.ctl, "--user", "show", "--property=LoadState,ActiveState,Description,InvocationID,ControlGroup", "--", name)
+	return m.showContext(context.Background(), name)
+}
+func (m manager) showContext(parent context.Context, name string) (unitInfo, error) {
+	out, e := m.callContext(parent, 5*time.Second, m.ctl, "--user", "show", "--property=LoadState,ActiveState,Description,InvocationID,ControlGroup", "--", name)
 	u := parseUnitInfo(out)
 	if u.Load == "not-found" {
 		return u, nil

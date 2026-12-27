@@ -4,6 +4,7 @@ package cluster
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -144,7 +145,7 @@ func TestStateGuard(t *testing.T) {
 	}
 }
 func TestArgumentProtection(t *testing.T) {
-	for _, args := range [][]string{{"get", "pods", "--server=x"}, {"get", "--kubeconfig", "/home/user/config"}, {"config", "view"}, {"get", "-shttps://evil"}, {"get", "--context=x"}} {
+	for _, args := range [][]string{{"get", "pods", "--server=x"}, {"get", "--kubeconfig", "/home/user/config"}, {"config", "view"}, {"get", "-shttps://evil"}, {"get", "--context=x"}, {"get", "--cache-dir=/tmp/unsafe"}} {
 		if validateKubectlArgs(args) == nil {
 			t.Fatalf("accepted: %v", args)
 		}
@@ -160,7 +161,7 @@ func TestArgumentProtection(t *testing.T) {
 }
 func TestMissingRuntimeDoesNotCreateState(t *testing.T) {
 	t.Setenv("NIXNETES_VM_RUNNER", "")
-	t.Setenv("NIXNETES_K3S", "")
+	t.Setenv("NIXNETES_CLIENT", "")
 	root := filepath.Join(t.TempDir(), "not-created")
 	if e := Run([]string{"up", "--state-dir", root}, io.Discard, io.Discard); e == nil {
 		t.Fatal("expected missing runtime rejection")
@@ -332,5 +333,87 @@ func TestMountInside(t *testing.T) {
 	}
 	if mountInside(raw, "/tmp/private state/different") {
 		t.Fatal("unrelated mount")
+	}
+}
+
+func TestPrivateStandaloneClientDeadline(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "state")
+	l, e := openLocation(root, "trial", true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.close()
+	if e = os.Mkdir(l.path("data"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e = writePrivate(l.path("data/kubeconfig"), fixture(t, 6443)); e != nil {
+		t.Fatal(e)
+	}
+	bash, e := exec.LookPath("bash")
+	if e != nil {
+		t.Skip("bash unavailable")
+	}
+	sleeper, e := exec.LookPath("sleep")
+	if e != nil {
+		t.Skip("sleep unavailable")
+	}
+	binary := filepath.Join(t.TempDir(), "kubectl")
+	fake := "#!" + bash + "\n" + `set -eu
+[ "$HOME" = "$XDG_CACHE_HOME/.." ] || [ "${XDG_CACHE_HOME%/cache}" = "$HOME" ]
+[ "$KUBECONFIG" = /dev/null ]
+[ "$1" = --kubeconfig ]
+[ "$3" = --cache-dir ]
+[ "$4" = "$XDG_CACHE_HOME" ]
+[ "$5" = --request-timeout=5s ]
+printf '%s\n' "$6" >> "$HOME/calls"
+`
+	s := &State{Client: binary, APIPort: 16443}
+	if e = os.WriteFile(binary, []byte(fake+"exec "+sleeper+" 0.04\n"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if !apiReady(ctx, l, s) {
+		t.Fatal("standalone healthy client did not become ready")
+	}
+	cancel()
+	b, e := os.ReadFile(l.path("data/client-home/calls"))
+	if e != nil || string(b) != "get\nwait\nrollout\n" {
+		t.Fatalf("unexpected commands: %q %v", b, e)
+	}
+	if e = os.WriteFile(binary, []byte(fake+"exec "+sleeper+" 5\n"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 120*time.Millisecond)
+	started := time.Now()
+	if apiReady(ctx, l, s) {
+		t.Fatal("slow client falsely ready")
+	}
+	cancel()
+	if time.Since(started) > time.Second {
+		t.Fatal("client exceeded absolute parent deadline")
+	}
+	b, e = os.ReadFile(l.path("data/client-home/calls"))
+	if e != nil || string(b) != "get\nwait\nrollout\nget\n" {
+		t.Fatalf("unexpected post-deadline calls: %q %v", b, e)
+	}
+	for _, p := range []string{"data/client-home", "data/client-home/cache", "data/client-home/config", "data/client-home/state"} {
+		st, e := os.Stat(l.path(p))
+		if e != nil || st.Mode().Perm() != 0700 {
+			t.Fatalf("unsafe private directory %s: %v", p, e)
+		}
+	}
+	s.Client = "/nix/store/legacy/bin/k3s"
+	if _, e = clientEnvironment(l, s); e == nil {
+		t.Fatal("legacy multicall client allowed")
+	}
+	s.Client = binary
+	if e = os.Remove(l.path("data/client-home/config")); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Symlink(t.TempDir(), l.path("data/client-home/config")); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = clientEnvironment(l, s); e == nil {
+		t.Fatal("symlink config accepted")
 	}
 }

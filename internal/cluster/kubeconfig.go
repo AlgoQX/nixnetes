@@ -287,7 +287,7 @@ func (l *location) exportKubeconfig(s *State) error {
 	return writePrivate(l.path("kubeconfig.json"), safe)
 }
 func (l *location) clientArgs(s *State, args ...string) []string {
-	return append([]string{"kubectl", "--kubeconfig", l.path("kubeconfig.json"), "--request-timeout=5s"}, args...)
+	return append([]string{"--kubeconfig", l.path("kubeconfig.json"), "--cache-dir", l.path("data/client-home/cache"), "--request-timeout=5s"}, args...)
 }
 func validateKubectlArgs(args []string) error {
 	if len(args) == 0 {
@@ -297,7 +297,7 @@ func validateKubectlArgs(args []string) error {
 		return errors.New("kubectl config is disabled; use the explicit project kubeconfig directly if desired")
 	}
 	for _, a := range args {
-		for _, flag := range []string{"--kubeconfig", "--server", "--context", "--cluster", "--user", "--token", "--certificate-authority", "--client-certificate", "--client-key", "--insecure-skip-tls-verify", "--tls-server-name", "--proxy-url", "--request-timeout"} {
+		for _, flag := range []string{"--kubeconfig", "--server", "--context", "--cluster", "--user", "--token", "--certificate-authority", "--client-certificate", "--client-key", "--insecure-skip-tls-verify", "--tls-server-name", "--proxy-url", "--request-timeout", "--cache-dir"} {
 			if a == flag || len(a) > len(flag) && a[:len(flag)+1] == flag+"=" {
 				return fmt.Errorf("%s override is not allowed", flag)
 			}
