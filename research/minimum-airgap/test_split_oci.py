@@ -5,10 +5,11 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from split_oci import (
     Archive, BASE_KIT, CONFIG_TYPES, EXPECTED, IMAGE_NAME, INDEX_TYPES,
-    MANIFEST_TYPES, OCI_INDEX, REF_NAME, SOURCE_HASH, build_kit, encode,
+    MANIFEST_TYPES, OCI_INDEX, REF_NAME, SOURCE_HASH, build_kit, encode, copy_bounded, decode, scan_ustar,
 )
 
 OCI_MANIFEST="application/vnd.oci.image.manifest.v1+json"
@@ -128,6 +129,77 @@ class KitTests(unittest.TestCase):
                 root=Path(tmp);src=root/"source.tar";archive(src,mode);out=root/"out"
                 with self.assertRaises(ValueError):build_kit(src,out,"1.35.10+k3s1")
                 self.assertFalse(out.exists())
+
+    def test_raw_tar_rejects_extensions_trailing_and_padding(self):
+        for mode in ("pax", "gnu", "trailing", "one-zero", "padding", "no-terminator"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp); src=root/"source.tar"; out=root/"out"
+                if mode in ("pax", "gnu"):
+                    fmt=tarfile.PAX_FORMAT if mode=="pax" else tarfile.GNU_FORMAT
+                    with tarfile.open(src,"w",format=fmt) as tar:
+                        info=tarfile.TarInfo("x"*150); info.size=1
+                        tar.addfile(info,io.BytesIO(b"x"))
+                else:
+                    archive(src)
+                    raw=bytearray(src.read_bytes())
+                    with tarfile.open(src,"r:") as tar:
+                        members=tar.getmembers(); last=members[-1]
+                        end=last.offset_data + ((last.size+511)//512)*512
+                    if mode=="trailing":raw.extend(b"x"+bytes(511))
+                    if mode=="one-zero":raw=raw[:end+512]
+                    if mode=="no-terminator":raw=raw[:end]
+                    if mode=="padding":
+                        member=next(m for m in members if m.size%512)
+                        raw[member.offset_data+member.size]=1
+                    src.write_bytes(raw)
+                with self.assertRaises(ValueError):build_kit(src,out,"1.35.10+k3s1")
+                self.assertFalse(out.exists())
+
+    def test_stream_cap_and_exclusive_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/"src"
+            with self.assertRaises(ValueError):copy_bounded(io.BytesIO(b"abcdef"),p,5)
+            self.assertFalse(p.exists())
+            copy_bounded(io.BytesIO(b"abcde"),p,5)
+            self.assertEqual(p.read_bytes(),b"abcde")
+            with self.assertRaises(FileExistsError):copy_bounded(io.BytesIO(b"x"),p,5)
+            self.assertEqual(p.read_bytes(),b"abcde")
+
+    def test_json_exact_schema_descriptor_and_constants(self):
+        for value in (b"NaN",b"Infinity",b"-Infinity",b"1e400"):
+            with self.subTest(value=value), self.assertRaises(ValueError):decode(value)
+        for mode in ("float-schema", "unknown-descriptor"):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as tmp:
+                files=fixture(); index=json.loads(files["index.json"])
+                if mode=="float-schema":index["schemaVersion"]=2.0
+                else:index["manifests"][0]["unknown"]=False
+                files["index.json"]=encode(index)
+                src=Path(tmp)/"src";out=Path(tmp)/"out"
+                with tarfile.open(src,"w",format=tarfile.USTAR_FORMAT) as tar:
+                    for name, raw in files.items():
+                        info=tarfile.TarInfo(name);info.size=len(raw);tar.addfile(info,io.BytesIO(raw))
+                with self.assertRaises(ValueError):build_kit(src,out,"1.35.10+k3s1")
+                self.assertFalse(out.exists())
+
+    def test_final_rehash_refuses_source_mutation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);src=root/"src";archive(src);out=root/"out"
+            original=Archive.write_kit
+            def change_after_copy(self,path,plan):
+                original(self,path,plan)
+                with src.open("r+b") as f:
+                    f.seek(-1,2);f.write(b"X")
+            with patch.object(Archive,"write_kit",change_after_copy):
+                with self.assertRaisesRegex(ValueError,"source changed"):
+                    build_kit(src,out,"1.35.10+k3s1")
+            self.assertFalse(out.exists())
+
+    def test_source_symlink_refusal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);src=root/"src";archive(src)
+            link=root/"link";link.symlink_to(src);out=root/"out"
+            with self.assertRaises(OSError):build_kit(link,out,"1.35.10+k3s1")
+            self.assertFalse(out.exists())
 
     def test_existing_output_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:

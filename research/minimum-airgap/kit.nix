@@ -13,10 +13,11 @@ let
       nativeBuildInputs = [ pkgs.python3 pkgs.zstd pkgs.coreutils ];
       passthru = { inherit expected; sourceArchive = source; runtimeVersion = runtime.version; };
     } ''
-      set -eu
+      set -euo pipefail
       printf '%s  %s\n' '${expected}' '${source}' | sha256sum --check --strict -
-      zstd --no-progress -T1 --long=25 -d -c '${source}' > source.tar
-      python3 ${./split_oci.py} --source source.tar --output "$out" --version '${runtime.version}' ${if labProbe then "--lab-probe" else ""}
+      zstd --no-progress -T1 --long=25 -d -c '${source}' | python3 ${./split_oci.py} --copy-bounded source.tar
+      python3 ${./split_oci.py} --source source.tar --output kit --version '${runtime.version}' ${if labProbe then "--lab-probe" else ""}
+      cp -r -- kit "$out"
     '';
 in {
   v1-35 = mk pkgs.k3s_1_35;

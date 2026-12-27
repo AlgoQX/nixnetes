@@ -45,7 +45,12 @@ The goal remains <60 s empty-state up, including all existing checks.
 
 The Nix recipe takes the existing pinned archive as its only image source.
 Verify the compressed hash again before a single-thread bounded-window
-Zstd decompression in the authorized build sandbox. The Python splitter
+Zstd decompression in the authorized build sandbox. A bounded stream copier
+rejects input beyond 4 GiB + 8 MiB (including headers, padding, terminators
+and trailing data), before writing excess bytes. Raw POSIX USTAR only:
+reject GNU/PAX/hidden extension headers, malformed checksum/octal fields,
+nonzero member padding and trailing data, and missing double-zero terminator.
+These constraints may reject actual upstream exports pending inspection. The Python splitter
 accepts a local uncompressed OCI tar, verifies the exact eight full
 containerd image names and matching ref annotations, checks all available
 content-addressed blobs against SHA-256 and sizes, and verifies the
@@ -55,7 +60,8 @@ structurally, not decompressed/recomputed; no layer execution or extraction.
 Reject duplicated/out-of-inventory image names, conflicting Docker
 compatibility metadata, ambiguous/missing platform, missing/wrong-size
 or wrong-hash blobs, unexpected unreferenced source blobs, remote descriptor
-URLs/data, links, path traversal and unrecognized tar formats.
+URLs/data, unknown descriptor fields, nonfinite JSON constants, noninteger
+schema versions, links, path traversal and unrecognized tar formats.
 An OCI export with unknown layout/referrers or extra platform blobs
 will fail closed pending review; never bypass validation to ship a kit.
 
@@ -76,7 +82,14 @@ with expected official compressed hash, actual input tar SHA-256/bytes,
 named image identity, root and selected manifest digests, exact included
 blob list, deterministic kit archive SHA-256 and bytes. The standalone
 splitter does **not** authenticate a compressed archive; only the Nix
-recipe checks it. Synthetic fixture outputs are not official or releasable
+recipe checks it. It requires a trusted immutable regular input in a
+private build directory (no concurrent writer). One no-follow regular
+file descriptor is used for validation and copying and the entire tar
+is rehashed with identity/size/timestamps rechecked before publication.
+This detects ordinary mutation, not a malicious same-UID racing writer.
+Nix stages the verified output entirely in its private build directory
+then copies the completed kit to the declared output, never creating
+temporary sibling directories under the store. Synthetic fixture outputs are not official or releasable
 provenance. No metadata file is placed in the images directory. Keep
 license/notice and dependency attestations when reviewing a real release.
 
@@ -123,7 +136,9 @@ inspect actual source member inventory and format. If the strict
 splitter refuses, treat that as a blocker and review the exact structure;
 do not expand acceptance blindly. Build twice from exact inputs and
 compare output archive/inventory hashes. Verify actual pinned containerd
-imports every expected named reference from each kit, no extra images,
+imports every expected named reference from each kit, no unapproved unique
+image digests or tag mappings (containerd may create expected
+repo@rootDigest aliases; verify their target rather than removing them),
 no remote requests or silent fallback; capture source digest provenance.
 
 Only then design a distinct experimental profile identity and state
