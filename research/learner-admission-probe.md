@@ -17,7 +17,7 @@ specifications are loosened. No real privileged workload is created.
 
 A generic Forbidden or invalid spec is not evidence of enforced PSA.
 Require existing typed HTTP403/v1 Status/Forbidden/code403 and the
-canonical PodSecurity enforcement message marker. The exact Kubernetes
+exact canonical PodSecurity enforcement message prefix for the fixed probe name and runtime-derived Restricted policy version, with nonempty violation suffix. Both pinned API responses independently confirmed this prefix. The exact Kubernetes
 v0.35.10 and v0.36.6 upstream admission implementation forms an
 explicit rejection message in EvaluatePod; apimachinery NewForbidden
 adds the resource forbidden prefix. This check distinguishes ordinary
@@ -35,5 +35,5 @@ Primary source:
 
 Mock tests inspect the actual request body, verify only the privileged
 probe omits the conflicting key, and reject 422, generic RBAC403 and
-warning text while preserving credential nondisclosure. Exact two-pin
+warning text, wrong name/version, embedded marker and empty violation while preserving credential nondisclosure. Both supported pins are covered by positive mocked activation. An unrelated state-fixture mode is explicitly set with chmod to avoid a false rejection expectation under the CLI umask077; production state behavior is unchanged. Exact two-pin
 real runtime acceptance remains mandatory before promoting this branch.

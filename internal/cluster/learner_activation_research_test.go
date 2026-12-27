@@ -15,9 +15,13 @@ type learnerRoundTrip func(*http.Request) (*http.Response, error)
 
 func (f learnerRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func TestLearnerActivationTransaction(t *testing.T) {
-	for _, mode := range []string{"valid", "bootstrap-fail", "token-fail", "expired", "admin-identity", "unsafe-access", "missing-allowed", "evaluation-error", "renew", "cancel", "oversize", "admission-open", "admission-unavailable", "admission-invalid", "admission-rbac", "admission-warning"} {
+	for _, mode := range []string{"valid", "valid-v136", "bootstrap-fail", "token-fail", "expired", "admin-identity", "unsafe-access", "missing-allowed", "evaluation-error", "renew", "cancel", "oversize", "admission-open", "admission-unavailable", "admission-invalid", "admission-rbac", "admission-warning", "admission-wrong-name", "admission-wrong-version", "admission-embedded-marker", "admission-empty-violation"} {
 		t.Run(mode, func(t *testing.T) {
 			now := time.Now().UTC()
+			runtime, policyVersion := "1.35.10+k3s1", "v1.35"
+			if mode == "valid-v136" {
+				runtime, policyVersion = "1.36.6+k3s1", "v1.36"
+			}
 			admin := fixture(t, 16443)
 			patch, review, admission := 0, 0, 0
 			ctx, cancel := context.WithCancel(context.Background())
@@ -134,7 +138,20 @@ func TestLearnerActivationTransaction(t *testing.T) {
 							out = `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"nixnetes-admission-probe","namespace":"nixnetes-learner"}}`
 						} else {
 							status = 403
-							out = `{"apiVersion":"v1","kind":"Status","reason":"Forbidden","code":403,"message":"pods \"nixnetes-admission-probe\" is forbidden: violates PodSecurity \"restricted:v1.35\": synthetic policy violation"}`
+							message := fmt.Sprintf("pods %q is forbidden: violates PodSecurity %q: synthetic policy violation", "nixnetes-admission-probe", "restricted:"+policyVersion)
+							if admission == 3 {
+								switch mode {
+								case "admission-wrong-name":
+									message = strings.Replace(message, "nixnetes-admission-probe", "unrelated-probe", 1)
+								case "admission-wrong-version":
+									message = strings.Replace(message, policyVersion, "v1.34", 1)
+								case "admission-embedded-marker":
+									message = "unrelated refusal; " + message
+								case "admission-empty-violation":
+									message = strings.TrimSuffix(message, "synthetic policy violation")
+								}
+							}
+							out = fmt.Sprintf(`{"apiVersion":"v1","kind":"Status","reason":"Forbidden","code":403,"message":%q}`, message)
 							if mode == "admission-invalid" && admission == 3 {
 								status = 422
 								out = `{"apiVersion":"v1","kind":"Status","reason":"Invalid","code":422,"message":"sensitive-fixture-text"}`
@@ -156,12 +173,12 @@ func TestLearnerActivationTransaction(t *testing.T) {
 				})
 				return learnerHTTP{&http.Client{Transport: tr, Timeout: time.Second}, "https://127.0.0.1:16443", token}, nil
 			}
-			b, expiry, e := learnerActivate(ctx, "1.35.10+k3s1", admin, 16443, mode != "renew", factory, func() time.Time { return now })
-			if mode == "valid" || mode == "renew" {
+			b, expiry, e := learnerActivate(ctx, runtime, admin, 16443, mode != "renew", factory, func() time.Time { return now })
+			if mode == "valid" || mode == "valid-v136" || mode == "renew" {
 				if e != nil || len(b) == 0 || expiry.IsZero() || review != len(learnerChecks()) || admission != 7 {
 					t.Fatal("valid transaction refused", e)
 				}
-				if mode == "renew" && patch != 0 || mode == "valid" && patch != 5 {
+				if mode == "renew" && patch != 0 || (mode == "valid" || mode == "valid-v136") && patch != 5 {
 					t.Fatal("wrong bootstrap count")
 				}
 				if strings.Contains(string(b), "client-key-data") || !strings.Contains(string(b), "fake.test.token") {
@@ -173,7 +190,7 @@ func TestLearnerActivationTransaction(t *testing.T) {
 				if strings.Contains(e.Error(), "sensitive-fixture-text") || strings.Contains(e.Error(), "fake.test.token") {
 					t.Fatal("diagnostic leaked an API response or token")
 				}
-				if mode == "admission-invalid" || mode == "admission-rbac" || mode == "admission-warning" {
+				if mode == "admission-invalid" || mode == "admission-rbac" || mode == "admission-warning" || mode == "admission-wrong-name" || mode == "admission-wrong-version" || mode == "admission-embedded-marker" || mode == "admission-empty-violation" {
 					want := "admission-privileged: HTTP 403 PodSecurity refusal unverified"
 					if mode == "admission-invalid" {
 						want = strings.Replace(want, "403", "422", 1)

@@ -96,7 +96,11 @@ func (h learnerHTTP) request(ctx context.Context, method, path, contentType stri
 // restricted control and a Kubernetes Forbidden response for each prohibited
 // spec distinguish admission rejection from missing network/RBAC. No real pod
 // is created; status alone is never accepted on a transport failure.
-func learnerAdmissionProbe(ctx context.Context, h learnerHTTP) error {
+func learnerAdmissionProbe(ctx context.Context, h learnerHTTP, policyVersion string) error {
+	const probeName = "nixnetes-admission-probe"
+	// Exact prefix independently observed on both supported API pins.
+	// Version is derived from the already validated runtime policy.
+	prefix := fmt.Sprintf("pods %q is forbidden: violates PodSecurity %q: ", probeName, "restricted:"+policyVersion)
 	for _, mode := range []string{"allowed", "hostpath", "privileged", "hostpid", "hostnetwork", "hostipc", "escalation"} {
 		containerSecurity := map[string]any{"allowPrivilegeEscalation": false, "capabilities": map[string]any{"drop": []string{"ALL"}}}
 		container := map[string]any{"name": "probe", "image": "nixnetes-hello:0.1.0", "imagePullPolicy": "Never", "securityContext": containerSecurity}
@@ -121,7 +125,7 @@ func learnerAdmissionProbe(ctx context.Context, h learnerHTTP) error {
 		case "escalation":
 			containerSecurity["allowPrivilegeEscalation"] = true
 		}
-		raw, _ := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]string{"name": "nixnetes-admission-probe", "namespace": learnerNamespace}, "spec": spec})
+		raw, _ := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]string{"name": probeName, "namespace": learnerNamespace}, "spec": spec})
 		status, body, e := h.requestStatus(ctx, "POST", "/api/v1/namespaces/"+learnerNamespace+"/pods?dryRun=All", "application/json", raw)
 		if e != nil {
 			return fmt.Errorf("admission-%s: response unavailable", mode)
@@ -135,10 +139,10 @@ func learnerAdmissionProbe(ctx context.Context, h learnerHTTP) error {
 			return fmt.Errorf("admission-%s: HTTP %d invalid response", mode, status)
 		}
 		if mode == "allowed" {
-			if status < 200 || status >= 300 || result.Kind != "Pod" || result.APIVersion != "v1" || result.Metadata.Name != "nixnetes-admission-probe" || result.Metadata.Namespace != learnerNamespace {
+			if status < 200 || status >= 300 || result.Kind != "Pod" || result.APIVersion != "v1" || result.Metadata.Name != probeName || result.Metadata.Namespace != learnerNamespace {
 				return fmt.Errorf("admission-%s: HTTP %d restricted control refused", mode, status)
 			}
-		} else if status != 403 || result.Kind != "Status" || result.APIVersion != "v1" || result.Reason != "Forbidden" || result.Code != 403 || !strings.Contains(result.Message, ` is forbidden: violates PodSecurity "`) {
+		} else if status != 403 || result.Kind != "Status" || result.APIVersion != "v1" || result.Reason != "Forbidden" || result.Code != 403 || !strings.HasPrefix(result.Message, prefix) || strings.TrimSpace(strings.TrimPrefix(result.Message, prefix)) == "" {
 			// Do not mistake generic RBAC Forbidden (or malformed
 			// request Invalid) for an actual PodSecurity refusal.
 			// Never include arbitrary server response text in errors.
@@ -231,7 +235,8 @@ func learnerActivate(parent context.Context, runtime string, admin []byte, port 
 	bad := func(phase string) ([]byte, time.Time, error) {
 		return nil, time.Time{}, fmt.Errorf("learner activation refused (%s); no credential published", phase)
 	}
-	if _, e := learnerPolicyVersion(runtime); e != nil {
+	policyVersion, e := learnerPolicyVersion(runtime)
+	if e != nil {
 		return bad("policy")
 	}
 	h, e := factory("")
@@ -270,7 +275,7 @@ func learnerActivate(parent context.Context, runtime string, admin []byte, port 
 			return bad("access-review")
 		}
 	}
-	if e = learnerAdmissionProbe(ctx, learner); e != nil {
+	if e = learnerAdmissionProbe(ctx, learner, policyVersion); e != nil {
 		return bad(e.Error())
 	}
 	b, e := learnerKubeconfig(admin, port, issued.Status.Token, now(), issued.Status.Expiration, identity.Status.UserInfo.Username, identity.Status.UserInfo.Groups)

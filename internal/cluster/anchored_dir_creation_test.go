@@ -17,6 +17,9 @@ func TestAnchoredStateDirectoryCreation(t *testing.T) {
 		if err := os.Mkdir(p, 0755); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.Chmod(p, 0755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	alias := filepath.Join(inside, "alias")
 	if err := os.Symlink(outside, alias); err != nil {
@@ -104,6 +107,14 @@ func TestAnchoredStateChildRefusal(t *testing.T) {
 	}
 	if err := os.Mkdir(child, 0755); err != nil {
 		t.Fatal(err)
+	}
+	// The CLI sets umask077; explicitly create the deliberately unsafe
+	// fixture mode so this regression remains meaningful in a full run.
+	if err := os.Chmod(child, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(child); err != nil || st.Mode().Perm() != 0755 {
+		t.Fatalf("invalid unsafe-mode fixture: %v %v", st, err)
 	}
 	if l, err := openLocation(root, "trial", true); err == nil {
 		l.close()
