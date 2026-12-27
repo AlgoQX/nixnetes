@@ -634,18 +634,7 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		}
 		cancel()
 		if ready {
-			var learnerCutoff time.Time
-			if s.Learner {
-				learnerCutoff, e = l.learnerLocalCutoff(s)
-				if e != nil {
-					return errors.New("running; learner credential unavailable or past local cutoff; renewal unsupported; workload retained; no automatic purge")
-				}
-			}
-			fmt.Fprintf(out, "%s: ready (%s); hello http://127.0.0.1:%d/\n", s.Name, s.Runtime, s.DemoPort)
-			if s.Learner {
-				fmt.Fprintf(out, "learner CLI local cutoff: %s (server-reported expiry; not a bearer revocation guarantee)\n", learnerCutoff.Format(time.RFC3339Nano))
-			}
-			return nil
+			return reportReadyStatus(l, s, out)
 		}
 		return fmt.Errorf("%s: running but not ready; see %s", s.Name, l.path("server.log"))
 	}
@@ -1423,6 +1412,26 @@ func demoOK(ctx context.Context, port int) bool {
 	b, e := io.ReadAll(io.LimitReader(resp.Body, 1024))
 	return e == nil && ctx.Err() == nil && resp.StatusCode == 200 && string(b) == "Hello from Nixnetes!\n"
 }
+
+// reportReadyStatus is the final reporting path, after both readiness probes
+// and exact-generation verification in status. The learner cutoff is read
+// from the same validated local credential as before; this path is read-only.
+func reportReadyStatus(l *location, s *State, out io.Writer) error {
+	var learnerCutoff time.Time
+	if s.Learner {
+		var e error
+		learnerCutoff, e = l.learnerLocalCutoff(s)
+		if e != nil {
+			return errors.New("running; learner credential unavailable or past local cutoff; renewal unsupported; workload retained; no automatic purge")
+		}
+	}
+	fmt.Fprintf(out, "%s: ready (%s); hello http://127.0.0.1:%d/\n", s.Name, s.Runtime, s.DemoPort)
+	if s.Learner {
+		fmt.Fprintf(out, "learner CLI local cutoff: %s (server-reported expiry; not a bearer revocation guarantee)\n", learnerCutoff.Format(time.RFC3339Nano))
+	}
+	return nil
+}
+
 func down(m manager, l *location, s *State, o options, out io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), o.timeout)
 	defer cancel()
