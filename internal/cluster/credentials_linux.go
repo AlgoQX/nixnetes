@@ -223,8 +223,8 @@ func (l *location) credentialDirectories(s *State, allowMissing bool) (*os.File,
 	if e != nil {
 		return bad(e)
 	}
-	if s.DataInode == 0 || st.Ino != s.DataInode || uint64(st.Dev) != s.DataDev || s.MappingDigest == "" {
-		return bad(errors.New("managed data inode/device or ownership record changed"))
+	if e = verifyRecordedDataIdentity(s, uint64(st.Dev), st.Ino); e != nil {
+		return bad(e)
 	}
 	marker, e := privateReadAt(cluster, ".nixnetes-data-owner", 128)
 	if e != nil || strings.TrimSpace(string(marker)) != s.Token {

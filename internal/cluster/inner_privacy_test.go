@@ -343,6 +343,7 @@ if [[ "$MOCK_MODE" = learner-policy ]]; then [[ " $* " = *" --kube-apiserver-arg
 [[ ! -e "$SAFE/tmp/sentinel" && -f "$SAFE/tmp-old/sentinel" && ! -e "$SAFE/var/sentinel" && -f "$SAFE/var-old/sentinel" && -f "$SAFE/var-old/tmp/sentinel" ]]
 [[ "$(readlink -f "$SAFE/var/run")" = "$SAFE/run" && "$TMPDIR" = "$SAFE/tmp" && "$TMP" = "$SAFE/tmp" && "$TEMP" = "$SAFE/tmp" ]]
 else [[ " $* " != *"admission-control-config-file="* ]]; fi
+[[ " $* " = *" --disable-network-policy "* && " $* " = *" --kube-apiserver-arg=runtime-config=networking.k8s.io/v1/networkpolicies=false "* ]]
 [[ " $* " = *" --kubelet-arg=cgroups-per-qos=true "* && " $* " = *" --kubelet-arg=pod-max-pids=128 "* && " $* " = *" --kubelet-arg=max-pods=10 "* ]]
 [[ ! -L "$LEAF" && -d "$LEAF" && ! -e "$LEAF/k3s" ]]
 [[ "$HOME" = "$SAFE/run/nixnetes-home" && -d "$HOME" && ! -L "$HOME" ]]

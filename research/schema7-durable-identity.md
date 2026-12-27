@@ -1,0 +1,52 @@
+# Schema 7 research: reboot-tolerant identity for newly enrolled states
+
+**Experimental design, not an implemented lifecycle policy.** Existing state schemas stay fail-closed. No rebinding, mount, ioctl, deletion, native PostgreSQL or K3s test was performed by this research. The pure model in internal/durableidentity only compares synthetic metadata.
+
+## 1. Threat model and the hard limit
+
+For an ordinary trusted local Linux installation, a device number may change during reboot while the underlying directory still exists. A genuine replacement directory, copied directory, Btrfs snapshot/receive, nested mount, or changed mapping must not be silently accepted.
+
+A byte-identical block clone can duplicate the filesystem UUID, inode generation, handle, subvolume identity, all markers, and local receipt. A whole-volume rollback can do the same. Therefore matching local metadata is **not proof of physical origin, freshness, or exclusivity**. Requiring a local random token or signed receipt on that same filesystem does not resolve this. The tool cannot protect against a hostile host administrator or a malicious same-UID process capable of modifying state, nor claim snapshot rollback protection.
+
+The actionable first milestone is a supported, opt-in new-state path on trusted local disks where an operator explicitly accepts the no-clone/no-rollback trust boundary, and destructive operations remain blocked on changed runtime device identity until independently verified. If clone/rollback resistance is required, a separately trusted backing-volume attestation and monotonic recovery record outside the rollback domain must be implemented and reviewed. A disk serial or filesystem UUID alone is insufficient. Do not make this an automatic user-mode claim or use a boolean supplied by the state file as provenance evidence.
+
+## 2. Read-only, descriptor-oriented collection proposal
+
+Do not enroll existing state into schema 7 retroactively: the prior original stable fields were never captured. New state must be created exclusively and atomically under current anchored owner/mode, mount and path proofs. Collect stable metadata while holding all relevant FDs under the lifecycle lock; write the enrollment receipt durably before handing any of the paths to K3s or a workload.
+
+- Allowlist Btrfs, ext4, XFS as **candidate** types, independently identified by descriptor fstatfs and proven current mount information. Reject other, network, overlay, volatile, nested or ambiguous storage. Enforce existing directory ownership, mode, UID/GID mappings, no-follow, mount-boundary and no-live-writer checks. Do not trust path strings or mount labels.
+- For filesystem UUID, prefer read-only FS_IOC_GETFSUUID on ordinary opened FD and require a nonzero, 16-byte result tied to that filesystem. This is a newer UAPI; support must be probed per supported kernel/filesystem, with no fallback to label or raw st_dev. Btrfs FS_INFO may be studied as a descriptor-based fallback; ext4-specific GETFSUUID has different layout/permission conditions. Neither fallback is enabled here. Do not open raw block devices with elevated permissions or parse /dev aliases as authoritative identity.
+- Btrfs: use BTRFS_IOC_GET_SUBVOL_INFO for the **containing** subvolume from each anchored descriptor, with its own UUID and tree ID. The upstream libbtrfsutil documents that looking up the containing subvolume can be done without CAP_SYS_ADMIN on kernels supporting that ioctl (>=4.18); collecting arbitrary subvolume IDs requires privilege. Reject missing/zero UUID (including unsupported top-level layout), changed tree ID/UUID or mixed subvolumes. Parent UUID/received UUID are not substitutes for current subvolume UUID. Do not compare transaction generation as a stable identifier because normal writes can change it.
+- All three candidates: obtain opaque handle via name_to_handle_at on same FD with AT_EMPTY_PATH and no symlink traversal; fstat inode and use handle type/bytes in full, bounded to the ABI's maximum. Verify handle extraction without privileged capability on the exact native target; ENOTSUP/EPERM/EOVERFLOW beyond bound or unsupported handle mode fails enrollment. Never decode ext4/XFS/Btrfs handle fields, assume generation format, or use open_by_handle_at with CAP_DAC_READ_SEARCH. Do not grant that capability. Use ordinary traversed descriptors again after restart. Linux filesystem export handles identify filesystem objects; handles can become stale and need native stability testing across reboots/kernel upgrade. ext4 inode generation changes on creation and is useful evidence, not provenance; XFS generation and handle stability are tested rather than assumed. Do not use statx mount IDs for persistent identity.
+- Record exact state, data and optional persistent root directory object identities, each with a fresh random marker digest. Explore descriptor-bound xattrs for new directories (including PG root without creating a file that interferes with empty initdb); native support, owner/mode, atomicity and no-extra-access guarantees must be verified. Marker mismatch/missing fails closed. A marker is defense-in-depth against accidental replacement only, not clone evidence. Separate object descriptors must have identical filesystem/subvolume facts and distinct identity; reject aliasing.
+- In parallel, keep existing transient dev/mount/lock/process receipts. Capture fresh current namespace IDs separately; never use an old PID or device number as proof after reboot.
+
+## 3. Proposed two-stage lifecycle
+
+The pure model returns metadata match or refusal. Matching is only evidence at stage one. It cannot be consulted to authorize mutation or overwrite state.
+
+Stage two, not implemented, requires a trusted local-storage enrollment policy (or independent lineage/freshness verifier), exact anchored current directory and mount validation, verified previous launcher stop, no conflicting listener or process, revalidated per-profile security policy and mapping, no interrupted purge intent, and no live writer. Any uncertainty leaves everything untouched, including logs and credentials, with explicit diagnostic that credentials may remain. No automatic state migration, chown, mount, rollback, deletion, repair or import.
+
+After acceptance proof and review, add an explicit versioned opt-in resume command for **new** states only. On a trusted local filesystem, a same-material remount candidate can resume without asking the user to rebuild their database. Write new transient identity only after all preconditions pass under lock and fsync, never rewrite durable enrollment identity. Keep destructive purge on changed runtime device receipt blocked pending a separate reviewed proof and explicit acceptance. Existing v6 state stays unsupported for rebind and can use verified logical backup/restore into freshly enrolled state.
+
+## 4. Exact native acceptance gate, separate disposable lab
+
+Before declaring any filesystem supported, run each independently on disposable local storage, with both pinned K3s releases, stock and persistent profile.
+1. Record exact kernel, filesystem, mount layout, image digest, profile, rootless UID/GID/namespace and collector capabilities. No root privileges added. For schema 7 enrollment, all required descriptor metadata must be present and stable. Unavailable ioctl/handle/xattr refuses enrollment, retains evidence.
+2. Start; verify Hello localhost and PostgreSQL insert/commit with user-owned fixture; record exact row count/checksum and volume/object identities. Stop normally, verify both loopback ports closed, no writers; verify known data/logs retained and export behavior.
+3. Restart in same mount; repeat checksum. Reboot disposable host, change mount order (verify actual dev/mount IDs differ), normal resume through the new gate only; check same logical row checksum then bounded write/stop/restart. Repeat at least ten cycles with cold and warm timings including exact Hello readiness. Compare all durable identity fields and current path/mount observations.
+4. In a fresh disposable fixture, test changed inode, reused path, copied marker, nested mount, bind mount, swapped UUID, Btrfs snapshot/receive replacing original, unsupported fs, missing permissions/handle, changed mapping, wrong owner/mode, stale process/port and interrupted purge journal. Assert refusal precedes any mutation and retained evidence/data bytes remain unchanged. Exercise both data root and persistent root.
+5. Deliberately supply a bit-exact clone and stale whole-volume snapshot. Matching local metadata is expected possible; the stronger lineage policy must refuse or declare the scope unsupported. Do not claim clone or rollback detection from the pure model. A supported trusted-local scope needs loudly disclosed exclusions and tests of replacement distinct from exact clone.
+6. Interrupt at enrollment receipt creation, marker write, fsync, transient receipt replacement and restart; recover only if exact preconditions are re-proven. Uncertain receipt yields safe refusal. No auto-purge. Native destructive tests require a separately approved disposable fixture and must retain external backup.
+7. Verify logical backup and restore independent of the schema, controlled storage capacity/headroom, runtime workload single writer and NetworkPolicy, and repeat bounded workload soak after reboot. No latency or stability claims until raw receipts pass.
+
+## Sources (primary)
+- Linux filesystem UUID UAPI: https://github.com/torvalds/linux/blob/master/include/uapi/linux/fs.h
+- Btrfs ioctl layout: https://github.com/torvalds/linux/blob/master/include/uapi/linux/btrfs.h
+- Upstream Btrfs userspace API and privilege restrictions: https://github.com/kdave/btrfs-progs/blob/devel/libbtrfsutil/btrfsutil.h
+- Btrfs subvolume semantics and snapshots: https://btrfs.readthedocs.io/en/latest/Subvolumes.html
+- ext4 inode generation ABI: https://docs.kernel.org/6.14/admin-guide/ext4.html
+- Linux file-handle design: https://docs.kernel.org/filesystems/nfs/exporting.html
+- Linux syscall and capability contracts: https://man7.org/linux/man-pages/man2/open_by_handle_at.2.html and https://man7.org/linux/man-pages/man7/capabilities.7.html
+
+The model assumes trusted collector output, not arbitrary JSON input. It has no runtime callers, and cannot verify anchored descriptor collection, source provenance or current mount identity. It rejects malformed fields and metadata drift. The exact-clone limitation is explicitly a test, not a release GO.

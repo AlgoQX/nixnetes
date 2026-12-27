@@ -412,6 +412,7 @@ export GODEBUG=netdns=go
 exec "$NIXNETES_K3S" server --config "$data/config.yaml" --data-dir "$data/k3s" \
   --write-kubeconfig "$data/kubeconfig" --write-kubeconfig-mode 0600 --resolv-conf "$resolver" \
   --disable traefik,servicelb,metrics-server,local-storage --disable-network-policy --disable-helm-controller \
+  --kube-apiserver-arg=runtime-config=networking.k8s.io/v1/networkpolicies=false \
   --node-name "$node" --node-ip 10.0.2.100 --flannel-iface dummy0 --flannel-backend host-gw \
   --snapshotter overlayfs --tls-san 127.0.0.1 \
   --kubelet-arg=cgroups-per-qos=true --kubelet-arg="pod-max-pids=$podpids" --kubelet-arg="max-pods=$maxpods" \

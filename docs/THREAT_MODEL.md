@@ -38,9 +38,10 @@ nonempty or unowned directories. This includes the legacy K3s
 /var/lib/rancher asset fallback and a fresh /run/nixnetes-home for
 the server's HOME/XDG paths and compatibility kubeconfig symlink.
 Never use host
-IP forwarding or modify system settings. Network policy disabled for local
-isolated cluster; this still shares host kernel and is not hostile-workload
-isolation. Source guards tested separately; real pinned-profile proof pending.
+IP forwarding or modify system settings. Network policy enforcement is disabled. The candidate removes the
+NetworkPolicy API resource to prevent false policy guarantees; native
+API refusal on both pins is mandatory (see research/networkpolicy-api-refusal.md).
+This still shares host kernel and is not hostile-workload isolation. Source guards tested separately; real pinned-profile proof pending.
 
 Rootless shares the host kernel: independent testing observed automatic kernel
 module loading that remained after teardown. No claim of zero host state

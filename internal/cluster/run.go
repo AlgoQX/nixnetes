@@ -1407,10 +1407,10 @@ func downContext(ctx context.Context, m manager, l *location, s *State, o option
 	// retains the persistent data and does not invoke destructive cleanup.
 	if o.purge {
 		if e := verifyPersistentPurge(l, s); e != nil {
-			return fmt.Errorf("stopped, but persistent purge refused; private state retained: %w", e)
+			return fmt.Errorf("stopped, but persistent purge refused; private state retained; credential exports may remain (not revoked): %w", e)
 		}
 		if e := preflightPurgeMetadata(l, s, true, true); e != nil {
-			return fmt.Errorf("stopped, but purge metadata preflight refused; private state retained: %w", e)
+			return fmt.Errorf("stopped, but purge metadata preflight refused; private state retained; credential exports may remain (not revoked): %w", e)
 		}
 	}
 	// Persist a refusal-only intent before any credential or data mutation.
@@ -1421,14 +1421,14 @@ func downContext(ctx context.Context, m manager, l *location, s *State, o option
 		var e error
 		intent, e = beginPersistentPurgeIntent(l, s)
 		if e != nil {
-			return fmt.Errorf("stopped, but persistent purge intent refused; private state retained: %w", e)
+			return fmt.Errorf("stopped, but persistent purge intent refused; private state retained; credential exports may remain (not revoked): %w", e)
 		}
 		defer intent.close()
 	}
 	// Do not clear ownership metadata or touch nested files until the
 	// exact recorded directory and marker have been checked and anchored.
 	if e := l.removeCredentials(s, true); e != nil {
-		return fmt.Errorf("stopped, but managed credential cleanup refused; private state retained: %w", e)
+		return fmt.Errorf("stopped, but managed credential cleanup refused; private state retained; credential exports may remain (not revoked): %w", e)
 	}
 	if contextExpired(ctx) {
 		return errors.New("down budget expired after credential cleanup; state retained for retry")

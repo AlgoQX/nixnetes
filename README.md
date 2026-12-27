@@ -156,6 +156,24 @@ CLI cannot run this failure cleanup; stale exports may remain and require
 the same explicit stop and safe review. The original startup failure or
 cancellation is preserved; this is not certificate/key revocation,
 deletion of retained PKI, or a claim about externally copied keys.
+Existing state records a runtime device number and inode, not a durable
+filesystem/subvolume/file-handle receipt. A legitimate reboot/remount can
+change the device number; an unexpected replacement can look similar.
+Current stock and learner/persistent profiles fail closed on either case:
+no automatic identity rewrite, credential export, reuse or purge on an
+unverified root, even if the marker and inode appear unchanged.
+An exact stop can succeed while credential cleanup refuses; retained admin
+or learner exports may remain and are not revoked. Do not force-unlock,
+edit the ownership record to adopt a different device, or blindly
+chmod/chown/delete state. Preserve the old root and backups; independently
+verify actual stop, filesystem/subvolume identity and data provenance.
+For supported recovery, restore a separately verified logical backup into
+a newly created independently owned state root and verify data integrity
+before any separately authorized cleanup of the old root. Without an
+independently verified backup or identity evidence, retain for manual
+inspection; do not infer continuity from a copied marker. Reboot recovery
+across changed device numbers is currently unsupported, not a durability
+claim. See [identity recovery notes](research/reboot-identity.md).
 The learner profile rejects state under private namespace masks
 `/var`, `/tmp` and `/run`. If the real home is beneath `/var/home`,
 select an existing privately owned 0700 directory on a real unmasked path
@@ -278,6 +296,13 @@ This is **opt-in, stock trusted local development only**, separate from the
 restricted learner experiment. Do not use production/valuable data. Both
 pinned runtime acceptance tests, offline image import, backup/restore and
 actual rootless mount/PVC binding are outstanding. No stable release claim.
+
+**Release blocker: legacy schema6 static storage is RWO, not single-writer.**
+Do not start valuable PostgreSQL data or run the old unguarded database
+workload. Same-node consumers may write concurrently. A new protected
+lock layout, immutable writer image and admission profile require native
+proof; retain existing data and never automatically migrate it. See
+[the single-writer contract](research/single-writer-contract.md).
 
     nix run .#v1-36 -- up --experimental-persistent --name pg-lab --memory 4096 --cores 4
     nix run .#v1-36 -- kubectl --name pg-lab -- get storageclass nixnetes-static

@@ -80,6 +80,24 @@ func mountInside(raw, target string) bool {
 	}
 	return false
 }
+
+// Device numbers are runtime identities, not persistent filesystem IDs.
+// A remount/reboot can change a legitimate device number, but a replacement
+// can do so as well. Existing state has no prior durable identity proof;
+// never rewrite it or treat a matching inode/token as authorization.
+func verifyRecordedDataIdentity(s *State, dev, ino uint64) error {
+	if s.DataInode == 0 || s.MappingDigest == "" {
+		return errors.New("managed data ownership record incomplete; retain state for inspection")
+	}
+	if ino != s.DataInode {
+		return errors.New("managed data inode changed; retain state for inspection")
+	}
+	if dev != s.DataDev {
+		return errors.New("managed data device identity changed (remount/reboot or replacement unproven); retain state; no automatic rebind")
+	}
+	return nil
+}
+
 func verifyData(l *location, s *State, digest string) error {
 	if s.DataInode == 0 || s.MappingDigest == "" || s.MappingDigest != digest {
 		return errors.New("managed data identity or subordinate mapping not proven")
@@ -92,8 +110,8 @@ func verifyData(l *location, s *State, digest string) error {
 	if e != nil {
 		return e
 	}
-	if dev != s.DataDev || ino != s.DataInode {
-		return errors.New("managed data inode/device changed")
+	if e = verifyRecordedDataIdentity(s, dev, ino); e != nil {
+		return e
 	}
 	b, e := os.ReadFile("/proc/self/mountinfo")
 	if e != nil {

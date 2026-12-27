@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"syscall"
@@ -38,8 +39,11 @@ func persistentVolumeIdentity(data *os.File, s *State) (syscall.Stat_t, error) {
 		return zero, e
 	}
 	st, e := volumeguard.Identity(v)
-	if e != nil || st.Ino == 0 || st.Uid != uint32(os.Getuid()) || (st.Mode&07777 != 0700 && st.Mode&07777 != 02770) || uint64(st.Dev) != s.DataDev {
-		return zero, errors.New("invalid persistent volume root")
+	if e != nil || st.Ino == 0 || st.Uid != uint32(os.Getuid()) || (st.Mode&07777 != 0700 && st.Mode&07777 != 02770) {
+		return zero, errors.New("invalid persistent volume root owner, mode or stat; retain data")
+	}
+	if uint64(st.Dev) != s.DataDev {
+		return zero, errors.New("persistent volume device identity changed; retain data; no automatic rebind")
 	}
 	if !s.mappingRecorded() ||
 		(st.Mode&07777 == 0700 && st.Gid != uint32(os.Getgid())) ||
@@ -63,7 +67,10 @@ func verifyPersistentVolume(l *location, s *State) error {
 	defer cluster.Close()
 	defer data.Close()
 	st, e := persistentVolumeIdentity(data, s)
-	if e != nil || st.Ino != s.PersistentInode || uint64(st.Dev) != s.PersistentDev {
+	if e != nil {
+		return fmt.Errorf("persistent volume root verification refused; retain data for inspection: %w", e)
+	}
+	if st.Ino != s.PersistentInode || uint64(st.Dev) != s.PersistentDev {
 		return errors.New("persistent volume root identity changed; retain data for inspection")
 	}
 	return nil
@@ -135,8 +142,11 @@ func preparePersistent(l *location, s *State) error {
 		}
 	}
 	st, e := persistentVolumeIdentity(data, s)
-	if e != nil || st.Ino != s.PersistentInode || uint64(st.Dev) != s.PersistentDev {
-		return errors.New("persistent volume identity changed")
+	if e != nil {
+		return fmt.Errorf("persistent volume verification refused; retain data for inspection: %w", e)
+	}
+	if st.Ino != s.PersistentInode || uint64(st.Dev) != s.PersistentDev {
+		return errors.New("persistent volume identity changed; retain data for inspection")
 	}
 	return nil
 }
