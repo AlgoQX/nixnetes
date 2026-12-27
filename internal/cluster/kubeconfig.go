@@ -11,6 +11,7 @@ import (
 	"go.yaml.in/yaml/v3"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 )
@@ -274,6 +275,10 @@ func sanitizeKubeconfigFromGuest(raw []byte, expectedPort, hostPort int) ([]byte
 	c.Clusters[0].Cluster.Server = "https://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(hostPort))
 	return json.MarshalIndent(c, "", "  ")
 }
+
+var errGuestKubeconfigPending = errors.New("guest kubeconfig not created yet")
+var errGuestKubeconfigInvalid = errors.New("guest kubeconfig payload rejected")
+
 func (l *location) exportKubeconfig(s *State) error {
 	cluster, data, e := l.credentialDirectories(s, false)
 	if e != nil {
@@ -282,12 +287,15 @@ func (l *location) exportKubeconfig(s *State) error {
 	defer cluster.Close()
 	defer data.Close()
 	b, e := privateReadAt(data, "kubeconfig", 262144)
+	if errors.Is(e, os.ErrNotExist) {
+		return errGuestKubeconfigPending
+	}
 	if e != nil {
 		return e
 	}
 	safe, e := sanitizeKubeconfigFromGuest(b, 6443, s.APIPort)
 	if e != nil {
-		return e
+		return errGuestKubeconfigInvalid
 	}
 	return privateWriteAt(cluster, "kubeconfig.json", safe)
 }

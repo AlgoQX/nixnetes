@@ -377,7 +377,7 @@ printf '%s\n' "$6" >> "$HOME/calls"
 		t.Fatal(e)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	if !apiReady(ctx, l, s) {
+	if ready, err := apiReady(ctx, l, s); !ready || err != nil {
 		t.Fatal("standalone healthy client did not become ready")
 	}
 	cancel()
@@ -390,7 +390,7 @@ printf '%s\n' "$6" >> "$HOME/calls"
 	}
 	ctx, cancel = context.WithTimeout(context.Background(), 120*time.Millisecond)
 	started := time.Now()
-	if apiReady(ctx, l, s) {
+	if ready, err := apiReady(ctx, l, s); ready || err != nil {
 		t.Fatal("slow client falsely ready")
 	}
 	cancel()

@@ -120,6 +120,23 @@ process test, not an independently tested actual namespace purge.
 
 ### Concurrent startup control (experimental)
 
+All normal CLI operations under the same canonical state root, including
+`kubectl` and active readiness probes, hold the exclusive lifecycle lock until
+the client process returns. A second `kubectl` fails busy rather than racing
+cache discovery/atomic rename. Different state roots have independent client
+caches; direct external clients must not share the managed cache. Cache
+entry disappearance during validation is refused, not silently ignored.
+
+Missing guest kubeconfig before initial creation, API client exit/timeout and
+HTTP not-ready remain retryable. Both selected K3s versions write the guest
+configuration non-atomically (client-go WriteToFile); anchored but invalid
+content gets at most a two-second revalidation window, and is never passed
+to kubectl. Invalid private credential/cache identity, persistent content
+rejection or
+pinned client launch failure is a local refusal: startup stops the exact
+owned unit and retains state/logs; status reports the refusal without stopping.
+Diagnostic reasons are fixed and never include raw client stderr or credentials.
+
 While another lifecycle command holds the root-wide lock, status reports a
 read-only identity snapshot rather than asserting Ready. A down request
 may ask the exact starting invocation to cancel over a private local

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -121,6 +122,12 @@ func TestActualPinnedKubectlSyntheticReadiness(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer l.close()
+	if other, err := openLocation(l.root, l.name, false); !errors.Is(err, errLifecycleBusy) {
+		if other != nil {
+			other.close()
+		}
+		t.Fatalf("shared cache lifecycle lock not exclusive: %v", err)
+	}
 	s := &State{Token: "0123456789abcdef0123456789abcdef", Client: binary, APIPort: port}
 	if e = recordData(l, s, "fixture-mapping"); e != nil {
 		t.Fatal(e)
@@ -178,7 +185,10 @@ func TestActualPinnedKubectlSyntheticReadiness(t *testing.T) {
 	// the public candidate. A second identical readiness cycle proves
 	// persistent normalized discovery/HTTP cache remains reusable.
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	ready := apiReady(ctx, l, s)
+	ready, probeErr := apiReady(ctx, l, s)
+	if probeErr != nil {
+		t.Fatal(probeErr)
+	}
 	cancel()
 	if !ready {
 		t.Fatal("repeated actual client readiness failed")

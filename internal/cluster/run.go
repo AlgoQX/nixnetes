@@ -429,7 +429,15 @@ func Run(args []string, out, errout io.Writer) error {
 			return e
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-		ready := apiLoop && demoLoop && apiReady(ctx, l, s) && demoOK(ctx, s.DemoPort)
+		ready := false
+		if apiLoop && demoLoop {
+			probeReady, probeErr := apiReady(ctx, l, s)
+			if probeErr != nil {
+				cancel()
+				return fmt.Errorf("%s: running; readiness probe refused: %w", s.Name, probeErr)
+			}
+			ready = probeReady && demoOK(ctx, s.DemoPort)
+		}
 		cancel()
 		if ready {
 			fmt.Fprintf(out, "%s: ready (%s); hello http://127.0.0.1:%d/\n", s.Name, s.Runtime, s.DemoPort)
@@ -728,7 +736,14 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 		if err != nil {
 			return finishReadinessFailure(m, l, s, gate, endpoint.close, fmt.Errorf("unsafe demo listener: %w", err), true)
 		}
-		if apiLoop && demoLoop && apiReady(ctx, l, s) && demoOK(ctx, s.DemoPort) && gate.commitReady() {
+		probeReady := false
+		if apiLoop && demoLoop {
+			probeReady, e = apiReady(ctx, l, s)
+			if e != nil {
+				return finishReadinessFailure(m, l, s, gate, endpoint.close, e, true)
+			}
+		}
+		if probeReady && demoOK(ctx, s.DemoPort) && gate.commitReady() {
 			endpoint.close()
 			fmt.Fprintf(out, "ready: %s\napi: https://127.0.0.1:%d\nhello: http://127.0.0.1:%d/\nkubeconfig: %s\n", s.Name, s.APIPort, s.DemoPort, l.path("kubeconfig.json"))
 			return nil
@@ -826,29 +841,75 @@ func clientEnvironment(l *location, s *State) ([]string, error) {
 	}
 	return []string{"PATH=", "KUBECTL_KUBERC=false", "HOME=" + home, "XDG_CACHE_HOME=" + filepath.Join(home, "cache"), "XDG_CONFIG_HOME=" + filepath.Join(home, "config"), "XDG_STATE_HOME=" + filepath.Join(home, "state"), "LANG=C.UTF-8", "KUBECONFIG=/dev/null"}, nil
 }
+
+// A local readiness refusal is deterministic and must not be hidden by
+// retrying API probes. Messages contain only fixed stages, not raw command,
+// credential, filesystem or server responses.
+type localReadinessFailure struct{ reason string }
+
+func (e *localReadinessFailure) Error() string { return e.reason }
+
 func runClient(ctx context.Context, l *location, s *State, args ...string) error {
-	// Bound each client attempt by its parent readiness deadline, including
-	// process startup and shutdown, not an independently reset total budget.
-	if e := ctx.Err(); e != nil {
-		return e
+	if contextExpired(ctx) {
+		return context.DeadlineExceeded
 	}
 	env, e := clientEnvironment(l, s)
 	if e != nil {
-		return e
+		return &localReadinessFailure{"private kubectl cache/state validation failed; inspect managed state or use a new cluster name"}
+	}
+	if contextExpired(ctx) {
+		return context.DeadlineExceeded
 	}
 	c := exec.CommandContext(ctx, s.Client, l.clientArgs(s, args...)...)
 	c.Env = env
 	c.Stdout = io.Discard
 	c.Stderr = io.Discard
-	return c.Run()
-}
-func apiReady(parent context.Context, l *location, s *State) bool {
-	if parent.Err() != nil || l.exportKubeconfig(s) != nil {
-		return false
+	if e = c.Start(); e != nil {
+		if contextExpired(ctx) {
+			return context.DeadlineExceeded
+		}
+		return &localReadinessFailure{"pinned kubectl could not start; verify the selected Nix profile"}
 	}
-	// Separate per-command budgets under the one readiness deadline. A
-	// slower first command cannot consume or reset the subsequent commands'
-	// budget relative to the outer operation.
+	// Nonzero API client exit and per-probe timeout remain retryable.
+	return c.Wait()
+}
+
+// K3s writes its guest kubeconfig via clientcmd.WriteToFile/os.WriteFile,
+// not atomic replacement. An owned, anchored payload can be incomplete
+// while the guest writes it. Retry only that content rejection briefly;
+// unsafe filesystem identity/modes and failed host export never retry.
+// No unvalidated bytes are written or passed to kubectl.
+func exportReadinessKubeconfig(ctx context.Context, export func() error, grace, interval time.Duration) error {
+	deadline := time.Now().Add(grace)
+	for {
+		if contextExpired(ctx) {
+			return context.DeadlineExceeded
+		}
+		e := export()
+		if !errors.Is(e, errGuestKubeconfigInvalid) || !time.Now().Before(deadline) {
+			return e
+		}
+		delay := min(interval, time.Until(deadline))
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return context.DeadlineExceeded
+		case <-timer.C:
+		}
+	}
+}
+
+func apiReady(parent context.Context, l *location, s *State) (bool, error) {
+	if contextExpired(parent) {
+		return false, nil
+	}
+	if e := exportReadinessKubeconfig(parent, func() error { return l.exportKubeconfig(s) }, 2*time.Second, 100*time.Millisecond); e != nil {
+		if contextExpired(parent) || errors.Is(e, errGuestKubeconfigPending) {
+			return false, nil
+		}
+		return false, &localReadinessFailure{"private kubeconfig validation/export failed; inspect managed state and server log"}
+	}
 	for _, args := range [][]string{
 		{"get", "--raw=/readyz"},
 		{"wait", "--for=condition=Ready", "nodes", "--all", "--timeout=2s"},
@@ -858,10 +919,17 @@ func apiReady(parent context.Context, l *location, s *State) bool {
 		err := runClient(ctx, l, s, args...)
 		cancel()
 		if err != nil {
-			return false
+			if contextExpired(parent) {
+				return false, nil
+			}
+			var refusal *localReadinessFailure
+			if errors.As(err, &refusal) {
+				return false, refusal
+			}
+			return false, nil
 		}
 	}
-	return parent.Err() == nil
+	return !contextExpired(parent), nil
 }
 func demoOK(ctx context.Context, port int) bool {
 	c := http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
