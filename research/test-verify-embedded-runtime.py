@@ -142,6 +142,47 @@ class EmbeddedTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mod.verify_extraction(self.stage, self.tree.name)
 
+    def test_initial_namespace_requires_both_full_maps_and_reserved_identity(self):
+        full = b"         0          0 4294967295\n"
+        with patch.object(mod, "read_userns_identity",
+                          return_value=(mod.INITIAL_USERNS, full, full)):
+            mod.require_initial_user_namespace()
+        scenarios = (
+            ("nested-full-map", "user:[4026539999]", full, full),
+            ("root-remap", "user:[4026539999]", b"0 1000 1\n", b"0 100 1\n"),
+            ("uid-remap", mod.INITIAL_USERNS, b"0 1000 1\n", full),
+            ("gid-remap", mod.INITIAL_USERNS, full, b"0 100 1\n"),
+            ("partial-identity", mod.INITIAL_USERNS, b"0 0 65536\n", full),
+            ("multi-range", mod.INITIAL_USERNS, full + b"1 1 1\n", full),
+            ("empty", mod.INITIAL_USERNS, b"", full),
+            ("truncated", mod.INITIAL_USERNS, full, b"0 0 4294967295"),
+            ("malformed", mod.INITIAL_USERNS, b"0 0 4294967295 x\n", full),
+            ("other-link", "mnt:[4026531837]", full, full),
+        )
+        for label, identity, uid, gid in scenarios:
+            with self.subTest(label=label), patch.object(
+                    mod, "read_userns_identity", return_value=(identity, uid, gid)):
+                with self.assertRaisesRegex(ValueError, "initial user namespace"):
+                    mod.require_initial_user_namespace()
+
+    def test_finished_namespace_failure_precedes_store_access(self):
+        for failure in (OSError("openat2 blocked"), AttributeError("unsupported libc")):
+            with self.subTest(failure=type(failure).__name__), patch.object(
+                    mod, "read_userns_identity", side_effect=failure), patch.object(
+                    Path, "resolve", side_effect=AssertionError("store inspected before namespace gate")):
+                with self.assertRaisesRegex(ValueError, "trusted initial user namespace"):
+                    mod.verify_finished("1.35.10+k3s1", Path("/nix/store/runtime"),
+                                        Path("/nix/store/cni"), Path("/nix/store/shim"),
+                                        Path("/nix/store/fake"))
+        with patch.object(mod, "read_userns_identity",
+                          return_value=("user:[4026539999]", b"0 0 4294967295\n",
+                                        b"0 0 4294967295\n")), patch.object(
+                    Path, "resolve", side_effect=AssertionError("store inspected before namespace gate")):
+            with self.assertRaisesRegex(ValueError, "initial user namespace"):
+                mod.verify_finished("1.35.10+k3s1", Path("/nix/store/runtime"),
+                                    Path("/nix/store/cni"), Path("/nix/store/shim"),
+                                    Path("/nix/store/fake"))
+
     def finished_fixture(self, stack):
         # Fake store root only inside this synthetic test. Production path
         # remains /nix/store and pins must match genuine runtime packages.
@@ -149,6 +190,13 @@ class EmbeddedTests(unittest.TestCase):
         store.mkdir()
         stack.enter_context(patch.object(mod, "STORE_ROOT", store))
         stack.enter_context(patch.object(mod, "TRUSTED_UID", os.getuid()))
+        # Synthetic fixtures exercise ownership policy independently of the
+        # running tool's real user namespace. The gate itself has separate
+        # strict positive/negative tests and disposable real namespace runs.
+        stack.enter_context(patch.object(mod, "read_userns_identity",
+                                        return_value=(mod.INITIAL_USERNS,
+                                                      b"0 0 4294967295\n",
+                                                      b"0 0 4294967295\n")))
         # Synthetic ancestor ownership/mode only: our temp directory can be
         # under a sticky /tmp and tool UID mapping differs from a daemon host.
         # Real production checks root-owned /, /nix and /nix/store.

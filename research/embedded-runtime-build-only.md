@@ -82,10 +82,24 @@ every asset entry including symlinks and provenance owned by root, and
 canonical root-owned immutable dependency directories/files. The standard
 root-owned sticky store directory mode 1775 is allowed (sticky prevents
 ordinary group members replacing root-owned children); other group/other-
-writable parents are rejected. Non-root-owned single-user stores and
-unproven UID-remapped tool namespaces (e.g. 65534) are unsupported for this
-finished-store trust scope. Ownership means actual UID 0, not "different
-from the caller." Finished verification never executes the wrapper.
+writable parents are rejected. Non-root-owned single-user stores and all non-initial user namespaces
+are unsupported for this finished-store trust scope. A caller mapped to
+namespace UID 0 could otherwise make user-owned files appear root-owned.
+Before inspecting the store, finished verification requires the actual
+current thread's initial user namespace reserved inode
+([Linux v6.12 proc_ns.h](https://github.com/torvalds/linux/blob/v6.12/include/linux/proc_ns.h),
+[init_user_ns](https://github.com/torvalds/linux/blob/v6.12/kernel/user.c))
+and exactly one full identity range in each UID/GID map
+([user_namespaces(7)](https://man7.org/linux/man-pages/man7/user_namespaces.7.html)).
+Full identity maps alone are insufficient for a nested namespace. Genuine
+procfs is checked; descriptor-relative openat2 refuses symlink/mount
+substitutions and requires the kernel's current-thread and user-namespace
+links. Unsupported kernel/architecture or ambiguous identity fails closed;
+there is no override. Run this verifier before entering RootlessKit, as
+either an ordinary initial-namespace user or initial-namespace root.
+This is not proof against a malicious host administrator or hostile
+idmapped store/mount configuration, and the trusted daemon-store
+assumption still applies. Finished verification never executes the wrapper.
 It re-verifies the pinned upstream outer,
 CNI and shim binaries, exact manifest, entire asset inventory, immutable modes,
 sizes, bytes and link targets. The fresh build path never enables that exception.

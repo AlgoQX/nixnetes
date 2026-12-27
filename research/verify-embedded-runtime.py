@@ -8,6 +8,8 @@ until its independent inventory has been reviewed.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
+import ctypes
 import hashlib
 import json
 import os
@@ -17,9 +19,21 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 
 STORE_ROOT = Path("/nix/store")
 TRUSTED_UID = 0
+
+# Linux reserves this namespace inode for the initial user namespace
+# (PROC_USER_INIT_INO, subsequently USER_NS_INIT_INO in the UAPI).
+INITIAL_USERNS = "user:[4026531837]"
+FULL_ID_MAP = re.compile(rb"[ 	]*0[ 	]+0[ 	]+4294967295[ 	]*\n")
+PROC_SUPER_MAGIC = 0x9FA0
+# x86_64 Linux only, matching the research flake's supported system.
+SYS_OPENAT2 = 437
+RESOLVE_NO_XDEV = 0x01
+RESOLVE_NO_SYMLINKS = 0x04  # also implies NO_MAGICLINKS
+RESOLVE_BENEATH = 0x08
 
 CNI_ALIASES = ("bandwidth", "bridge", "firewall", "flannel", "host-local", "loopback", "portmap")
 K3S_ALIASES = ("containerd", "crictl", "ctr", "k3s-agent", "k3s-certificate", "k3s-completion",
@@ -228,7 +242,82 @@ def require_root_dir(path: Path, *, exact: int | None = None, store_parent: bool
         fail("finished store parent is group/other-writable")
 
 
+class OpenHow(ctypes.Structure):
+    _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64),
+                ("resolve", ctypes.c_uint64)]
+
+
+def proc_openat2(libc, directory: int, name: str, flags: int) -> int:
+    how = OpenHow(flags | os.O_CLOEXEC, 0,
+                  RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH)
+    fd = libc.syscall(ctypes.c_long(SYS_OPENAT2), ctypes.c_int(directory),
+                      ctypes.c_char_p(name.encode("ascii")), ctypes.byref(how),
+                      ctypes.c_size_t(ctypes.sizeof(how)))
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), "cannot resolve trusted procfs entry")
+    return int(fd)
+
+
+def read_userns_identity() -> tuple[str, bytes, bytes]:
+    # A full UID/GID map does not prove this is the initial namespace.
+    # Read the kernel's actual current thread, not PID 1 or a caller-
+    # supplied namespace path. Refuse fake procfs and bind-mounted
+    # substitutes for the maps or namespace link. No compatibility fallback
+    # to ordinary path resolution if openat2 is missing or restricted.
+    if os.uname().sysname != "Linux" or os.uname().machine != "x86_64":
+        fail("finished verification requires x86_64 Linux procfs")
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    libc.fstatfs.argtypes = [ctypes.c_int, ctypes.c_void_p]
+    libc.fstatfs.restype = ctypes.c_int
+    with ExitStack() as stack:
+        def own(fd: int) -> int:
+            stack.callback(os.close, fd)
+            return fd
+
+        proc = own(os.open("/proc", os.O_PATH | os.O_DIRECTORY |
+                           os.O_NOFOLLOW | os.O_CLOEXEC))
+        # fstatfs's first native long is f_type on x86_64. Allocate a
+        # sufficiently large aligned buffer for the entire struct.
+        fsinfo = (ctypes.c_long * 32)()
+        if libc.fstatfs(proc, ctypes.byref(fsinfo)) != 0 or fsinfo[0] != PROC_SUPER_MAGIC:
+            fail("finished verification requires actual procfs")
+
+        task_name = f"{os.getpid()}/task/{threading.get_native_id()}"
+        link = own(proc_openat2(libc, proc, "thread-self", os.O_PATH | os.O_NOFOLLOW))
+        if not stat.S_ISLNK(os.fstat(link).st_mode) or os.readlink("", dir_fd=link) != task_name:
+            fail("finished verification requires current procfs task identity")
+        task = own(proc_openat2(libc, proc, task_name, os.O_PATH | os.O_DIRECTORY))
+        ns = own(proc_openat2(libc, task, "ns/user", os.O_PATH | os.O_NOFOLLOW))
+        if not stat.S_ISLNK(os.fstat(ns).st_mode):
+            fail("finished verification requires kernel user namespace link")
+        identity = os.readlink("", dir_fd=ns)
+
+        def read_map(name: str) -> bytes:
+            fd = proc_openat2(libc, task, name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    fail("finished verification requires kernel identity maps")
+                data = stream.read(257)
+                if len(data) > 256:
+                    fail("finished verification identity map exceeds bound")
+                return data
+
+        return identity, read_map("uid_map"), read_map("gid_map")
+
+
+def require_initial_user_namespace() -> None:
+    try:
+        identity, uid_map, gid_map = read_userns_identity()
+    except (OSError, AttributeError) as exc:
+        raise ValueError("cannot establish trusted initial user namespace") from exc
+    if (identity != INITIAL_USERNS or FULL_ID_MAP.fullmatch(uid_map) is None
+            or FULL_ID_MAP.fullmatch(gid_map) is None):
+        fail("finished verification requires actual initial user namespace and full UID/GID maps")
+
+
 def require_daemon_store() -> None:
+    require_initial_user_namespace()
     if STORE_ROOT.resolve(strict=True) != STORE_ROOT:
         fail("finished store root must be canonical")
     for parent in reversed(STORE_ROOT.parents):
