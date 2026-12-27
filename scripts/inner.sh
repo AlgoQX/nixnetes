@@ -61,6 +61,71 @@ active_mount(){
       [[ ",$options," = *",$opt,"* ]] || fail "new runtime mount missing $opt"
     done
   fi
+  active_mount_id="$mid"
+}
+# mountinfo includes mounts hidden by later overmounts. Resolve visibility
+# using IDs, not textual path prefixes. Never unmount a hidden branch.
+valid_mountinfo_path(){
+  local path="$1" rest
+  [[ "$path" = /* && "$path" != *//* && "$path" != */./* && "$path" != */../* && "$path" != */. && "$path" != */.. ]] || return 1
+  [[ "$path" = / || "$path" != */ ]] || return 1
+  # Kernel mountinfo escapes these four characters, none a slash or dot.
+  rest="${path//\\040/}"
+  rest="${rest//\\011/}"
+  rest="${rest//\\012/}"
+  rest="${rest//\\134/}"
+  [[ "$rest" != *\\* ]]
+}
+runtime_no_child_mounts(){
+  local runtime="$1" active="$2" table="$3" line id parent point root attachment sep i cur steps external_roots=0
+  local -a fields
+  local -A parents=() points=() roots=() attachments=()
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    read -r -a fields <<< "$line"
+    (( ${#fields[@]} >= 10 )) || fail 'malformed runtime mountinfo row'
+    id=${fields[0]}; parent=${fields[1]}; root=${fields[3]}; point=${fields[4]}
+    [[ "$id" =~ ^[1-9][0-9]*$ && "$parent" =~ ^[1-9][0-9]*$ && ! -v "parents[$id]" && "${fields[2]}" =~ ^[0-9]+:[0-9]+$ ]] || fail 'invalid runtime mountinfo identity'
+    valid_mountinfo_path "$point" || fail 'invalid runtime mountinfo target'
+    sep=-1
+    for ((i=6;i<${#fields[@]};i++)); do
+      if [[ "${fields[i]}" = - ]]; then sep=$i; break; fi
+    done
+    (( sep >= 6 && ${#fields[@]} == sep+4 )) || fail 'malformed runtime mountinfo separator'
+    # nsfs binds have a namespace descriptor as their root, not a path.
+    if ! valid_mountinfo_path "$root"; then
+      [[ "${fields[sep+1]}" = nsfs && "$root" =~ ^(net|mnt|uts|ipc|pid|user|cgroup|time):\[[0-9]+\]$ ]] || fail 'invalid runtime mountinfo root'
+    fi
+    attachment="$parent:$point"
+    [[ -z "${attachments[$attachment]+x}" ]] || fail 'ambiguous runtime mountinfo attachment'
+    attachments[$attachment]=1
+    parents[$id]=$parent; points[$id]=$point; roots[$id]=$root
+  done < "$table" || fail 'unable to read runtime mountinfo'
+  [[ "$active" =~ ^[1-9][0-9]*$ && -v "parents[$active]" ]] || fail 'active runtime mount missing from mountinfo'
+  [[ "${points[$active]}" = "$runtime" && "${roots[$active]}" = / ]] || fail 'active runtime mountinfo root/target mismatch'
+  for id in "${!parents[@]}"; do
+    parent=${parents[$id]}
+    if [[ "$id" = "$parent" || ! -v "parents[$parent]" ]]; then
+      [[ "${points[$id]}" = / ]] || fail 'missing runtime mountinfo parent'
+      ((external_roots+=1))
+    else
+      point=${points[$parent]}
+      [[ "$point" = / || "${points[$id]}" = "$point" || "${points[$id]}" = "$point/"* ]] || fail 'inconsistent runtime mountinfo path ancestry'
+    fi
+  done
+  (( external_roots == 1 )) || fail 'ambiguous runtime mountinfo root'
+  for id in "${!parents[@]}"; do
+    cur=$id; steps=0
+    while [[ -v "parents[$cur]" ]]; do
+      ((steps+=1))
+      (( steps <= ${#parents[@]} )) || fail 'cyclic runtime mountinfo graph'
+      if [[ "$cur" = "$active" && "$id" != "$active" ]]; then
+        fail 'unexpected mount on active runtime subtree'
+      fi
+      parent=${parents[$cur]}
+      [[ "$parent" != "$cur" ]] || break
+      cur=$parent
+    done
+  done
 }
 # The supervisor must see the same runtime mount; a mount-only nested
 # namespace would leave its older /proc/1/root/run reachable.
@@ -116,6 +181,7 @@ fresh_runtime(){
   # here. Never recreate the copy-up links to the old /run.
   mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs /run
   active_mount /run /run tmpfs fresh
+  runtime_no_child_mounts /run "$active_mount_id" /proc/self/mountinfo
   new_runtime="$(stat -Lc '%d:%i' -- /run)" || fail 'new runtime identity unreadable'
   [[ "$new_runtime" =~ ^[0-9]+:[0-9]+$ && "$new_runtime" != "$old_runtime" ]] || fail 'runtime mount not replaced'
   entries="$(ls -A -- /run)" || fail 'new runtime mount unreadable'
@@ -129,11 +195,16 @@ fresh_runtime(){
 private_child_preflight(){
   local target="$1" parent="${1%/*}" mounts mount_target entries
   private_parent "$parent"
-  mounts="$(findmnt -rn -o TARGET)" || fail "unable to inspect mounts for $target"
-  [[ -n "$mounts" ]] || fail "empty mount table for $target"
-  while IFS= read -r mount_target; do
-    case "$mount_target" in "$target"|"$target"/*) fail "unexpected child mount $mount_target";; esac
-  done <<< "$mounts"
+  if [[ "$parent" = /run ]]; then
+    active_mount /run /run tmpfs
+    runtime_no_child_mounts /run "$active_mount_id" /proc/self/mountinfo
+  else
+    mounts="$(findmnt -rn -o TARGET)" || fail "unable to inspect mounts for $target"
+    [[ -n "$mounts" ]] || fail "empty mount table for $target"
+    while IFS= read -r mount_target; do
+      case "$mount_target" in "$target"|"$target"/*) fail "unexpected child mount $mount_target";; esac
+    done <<< "$mounts"
+  fi
   if [[ -L "$target" ]]; then
     return
   fi

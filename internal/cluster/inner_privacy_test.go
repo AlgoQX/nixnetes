@@ -29,7 +29,7 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 	if err != nil {
 		t.Skip("stat unavailable")
 	}
-	for _, mode := range []string{"symlink", "dangling", "absent", "empty", "file", "nonempty", "mounted", "nested-mount", "bad-parent", "mixed-mount", "unowned", "home-nonempty", "home-dangling", "bad-proc", "bad-supervisor", "bad-var-run", "bad-supervisor-root", "ambiguous-mount", "reuse-runtime", "fresh-alias-mismatch", "fresh-options", "resolver-mismatch", "resolver-absolute", "resolver-relative-run", "resolver-dangling", "resolver-absent", "resolver-real-file", "resolver-directory", "resolver-mounted", "resolver-submount"} {
+	for _, mode := range []string{"symlink", "dangling", "absent", "empty", "file", "nonempty", "mounted", "nested-mount", "bad-parent", "mixed-mount", "unowned", "home-nonempty", "home-dangling", "bad-proc", "bad-supervisor", "bad-var-run", "bad-supervisor-root", "ambiguous-mount", "reuse-runtime", "fresh-alias-mismatch", "fresh-options", "resolver-mismatch", "resolver-absolute", "resolver-relative-run", "resolver-dangling", "resolver-absent", "resolver-real-file", "resolver-directory", "resolver-mounted", "resolver-submount", "runtime-hidden", "runtime-visible", "runtime-visible-fresh", "runtime-stacked-fresh", "runtime-escaped-hidden", "runtime-escaped-visible", "runtime-bad-escape", "runtime-cycle", "runtime-missing-parent", "runtime-duplicate", "runtime-missing-active", "runtime-root-mismatch", "runtime-self-root", "runtime-bad-separator", "runtime-inconsistent-path", "runtime-self-cycle", "runtime-nsfs-root", "runtime-nsfs-invalid", "runtime-non-nsfs-root", "runtime-ambiguous-attachment"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			root, err := filepath.EvalSymlinks(root)
@@ -172,7 +172,7 @@ case "$3" in
 PROPAGATION) echo private;;
 TARGET)
  printf '%s\n' / "$SAFE/etc" "$SAFE/run" "$SAFE/var/lib" "$SAFE/var/log"
- case "$MOCK_MODE" in mounted) printf '%s\n' "$LEAF";; nested-mount) printf '%s\n' "$LEAF/k3s";; resolver-mounted) printf '%s\n' "$SAFE/etc/resolv.conf";; resolver-submount) printf '%s\n' "$SAFE/etc/resolv.conf/foreign";; esac
+ case "$MOCK_MODE" in mounted) printf '%s\n' "$LEAF";; nested-mount) printf '%s\n' "$LEAF/k3s";; resolver-mounted) printf '%s\n' "$SAFE/etc/resolv.conf";; resolver-submount) printf '%s\n' "$SAFE/etc/resolv.conf/foreign";; runtime-hidden|runtime-escaped-hidden|runtime-visible) printf '%s\n' "$SAFE/run/user/1000";; esac
  ;;
 TARGET,FSTYPE,PROPAGATION,ID,OPTIONS)
  mid="$5"
@@ -187,6 +187,50 @@ TARGET,FSTYPE,PROPAGATION,ID,OPTIONS)
  fi
  printf '%s %s %s %s %s\n' "$arg" "$fs" "$prop" "$mid" "$opts"
  if [[ "$arg" = "$SAFE/run" && "$MOCK_MODE" = ambiguous-mount ]]; then printf '%s %s %s %s %s\n' "$arg" "$fs" "$prop" "$mid" "$opts"; fi
+ if [[ "$arg" = "$SAFE/run" ]]; then
+  r=$((mid+1)); old=$((mid+2)); hidden=$((mid+3)); nested=$((mid+4)); absent=$((mid+5))
+  {
+   root_parent=$absent
+   [[ "$MOCK_MODE" != runtime-self-root ]] || root_parent=$r
+   printf '%s %s 0:1 / / rw - tmpfs tmpfs rw\n' "$r" "$root_parent"
+   printf '%s %s 0:2 / %s rw - tmpfs tmpfs rw\n' "$old" "$r" "$SAFE/run"
+   active_root=/
+   [[ "$MOCK_MODE" != runtime-root-mismatch ]] || active_root=/other
+   if [[ "$MOCK_MODE" != runtime-missing-active ]]; then
+    printf '%s %s 0:3 %s %s rw - tmpfs tmpfs rw\n' "$mid" "$old" "$active_root" "$SAFE/run"
+   fi
+   case "$MOCK_MODE" in
+    runtime-hidden|runtime-escaped-hidden)
+     leaf="$SAFE/run/user/1000"
+     [[ "$MOCK_MODE" != runtime-escaped-hidden ]] || leaf="$SAFE/run/old\\040name"
+     printf '%s %s 0:4 / %s rw - tmpfs tmpfs rw\n' "$hidden" "$old" "$leaf"
+     printf '%s %s 0:5 / %s/nested rw - tmpfs tmpfs rw\n' "$nested" "$hidden" "$leaf";;
+    runtime-visible|runtime-escaped-visible)
+     leaf="$SAFE/run/user/1000"
+     [[ "$MOCK_MODE" != runtime-escaped-visible ]] || leaf="$SAFE/run/visible\\040name"
+     printf '%s %s 0:4 / %s rw - tmpfs tmpfs rw\n' "$hidden" "$mid" "$leaf";;
+    runtime-visible-fresh|runtime-stacked-fresh)
+     if [[ -d "$SAFE/run-old" ]]; then
+      leaf="$SAFE/run/user"
+      [[ "$MOCK_MODE" != runtime-stacked-fresh ]] || leaf="$SAFE/run"
+      printf '%s %s 0:4 / %s rw - tmpfs tmpfs rw\n' "$hidden" "$mid" "$leaf"
+     fi;;
+    runtime-bad-escape) printf '%s %s 0:4 / %s/bad\\123path rw - tmpfs tmpfs rw\n' "$hidden" "$old" "$SAFE/run";;
+    runtime-cycle)
+     printf '%s %s 0:4 / %s/old rw - tmpfs tmpfs rw\n' "$hidden" "$nested" "$SAFE/run"
+     printf '%s %s 0:5 / %s/old rw - tmpfs tmpfs rw\n' "$nested" "$hidden" "$SAFE/run";;
+    runtime-missing-parent) printf '%s %s 0:4 / %s/old rw - tmpfs tmpfs rw\n' "$hidden" "$absent" "$SAFE/run";;
+    runtime-bad-separator) printf '%s %s 0:4 / %s/old rw tmpfs tmpfs rw\n' "$hidden" "$old" "$SAFE/run";;
+    runtime-inconsistent-path) printf '%s %s 0:4 / %s/elsewhere rw - tmpfs tmpfs rw\n' "$hidden" "$old" "$SAFE/etc";;
+    runtime-self-cycle) printf '%s %s 0:4 / %s/old rw - tmpfs tmpfs rw\n' "$hidden" "$hidden" "$SAFE/run";;
+    runtime-nsfs-root) printf '%s %s 0:4 net:[1234] %s/ns rw - nsfs nsfs rw\n' "$hidden" "$old" "$SAFE/run";;
+    runtime-nsfs-invalid) printf '%s %s 0:4 unknown:[1234] %s/ns rw - nsfs nsfs rw\n' "$hidden" "$old" "$SAFE/run";;
+    runtime-non-nsfs-root) printf '%s %s 0:4 net:[1234] %s/ns rw - tmpfs tmpfs rw\n' "$hidden" "$old" "$SAFE/run";;
+    runtime-ambiguous-attachment) printf '%s %s 0:4 / %s rw - tmpfs tmpfs rw\n' "$hidden" "$old" "$SAFE/run";;
+    runtime-duplicate) printf '%s %s 0:4 / %s/old rw - tmpfs tmpfs rw\n' "$mid" "$old" "$SAFE/run";;
+   esac
+  } > "$MOUNTINFO"
+ fi
  ;;
 TARGET,FSTYPE,PROPAGATION)
  for parent in "$SAFE/etc" "$SAFE/run" "$SAFE/var/lib" "$SAFE/var/log"; do
@@ -235,13 +279,14 @@ printf 'server invoked\n' > "$EXECUTED"`)
 				"/var/run", safe+"/var/run", "/var/lib", safe+"/var/lib", "/var/log", safe+"/var/log",
 				"/etc", safe+"/etc", "/run", safe+"/run", "/dev/kmsg", safe+"/dev/kmsg",
 				"/proc/sys/net/ipv4/ip_forward", safe+"/proc/sys/net/ipv4/ip_forward",
+				"/proc/self/mountinfo", filepath.Join(root, "mountinfo"),
 			).Replace(script)
 			testScript := filepath.Join(root, "inner.sh")
 			put(testScript, script, 0700)
 			cmd := exec.Command(bash, testScript, data, "nn-0123456789ab", "net:[1]", "mnt:[2]", "user:[3]", "pid:[4]", "2048", "128", "10")
-			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "REAL_READLINK="+readlink, "REAL_STAT="+realStat, "MOCK_MODE="+mode, "LEAF="+leaf, "SAFE="+safe, "DATA="+data, "MUTATION="+mutation, "EXECUTED="+executed, "NIXNETES_K3S="+filepath.Join(bin, "k3s"), "HOME="+foreignHome, "XDG_RUNTIME_DIR="+foreignHome, "XDG_CONFIG_HOME="+foreignHome, "XDG_CACHE_HOME="+foreignHome, "XDG_STATE_HOME="+foreignHome, "XDG_DATA_HOME="+foreignHome, "XDG_CONFIG_DIRS="+foreignHome, "XDG_DATA_DIRS="+foreignHome, "LISTEN_FDS=2", "NOTIFY_SOCKET="+foreignHome, "SSH_AUTH_SOCK="+foreignHome)
+			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "REAL_READLINK="+readlink, "REAL_STAT="+realStat, "MOCK_MODE="+mode, "LEAF="+leaf, "SAFE="+safe, "DATA="+data, "MUTATION="+mutation, "MOUNTINFO="+filepath.Join(root, "mountinfo"), "EXECUTED="+executed, "NIXNETES_K3S="+filepath.Join(bin, "k3s"), "HOME="+foreignHome, "XDG_RUNTIME_DIR="+foreignHome, "XDG_CONFIG_HOME="+foreignHome, "XDG_CACHE_HOME="+foreignHome, "XDG_STATE_HOME="+foreignHome, "XDG_DATA_HOME="+foreignHome, "XDG_CONFIG_DIRS="+foreignHome, "XDG_DATA_DIRS="+foreignHome, "LISTEN_FDS=2", "NOTIFY_SOCKET="+foreignHome, "SSH_AUTH_SOCK="+foreignHome)
 			out, err := cmd.CombinedOutput()
-			success := mode == "symlink" || mode == "dangling" || mode == "absent" || mode == "empty" || mode == "home-dangling" || mode == "resolver-absolute" || mode == "resolver-relative-run" || mode == "resolver-dangling" || mode == "resolver-absent"
+			success := mode == "symlink" || mode == "dangling" || mode == "absent" || mode == "empty" || mode == "home-dangling" || mode == "resolver-absolute" || mode == "resolver-relative-run" || mode == "resolver-dangling" || mode == "resolver-absent" || mode == "runtime-hidden" || mode == "runtime-escaped-hidden" || mode == "runtime-self-root" || mode == "runtime-nsfs-root"
 			if success {
 				if err != nil {
 					t.Fatalf("private replacement failed: %v %s", err, out)
@@ -259,7 +304,7 @@ printf 'server invoked\n' > "$EXECUTED"`)
 				if err == nil || !strings.Contains(string(out), "nixnetes inner:") {
 					t.Fatalf("unexpected guard result: %v %s", err, out)
 				}
-				postMutation := mode == "reuse-runtime" || mode == "fresh-alias-mismatch" || mode == "fresh-options" || mode == "resolver-mismatch"
+				postMutation := mode == "reuse-runtime" || mode == "fresh-alias-mismatch" || mode == "fresh-options" || mode == "resolver-mismatch" || mode == "runtime-visible-fresh" || mode == "runtime-stacked-fresh"
 				paths := []string{executed}
 				if !postMutation {
 					paths = append(paths, mutation)
