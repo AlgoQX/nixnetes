@@ -496,7 +496,7 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, o.timeout)
 		defer cancel()
-	} else if cmd == "up" || cmd == "doctor" || cmd == "kubectl" {
+	} else if cmd == "up" || cmd == "doctor" || cmd == "kubectl" || cmd == "status" {
 		var stop context.CancelFunc
 		ctx, stop = startupInterruptContext()
 		defer stop()
@@ -612,36 +612,23 @@ func Run(args []string, out, errout io.Writer) (result error) {
 			fmt.Fprintf(out, "%s: stopped (%s)\n", s.Name, s.Runtime)
 			return nil
 		}
-		apiLoop, e := loopbackState(s.APIPort)
-		if e != nil {
-			return e
+		statusCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		stage, probeErr := inspectRunningStatus(statusCtx, s.APIPort, s.DemoPort, loopbackState,
+			func(ctx context.Context, stage func(statusStage)) (bool, error) {
+				return apiReadyWithStage(ctx, l, s, nil, stage)
+			},
+			demoOK, func(ctx context.Context) error {
+				_, err := m.confirmReadyGeneration(ctx, s)
+				return err
+			}, 250*time.Millisecond)
+		if probeErr != nil {
+			return fmt.Errorf("%s: running; readiness probe refused (%s): %w", s.Name, stage, probeErr)
 		}
-		demoLoop, e := loopbackState(s.DemoPort)
-		if e != nil {
-			return e
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-		ready := false
-		if apiLoop && demoLoop {
-			probeReady, probeErr := apiReady(ctx, l, s)
-			if probeErr != nil {
-				cancel()
-				return fmt.Errorf("%s: running; readiness probe refused: %w", s.Name, probeErr)
-			}
-			ready = probeReady && demoOK(ctx, s.DemoPort)
-		}
-		if ready {
-			_, e := m.confirmReadyGeneration(ctx, s)
-			if e != nil {
-				cancel()
-				return fmt.Errorf("%s: running; final readiness verification refused: %w", s.Name, e)
-			}
-		}
-		cancel()
-		if ready {
+		if stage == statusReady {
 			return reportReadyStatus(l, s, out)
 		}
-		return fmt.Errorf("%s: running but not ready; see %s", s.Name, l.path("server.log"))
+		return fmt.Errorf("%s: running; %s; see %s", s.Name, stage, l.path("server.log"))
 	}
 	if !u.running() {
 		return errors.New("cluster stopped")
@@ -1367,6 +1354,14 @@ func apiReady(parent context.Context, l *location, s *State) (bool, error) {
 	return apiReadyWithTiming(parent, l, s, nil)
 }
 func apiReadyWithTiming(parent context.Context, l *location, s *State, timing *phaseTiming) (bool, error) {
+	return apiReadyWithStage(parent, l, s, timing, nil)
+}
+
+func apiReadyWithStage(parent context.Context, l *location, s *State, timing *phaseTiming, stage func(statusStage)) (bool, error) {
+	if stage == nil {
+		stage = func(statusStage) {}
+	}
+	stage(statusKubeconfig)
 	if contextExpired(parent) {
 		return false, nil
 	}
@@ -1381,6 +1376,7 @@ func apiReadyWithTiming(parent context.Context, l *location, s *State, timing *p
 		{"wait", "--for=condition=Ready", "nodes", "--all", "--timeout=2s"},
 		{"rollout", "status", "deployment/nixnetes-hello", "-n", "nixnetes-demo", "--timeout=2s"},
 	} {
+		stage([3]statusStage{statusAPI, statusNodes, statusRollout}[i])
 		ctx, cancel := context.WithTimeout(parent, 8*time.Second)
 		err := runClient(ctx, l, s, args...)
 		cancel()
@@ -1398,6 +1394,7 @@ func apiReadyWithTiming(parent context.Context, l *location, s *State, timing *p
 		timing.mark([3]phaseMarker{markerAPIReady, markerNodeReady, markerRolloutReady}[i])
 	}
 	if s.Persistent {
+		stage(statusPersistent)
 		return persistentReady(parent, l, s)
 	}
 	return !contextExpired(parent), nil
