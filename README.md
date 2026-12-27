@@ -135,6 +135,20 @@ process test, not an independently tested actual namespace purge.
 
 ### Concurrent startup control (experimental)
 
+The exact pinned kubectl receives only the root flock descriptor as an
+extra inherited fd, so the open-file-description lock remains held even
+if the parent CLI dies while the direct client is still alive. Parent
+cleanup closes its own reference rather than explicitly unlocking the
+shared description. Real systemd/K3s launch and purge helpers do not
+inherit it. A busy down never force-clears a writer lock; retry once the
+client exits. Arbitrary executable descendants or external same-UID
+cache writers remain outside this claim. An inherited lock can stay busy
+until an orphaned interactive client actually exits; do not remove the
+lock file or assume a time-based stale owner. Current tests exercise the
+real pinned kubectl 1.36.3 with a synthetic TLS API, normal completion,
+abrupt owned CLI-parent death and failed child start. Real K3s and
+long-lived interactive commands remain separate acceptance cases.
+
 All normal CLI operations under the same canonical state root, including
 `kubectl` and active readiness probes, hold the exclusive lifecycle lock until
 the client process returns. A second `kubectl` fails busy rather than racing

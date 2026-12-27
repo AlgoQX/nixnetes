@@ -133,7 +133,11 @@ func openLocationMaybeAbsent(root, name string, create, allowAbsent bool) (*loca
 	}
 	return l, nil
 }
-func (l *location) close()               { syscall.Flock(int(l.lock.Fd()), syscall.LOCK_UN); l.lock.Close() }
+
+// Closing only this reference preserves the flock while an inherited
+// pinned client descriptor is alive. Explicit LOCK_UN would unlock the
+// shared open file description even if a writer still holds it.
+func (l *location) close()               { l.lock.Close() }
 func (l *location) path(s string) string { return filepath.Join(l.dir, s) }
 
 func secureRead(path string, max int64) ([]byte, error) {
