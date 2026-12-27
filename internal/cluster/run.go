@@ -541,6 +541,9 @@ func recordLaunched(m manager, l *location, s *State) error {
 		}
 		return fmt.Errorf("post-launch failure, exact owned unit stopped; private state retained: %w", cause)
 	}
+	if !validToken.MatchString(s.ServerInvocation) {
+		return recoverFailure(errors.New("launch invocation not recorded"))
+	}
 	owned, e := m.show(s.serverUnit())
 	if e != nil {
 		return recoverFailure(e)
