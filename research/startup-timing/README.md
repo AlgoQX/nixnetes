@@ -56,6 +56,15 @@ loopback listeners. Do not derive internal timings by subtracting
 unrelated milestones. External process monotonic wall time is the
 authoritative total, including CLI/wrapper/telemetry overhead. Measure
 Nix acquisition separately and document page-cache conditions.
+Ordinary stderr shares the stream: retain the external CLI exit status
+independently, normalize only valid marker-envelope JSON lines for each
+invocation (do not feed arbitrary stderr or raw logs to the strict parser),
+and merge any separately redacted kernel/K3s evidence only after verifying
+a common monotonic origin and chronological ordering. Keep actual command
+wall time separately. A successful measured trial requires exactly one
+`up_success`, no `up_failure`, real CLI exit 0 and full independent
+readiness/Hello and acceptance checks. A marker alone cannot certify
+success or infer omitted phases.
 
 ## Candidate A: smaller immutable offline image archive
 
