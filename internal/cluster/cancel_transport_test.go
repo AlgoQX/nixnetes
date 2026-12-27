@@ -4,9 +4,11 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -132,6 +134,62 @@ func TestWrongClientAndMalformedFrames(t *testing.T) {
 		conn.Close()
 		if len(r) != 0 || gate.result() != waiting {
 			t.Fatal("malformed authenticated frame accepted")
+		}
+	}
+}
+
+func TestCancelEndpointClosesStalledHandlers(t *testing.T) {
+	g := sampleGeneration()
+	gate, _ := newReadinessGate(context.Background(), 5*time.Second)
+	defer gate.cancel()
+	c, e := startCancelEndpoint(g, gate, peerUID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	address, _ := g.address()
+	conns := []*net.UnixConn{}
+	for i := 0; i < 4; i++ {
+		conn, e := net.DialUnix("unix", nil, &net.UnixAddr{Name: address, Net: "unix"})
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer conn.Close()
+		conns = append(conns, conn)
+	}
+	// No frame sent: active handlers stall. Observe their bounded set
+	// before closing, and confirm closure interrupts them immediately.
+	until := time.Now().Add(time.Second)
+	for {
+		c.activeMu.Lock()
+		n := len(c.active)
+		c.activeMu.Unlock()
+		if n > 2 {
+			t.Fatal("handler ceiling exceeded")
+		}
+		if n == 2 {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("handlers not observed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	start := time.Now()
+	c.close()
+	if time.Since(start) > 300*time.Millisecond {
+		t.Fatal("close waited for stalled read deadline")
+	}
+	c.activeMu.Lock()
+	n := len(c.active)
+	c.activeMu.Unlock()
+	if n != 0 {
+		t.Fatal("active connections remain after join")
+	}
+	for _, conn := range conns {
+		conn.SetReadDeadline(time.Now().Add(time.Second))
+		b, e := io.ReadAll(conn)
+		if len(b) != 0 || (e != nil && !errors.Is(e, syscall.ECONNRESET)) {
+			t.Fatal("unexpected response or connection retained", e)
 		}
 	}
 }

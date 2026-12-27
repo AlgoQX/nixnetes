@@ -93,6 +93,8 @@ type cancelEndpoint struct {
 	acceptDone chan struct{}
 	handlers   sync.WaitGroup
 	closeOnce  sync.Once
+	activeMu   sync.Mutex
+	active     map[*net.UnixConn]struct{}
 }
 
 func startCancelEndpoint(g generation, gate *readinessGate, peer peerUIDFunc) (*cancelEndpoint, error) {
@@ -108,7 +110,7 @@ func startCancelEndpoint(g generation, gate *readinessGate, peer peerUIDFunc) (*
 	if e != nil {
 		return nil, e
 	}
-	c := &cancelEndpoint{ln: ln, gate: gate, frame: frame, uid: uint32(os.Geteuid()), peer: peer, acceptDone: make(chan struct{})}
+	c := &cancelEndpoint{ln: ln, gate: gate, frame: frame, uid: uint32(os.Geteuid()), peer: peer, acceptDone: make(chan struct{}), active: make(map[*net.UnixConn]struct{})}
 	go c.accept()
 	return c, nil
 }
@@ -122,11 +124,14 @@ func (c *cancelEndpoint) accept() {
 		}
 		select {
 		case slots <- struct{}{}:
+			c.activeMu.Lock()
+			c.active[conn] = struct{}{}
+			c.activeMu.Unlock()
 			c.handlers.Add(1)
 			go func() {
 				defer c.handlers.Done()
 				defer func() { <-slots }()
-				defer conn.Close()
+				defer func() { conn.Close(); c.activeMu.Lock(); delete(c.active, conn); c.activeMu.Unlock() }()
 				c.handle(conn)
 			}()
 		default:
@@ -157,8 +162,14 @@ func (c *cancelEndpoint) close() {
 	c.closeOnce.Do(func() {
 		_ = c.ln.Close()
 		<-c.acceptDone
-		// No accept-side Add after this point. Every accepted connection
-		// has a <=500 ms absolute deadline and closes in its handler.
+		// No accept-side Add after this point. Explicit closure interrupts
+		// all reads/writes; lost ACK is uncertain and the requester must
+		// still wait for the normal lock.
+		c.activeMu.Lock()
+		for conn := range c.active {
+			_ = conn.Close()
+		}
+		c.activeMu.Unlock()
 		c.handlers.Wait()
 	})
 }

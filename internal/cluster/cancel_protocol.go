@@ -34,15 +34,21 @@ type readinessGate struct {
 	state  readinessState
 	ctx    context.Context
 	cancel context.CancelFunc
+	now    func() time.Time
 }
 
 func newReadinessGate(parent context.Context, timeout time.Duration) (*readinessGate, context.Context) {
 	ctx, cancel := context.WithTimeout(parent, timeout)
-	return &readinessGate{ctx: ctx, cancel: cancel}, ctx
+	return &readinessGate{ctx: ctx, cancel: cancel, now: time.Now}, ctx
 }
 func (g *readinessGate) expireLocked() {
-	if g.state == waiting && g.ctx.Err() != nil {
+	if g.state != waiting {
+		return
+	}
+	deadline, ok := g.ctx.Deadline()
+	if g.ctx.Err() != nil || (ok && !g.now().Before(deadline)) {
 		g.state = timedOut
+		g.cancel()
 	}
 }
 func (g *readinessGate) requestCancel() byte {

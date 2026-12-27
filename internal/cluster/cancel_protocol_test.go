@@ -81,3 +81,16 @@ func TestGenerationLatch(t *testing.T) {
 		t.Fatal("bad wire protocol")
 	}
 }
+
+func TestMonotonicDeadlineBeforeTimerDelivery(t *testing.T) {
+	g, ctx := newReadinessGate(context.Background(), time.Hour)
+	defer g.cancel()
+	d, _ := ctx.Deadline()
+	g.now = func() time.Time { return d }
+	if ctx.Err() != nil {
+		t.Fatal("test needs timer still pending")
+	}
+	if g.commitReady() || g.requestCancel() != ackTimedOut {
+		t.Fatal("deadline bypassed by delayed timer")
+	}
+}
