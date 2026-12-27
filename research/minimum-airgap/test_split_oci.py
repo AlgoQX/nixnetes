@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from split_oci import (
-    Archive, BASE_KIT, CONFIG_TYPES, EXPECTED, IMAGE_NAME, INDEX_TYPES,
+    Archive, BASE_KIT, CONFIG_TYPES, DISTRIBUTION_SOURCE, EXPECTED, IMAGE_NAME, INDEX_TYPES,
     MANIFEST_TYPES, OCI_INDEX, REF_NAME, SOURCE_HASH, build_kit, encode, copy_bounded, decode, scan_ustar,
 )
 
@@ -57,7 +57,12 @@ def fixture(mode="valid"):
             if mode=="nested-subject":index_doc["subject"]=None
             if mode=="nested-unknown":index_doc["extra"]=False
             root=blob(index_doc,OCI_INDEX)
-        root["annotations"]={IMAGE_NAME:name,REF_NAME:name.rsplit(":",1)[1]}
+        root["annotations"]={IMAGE_NAME:name,REF_NAME:name.rsplit(":",1)[1],DISTRIBUTION_SOURCE:name.removeprefix("docker.io/").rsplit(":",1)[0]}
+        if name==pause:
+            if mode=="missing-source-label":root["annotations"].pop(DISTRIBUTION_SOURCE)
+            if mode=="wrong-source-label":root["annotations"][DISTRIBUTION_SOURCE]="rancher/wrong"
+            if mode=="multi-source-label":root["annotations"][DISTRIBUTION_SOURCE]+=",rancher/wrong"
+            if mode=="prefixed-source-label":root["annotations"][DISTRIBUTION_SOURCE]="docker.io/"+root["annotations"][DISTRIBUTION_SOURCE]
         if mode=="wrong-alias" and name==pause:root["annotations"][REF_NAME]="other-tag"
         if mode=="extra-root-annotation" and name==pause:root["annotations"]["annotation.example"]="x"
         roots.append(root)
@@ -67,7 +72,7 @@ def fixture(mode="valid"):
     if mode=="missing-image":roots.pop()
     if mode=="extra-image":roots.append(dict(roots[0]))
     if mode=="duplicate-name":roots[-1]=dict(roots[0])
-    if mode=="unexpected-image":roots[-1]["annotations"]={IMAGE_NAME:"docker.io/rancher/not-approved:latest",REF_NAME:"latest"}
+    if mode=="unexpected-image":roots[-1]["annotations"]={IMAGE_NAME:"docker.io/rancher/not-approved:latest",REF_NAME:"latest",DISTRIBUTION_SOURCE:"rancher/not-approved"}
     if mode=="extra-blob":blob(b"unreferenced",OCI_LAYER)
     if mode=="wrong-docker-alias":compatible[0]["RepoTags"]=["rancher/not-approved:latest"]
     if mode=="wrong-docker-layers":compatible[0]["Layers"]=[]
@@ -117,6 +122,7 @@ class KitTests(unittest.TestCase):
                     self.assertEqual(len(index["manifests"]),1)
                     descriptor=index["manifests"][0]
                     self.assertEqual(descriptor["annotations"][IMAGE_NAME],name)
+                    self.assertEqual(descriptor["annotations"][DISTRIBUTION_SOURCE],name.removeprefix("docker.io/").rsplit(":",1)[0])
                     self.assertEqual(descriptor["digest"],item["source_root_digest"])
                     members=set(tar.getnames())
                     self.assertEqual(members,{"oci-layout","index.json",*["blobs/sha256/"+x for x in item["blobs"]]})
@@ -135,7 +141,7 @@ class KitTests(unittest.TestCase):
             self.assertEqual(json.loads((out/"inventory.json").read_bytes())["version"],"1.36.6+k3s1")
 
     def test_fail_closed(self):
-        modes=("wrong-config-arch","bad-diffids","external-descriptor","wrong-layer-size","wrong-platform","ambiguous-platform","wrong-alias","missing-layer","corrupt-blob","missing-image","extra-image","duplicate-name","unexpected-image","extra-blob","wrong-docker-alias","wrong-docker-layers","extra-path","duplicate-json","duplicate-member","symlink","manifest-subject","manifest-artifact","nested-subject","nested-unknown","extra-root-annotation","top-subject","top-artifact","top-unknown","top-annotations")
+        modes=("wrong-config-arch","bad-diffids","external-descriptor","wrong-layer-size","wrong-platform","ambiguous-platform","wrong-alias","missing-layer","corrupt-blob","missing-image","extra-image","duplicate-name","unexpected-image","extra-blob","wrong-docker-alias","wrong-docker-layers","extra-path","duplicate-json","duplicate-member","symlink","manifest-subject","manifest-artifact","nested-subject","nested-unknown","extra-root-annotation","top-subject","top-artifact","top-unknown","top-annotations","missing-source-label","wrong-source-label","multi-source-label","prefixed-source-label")
         for mode in modes:
             with self.subTest(mode=mode),tempfile.TemporaryDirectory() as tmp:
                 root=Path(tmp);src=root/"source.tar";archive(src,mode);out=root/"out"

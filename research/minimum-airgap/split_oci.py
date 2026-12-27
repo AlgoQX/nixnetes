@@ -34,6 +34,7 @@ BASE_KIT = (
 PROBE = ("15-busybox-lab.tar", "docker.io/rancher/mirrored-library-busybox:1.37.0")
 IMAGE_NAME = "io.containerd.image.name"
 REF_NAME = "org.opencontainers.image.ref.name"
+DISTRIBUTION_SOURCE = "containerd.io/distribution.source.docker.io"
 OCI_INDEX = "application/vnd.oci.image.index.v1+json"
 INDEX_TYPES = {OCI_INDEX, "application/vnd.docker.distribution.manifest.list.v2+json"}
 MANIFEST_TYPES = {
@@ -214,7 +215,7 @@ class Archive:
         for d in manifests:
             desc_path(d)
             annotations = d.get("annotations")
-            require(string_annotations(annotations) and set(annotations) == {IMAGE_NAME, REF_NAME}, "unexpected root image annotations")
+            require(string_annotations(annotations) and set(annotations) == {IMAGE_NAME, REF_NAME, DISTRIBUTION_SOURCE}, "unexpected root image annotations")
             name = annotations.get(IMAGE_NAME)
             require(isinstance(name,str) and name in EXPECTED and name not in self.images, "unexpected/duplicate image name")
             # Containerd's full image-name annotation is authoritative;
@@ -222,6 +223,10 @@ class Archive:
             # shorten it to a tag or omit docker.io/.
             ref = annotations.get(REF_NAME)
             require(ref in (name, name.removeprefix("docker.io/"), name.rsplit(":",1)[1]), "unexpected image alias")
+            # Exact pinned export evidence: one Docker Hub repository label,
+            # not a comma-separated origin list or another repository.
+            repository = name.removeprefix("docker.io/").rsplit(":", 1)[0]
+            require(annotations[DISTRIBUTION_SOURCE] == repository, "unexpected distribution source repository")
             self.images[name] = d
         require(set(self.images) == EXPECTED, "missing named image")
 

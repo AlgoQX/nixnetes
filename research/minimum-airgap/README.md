@@ -63,8 +63,16 @@ or wrong-hash blobs, unexpected unreferenced source blobs, remote descriptor
 URLs/data, unknown descriptor fields, nonfinite JSON constants, noninteger
 schema versions, unknown index/manifest keys (including any `subject` or
 `artifactType` regardless of value), links, path traversal and unrecognized
-tar formats. At the export root, only the documented containerd image-name
-and OCI ref-name annotations are accepted. Other recognized document or
+tar formats. At the export root, exactly the containerd image-name, OCI ref-name and
+`containerd.io/distribution.source.docker.io` annotations are required.
+The source label must equal the one repository portion of the approved
+`docker.io/<repo>:<tag>` image name, without registry prefix, tag, comma
+or any second repository. The original exact label is retained on output.
+Independent lab inspection of both pinned original archives observed this
+third label on every root image; the prior strict two-label revision
+correctly refused it until inspected. The lab diagnostic on a modified
+copy (label removed) was not actual authenticated kit acceptance. Actual
+unmodified input validation and real import remain mandatory. Other recognized document or
 nested descriptor annotation maps must contain string values, but their
 keys are not interpreted or independently authenticated by the splitter;
 the original pinned blobs remain content-addressed.
