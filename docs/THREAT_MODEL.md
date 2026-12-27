@@ -45,3 +45,33 @@ isolation. Source guards tested separately; real pinned-profile proof pending.
 Rootless shares the host kernel: independent testing observed automatic kernel
 module loading that remained after teardown. No claim of zero host state
 changes, even when operating system network and mount configuration fingerprints match.
+
+### Canonical runtime IPC and offline DNS (candidate; runtime pending)
+
+The outer launcher removes inherited socket-activation and common socket
+selector variables before RootlessKit. Before K3s launch, the child checks
+the active private procfs mount and verifies PID 1 has the same PID and
+mount namespace. It compares the old runtime directory's device/inode with
+both /var/run and /proc/1/root/run. A new private, nosuid, nodev, noexec
+tmpfs covers /run in the **same** child mount namespace. The active mount
+is identified by an opened directory's kernel mount ID; its identity
+must differ from the old directory's. Both runtime aliases must resolve
+to the new directory. No old copy-up links are recreated. State beneath
+/run is rejected before RootlessKit is launched, rather than hiding its
+managed state or port-driver socket.
+
+An explicitly specified, namespace-local resolver file uses a reserved
+TEST-NET upstream address, with no real external gateway. The file
+covers RootlessKit's resolver bind without changing its backing file.
+This avoids K3s's automatic public resolver fallback; Go DNS is selected
+as defense in depth. Cluster-local CoreDNS and both stock K3s versions
+still require real acceptance.
+
+This limits **canonical** runtime path exposure, not arbitrary host
+filesystem/data access, privileged or hostile workloads, or every possible
+inherited descriptor. Standard streams are retained for normal service
+logs. No external socket/packet isolation claim follows from mocked
+fixtures. A disposable independent lab must check the real active mounts,
+supervisor alias, loopback mappings, cluster DNS and absence of access to
+a controlled host socket/DNS canary, then teardown and verify unrelated
+host state. No host security policy changes are needed.

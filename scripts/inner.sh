@@ -4,6 +4,7 @@ fail(){ printf 'nixnetes inner: %s\n' "$*" >&2; exit 1; }
 [ "$#" -eq 6 ] || fail 'invalid inner arguments'
 data=$1; node=$2; hostnet=$3; hostmnt=$4; hostuser=$5; hostpid=$6
 [[ "$data" = /* && "$(readlink -f -- "$data")" = "$data" && -d "$data" && ! -L "$data" ]] || fail 'noncanonical managed data'
+[[ "$data" != /run && "$data" != /run/* ]] || fail 'managed data must be outside the isolated runtime mount'
 [[ "$(stat -c '%a:%u' -- "$data")" = 700:0 ]] || fail 'managed data must be namespace-root-owned mode 0700'
 [[ "$node" =~ ^nn-[0-9a-f]{12}$ ]] || fail 'invalid node name'
 [[ "$hostnet" =~ ^net:\[[0-9]+\]$ && "$hostmnt" =~ ^mnt:\[[0-9]+\]$ && "$hostuser" =~ ^user:\[[0-9]+\]$ && "$hostpid" =~ ^pid:\[[0-9]+\]$ ]] || fail 'invalid parent identifiers'
@@ -35,6 +36,61 @@ private_parent(){
   private_tmpfs "$parent" "$parent"
 }
 for d in /etc /run /var/lib /var/log; do private_parent "$d"; done
+# Resolve the active mount via the kernel mount ID on an opened file/directory,
+# not the first matching textual row in a stacked mount table.
+active_mount(){
+  local path="$1" target="$2" fs="$3" fd key value rest mid="" row mt typ prop id options extra
+  exec {fd}< "$path" || fail "cannot open mount probe $target"
+  while read -r key value rest; do
+    if [[ "$key" = mnt_id: ]]; then
+      [[ -z "$mid" && "$value" =~ ^[0-9]+$ && -z "$rest" ]] || fail "ambiguous mount ID for $target"
+      mid="$value"
+    fi
+  done < "/proc/self/fdinfo/$fd"
+  exec {fd}<&-
+  [[ -n "$mid" ]] || fail "missing mount ID for $target"
+  row="$(findmnt -rn -o TARGET,FSTYPE,PROPAGATION,ID,OPTIONS --id "$mid" --target "$path")" || fail "active mount unavailable for $target"
+  [[ -n "$row" && "$row" != *$'\n'* ]] || fail "ambiguous active mount for $target"
+  read -r mt typ prop id options extra <<< "$row"
+  [[ "$mt" = "$target" && "$prop" = private && "$id" = "$mid" && -n "$options" && -z "$extra" ]] || fail "unexpected active mount for $target"
+  [[ -z "$fs" || "$typ" = "$fs" ]] || fail "unexpected filesystem for $target"
+  if [[ "$target" = /run && "$fs" = tmpfs && "${4:-}" = fresh ]]; then
+    for opt in nosuid nodev noexec; do
+      [[ ",$options," = *",$opt,"* ]] || fail "new runtime mount missing $opt"
+    done
+  fi
+}
+# The supervisor must see the same runtime mount; a mount-only nested
+# namespace would leave its older /proc/1/root/run reachable.
+runtime_aliases(){
+  local inode="$1"
+  [[ "$(readlink -f -- /var/run)" = /run ]] || fail 'unsupported /var/run alias'
+  [[ "$(stat -Lc '%d:%i' -- /var/run)" = "$inode" && "$(stat -Lc '%d:%i' -- /proc/1/root/run)" = "$inode" ]] || fail 'runtime alias identity mismatch'
+}
+runtime_preflight(){
+  [[ -d /proc && ! -L /proc && "$(readlink -f -- /proc)" = /proc ]] || fail 'noncanonical procfs'
+  active_mount /proc /proc proc
+  [[ "$(readlink /proc/1/ns/pid)" = "$childpid" && "$(readlink /proc/1/ns/mnt)" = "$childmnt" ]] || fail 'supervisor namespace mismatch'
+  active_mount /run /run tmpfs
+  old_runtime="$(stat -Lc '%d:%i' -- /run)" || fail 'runtime identity unreadable'
+  [[ "$old_runtime" =~ ^[0-9]+:[0-9]+$ ]] || fail 'invalid runtime identity'
+  runtime_aliases "$old_runtime"
+  [[ -f /etc/resolv.conf && ! -L /etc/resolv.conf && "$(readlink -f -- /etc/resolv.conf)" = /etc/resolv.conf ]] || fail 'unexpected resolver mount entry'
+  active_mount /etc/resolv.conf /etc/resolv.conf ""
+}
+fresh_runtime(){
+  local new_runtime entries
+  # Only after preflight, inside the already private child mount namespace.
+  # The RootlessKit state/socket and generated hosts file live in managed data,
+  # not here. Never recreate the copy-up links to the old /run.
+  mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs /run
+  active_mount /run /run tmpfs fresh
+  new_runtime="$(stat -Lc '%d:%i' -- /run)" || fail 'new runtime identity unreadable'
+  [[ "$new_runtime" =~ ^[0-9]+:[0-9]+$ && "$new_runtime" != "$old_runtime" ]] || fail 'runtime mount not replaced'
+  entries="$(ls -A -- /run)" || fail 'new runtime mount unreadable'
+  [[ "$(stat -c '%a:%u' -- /run)" = 755:0 && -z "$entries" ]] || fail 'new runtime mount not empty/owned'
+  runtime_aliases "$new_runtime"
+}
 # Start private-child helpers. Preflight every leaf before any mutation,
 # including namespace-local network changes. A leaf symlink may be unlinked,
 # but never inspect or modify the directory it points to. Read the mount table
@@ -73,7 +129,7 @@ private_child(){
 # --data-dir. Never let that fallback reach the host's original rancher tree.
 private_children=(/var/lib/kubelet /var/lib/rancher /var/log/pods /var/log/containers
   /run/k3s /run/containerd /run/flannel /run/cni /run/systemd /run/user
-  /etc/rancher /etc/cni /run/nixnetes-home)
+  /etc/rancher /etc/cni /run/nixnetes-home /run/nscd)
 links="$(ip -o link show)"
 [[ "$(printf '%s\n' "$links" | cut -d: -f2 | tr -d ' ')" = lo ]] || fail 'unexpected interface in initial isolated network'
 r4="$(ip -4 route show default)" || fail 'IPv4 route probe failed'
@@ -81,12 +137,14 @@ r6="$(ip -6 route show default)" || fail 'IPv6 route probe failed'
 [[ -z "$r4" && -z "$r6" ]] || fail 'unexpected initial default route'
 [[ -e /dev/kmsg && ! -L /dev/kmsg ]] || fail 'isolated bind target /dev/kmsg missing'
 for d in "${private_children[@]}"; do private_child_preflight "$d"; done
+runtime_preflight
 # The host state root stays 0700. K3s extracts files used by non-root
 # pods (notably CoreDNS), so use normal permissions inside the isolated
 # child instead of inheriting the CLI/service's restrictive umask.
 # API credentials remain explicitly 0600 below.
 umask 022
 # This is the first state-changing point inside the child namespaces.
+fresh_runtime
 ip link set lo up
 ip link add dummy0 type veth peer name dummy1
 ip link set dummy1 up
@@ -103,15 +161,27 @@ mount --bind "$data/kl" /var/lib/kubelet
 mount --bind "$data/logs/pods" /var/log/pods
 mount --bind "$data/logs/containers" /var/log/containers
 # Offline cluster: only preloaded image archives, no external network route.
-unset DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS XDG_RUNTIME_DIR || true
+unset DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS XDG_RUNTIME_DIR SSH_AUTH_SOCK GPG_AGENT_INFO LISTEN_FDS LISTEN_PID LISTEN_FDNAMES NOTIFY_SOCKET WATCHDOG_PID WATCHDOG_USEC || true
 # The embedded K3s server also creates a compatibility kubeconfig symlink
 # via os.UserHomeDir. An explicit --write-kubeconfig is not enough; keep
 # HOME and XDG lookup/write paths on the verified, ephemeral /run tmpfs.
 export HOME=/run/nixnetes-home
 export XDG_CACHE_HOME="$HOME/cache" XDG_CONFIG_HOME="$HOME/config" XDG_STATE_HOME="$HOME/state" XDG_DATA_HOME="$HOME/data"
 export XDG_CONFIG_DIRS="$XDG_CONFIG_HOME" XDG_DATA_DIRS="$XDG_DATA_HOME"
+# Explicit offline upstream avoids the stock K3s public DNS fallback. The
+# TEST-NET address has no real gateway in this isolated network. CoreDNS
+# may still serve cluster-local records; external lookup is intentionally
+# unavailable. Bind over the existing private resolver mount, never edit
+# its backing file. Go's DNS resolver avoids optional host NSS IPC.
+resolver="$HOME/resolv.conf"
+printf 'nameserver 192.0.2.1\noptions timeout:1 attempts:1\n' > "$resolver"
+chmod 0644 -- "$resolver"
+mount --bind "$resolver" /etc/resolv.conf
+active_mount /etc/resolv.conf /etc/resolv.conf tmpfs
+[[ "$(stat -Lc '%d:%i' -- "$resolver")" = "$(stat -Lc '%d:%i' -- /etc/resolv.conf)" ]] || fail 'offline resolver identity mismatch'
+export GODEBUG=netdns=go
 exec "$NIXNETES_K3S" server --config "$data/config.yaml" --data-dir "$data/k3s" \
-  --write-kubeconfig "$data/kubeconfig" --write-kubeconfig-mode 0600 \
+  --write-kubeconfig "$data/kubeconfig" --write-kubeconfig-mode 0600 --resolv-conf "$resolver" \
   --disable traefik,servicelb,metrics-server,local-storage --disable-network-policy --disable-helm-controller \
   --node-name "$node" --node-ip 10.0.2.100 --flannel-iface dummy0 --flannel-backend host-gw \
   --snapshotter overlayfs --tls-san 127.0.0.1 \

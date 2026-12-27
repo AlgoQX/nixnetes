@@ -25,7 +25,11 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"symlink", "dangling", "absent", "empty", "file", "nonempty", "mounted", "nested-mount", "bad-parent", "mixed-mount", "unowned", "home-nonempty", "home-dangling"} {
+	realStat, err := exec.LookPath("stat")
+	if err != nil {
+		t.Skip("stat unavailable")
+	}
+	for _, mode := range []string{"symlink", "dangling", "absent", "empty", "file", "nonempty", "mounted", "nested-mount", "bad-parent", "mixed-mount", "unowned", "home-nonempty", "home-dangling", "bad-proc", "bad-supervisor", "bad-var-run", "bad-supervisor-root", "ambiguous-mount", "reuse-runtime", "fresh-alias-mismatch", "fresh-options", "resolver-mismatch"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			root, err := filepath.EvalSymlinks(root)
@@ -56,6 +60,16 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 			put(asset, "host asset must remain untouched\n", 0700)
 			put(filepath.Join(foreignHome, "sentinel"), "host home must remain untouched\n", 0600)
 			put(filepath.Join(safe, "dev/kmsg"), "", 0600)
+			put(filepath.Join(safe, "etc/resolv.conf"), "old resolver\n", 0644)
+			put(filepath.Join(safe, "run", "host-socket-sentinel"), "must remain hidden\n", 0600)
+			alias := filepath.Join(safe, "var/run")
+			aliasTarget := filepath.Join(safe, "run")
+			if mode == "bad-var-run" {
+				aliasTarget = host
+			}
+			if err := os.Symlink(aliasTarget, alias); err != nil {
+				t.Fatal(err)
+			}
 			put(filepath.Join(safe, "proc/sys/net/ipv4/ip_forward"), "0\n", 0600)
 			if err := os.Symlink(foreignHome, home); err != nil {
 				t.Fatal(err)
@@ -107,10 +121,19 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 /proc/self/ns/mnt) echo 'mnt:[102]';;
 /proc/self/ns/user) echo 'user:[103]';;
 /proc/self/ns/pid) echo 'pid:[104]';;
+/proc/1/ns/pid) if [[ "$MOCK_MODE" = bad-supervisor ]]; then echo 'pid:[999]'; else echo 'pid:[104]'; fi;;
+/proc/1/ns/mnt) echo 'mnt:[102]';;
 *) exec "$REAL_READLINK" "$@";;
 esac`)
 			mock("stat", `case "$2" in
-%a:%u) echo 700:0;;
+%a:%u) if [[ "${@: -1}" = "$SAFE/run" ]]; then echo 755:0; else echo 700:0; fi;;
+%d:%i)
+ path="${@: -1}"
+ if [[ "$path" = "/proc/1/root/run" ]]; then
+  if [[ "$MOCK_MODE" = bad-supervisor-root || ( "$MOCK_MODE" = fresh-alias-mismatch && -d "$SAFE/run-old" ) ]]; then echo 9:9; exit; fi
+  path="$SAFE/run"
+ fi
+ exec "$REAL_STAT" -Lc '%d:%i' -- "$path";;
 %u) if [[ "$MOCK_MODE" = unowned && "${@: -1}" = "$LEAF" ]]; then echo 123; else echo 0; fi;;
 *) exit 1;;
 esac`)
@@ -120,6 +143,20 @@ PROPAGATION) echo private;;
 TARGET)
  printf '%s\n' / "$SAFE/etc" "$SAFE/run" "$SAFE/var/lib" "$SAFE/var/log"
  case "$MOCK_MODE" in mounted) printf '%s\n' "$LEAF";; nested-mount) printf '%s\n' "$LEAF/k3s";; esac
+ ;;
+TARGET,FSTYPE,PROPAGATION,ID,OPTIONS)
+ mid="$5"
+ fs=tmpfs; prop=private; opts=rw,nosuid,nodev,noexec
+ if [[ "$arg" = /proc ]]; then
+  fs=proc
+  if [[ "$MOCK_MODE" = bad-proc ]]; then fs=tmpfs; fi
+ elif [[ "$arg" = "$SAFE/etc/resolv.conf" && ! -e "$SAFE/run/nixnetes-home/resolv.conf" ]]; then
+  fs=ext4
+ elif [[ "$arg" = "$SAFE/run" && -d "$SAFE/run-old" && "$MOCK_MODE" = fresh-options ]]; then
+  opts=rw
+ fi
+ printf '%s %s %s %s %s\n' "$arg" "$fs" "$prop" "$mid" "$opts"
+ if [[ "$arg" = "$SAFE/run" && "$MOCK_MODE" = ambiguous-mount ]]; then printf '%s %s %s %s %s\n' "$arg" "$fs" "$prop" "$mid" "$opts"; fi
  ;;
 TARGET,FSTYPE,PROPAGATION)
  for parent in "$SAFE/etc" "$SAFE/run" "$SAFE/var/lib" "$SAFE/var/log"; do
@@ -137,7 +174,17 @@ esac`)
 			mock("ip", `if [[ "$*" = "-o link show" ]]; then printf '1: lo: <LOOPBACK>\n'; exit; fi
 if [[ "$*" = "-4 route show default" || "$*" = "-6 route show default" ]]; then exit; fi
 printf 'ip mutation\n' >> "$MUTATION"`)
-			mock("mount", `printf 'mount mutation\n' >> "$MUTATION"`)
+			mock("mount", `set -eu
+printf 'mount mutation\n' >> "$MUTATION"
+if [[ "$1" = -t && "${@: -1}" = "$SAFE/run" ]]; then
+ if [[ "$MOCK_MODE" = reuse-runtime ]]; then exit; fi
+ mv "$SAFE/run" "$SAFE/run-old"
+ mkdir -m 0755 "$SAFE/run"
+elif [[ "$1" = --bind && "${@: -1}" = "$SAFE/etc/resolv.conf" ]]; then
+ if [[ "$MOCK_MODE" = resolver-mismatch ]]; then exit; fi
+ mv "$SAFE/etc/resolv.conf" "$SAFE/etc/resolv-old"
+ ln "$2" "$SAFE/etc/resolv.conf"
+fi`)
 			// The stand-in confirms the child server inherits no host home/cache
 			// lookup, and that the host fallback is absent at its normal path.
 			mock("k3s", `set -eu
@@ -145,19 +192,27 @@ printf 'ip mutation\n' >> "$MUTATION"`)
 [[ "$HOME" = "$SAFE/run/nixnetes-home" && -d "$HOME" && ! -L "$HOME" ]]
 [[ "$XDG_CONFIG_HOME" = "$HOME/config" && "$XDG_CACHE_HOME" = "$HOME/cache" && "$XDG_STATE_HOME" = "$HOME/state" && "$XDG_DATA_HOME" = "$HOME/data" ]]
 [[ "$XDG_CONFIG_DIRS" = "$HOME/config" && "$XDG_DATA_DIRS" = "$HOME/data" && ! -v XDG_RUNTIME_DIR ]]
+[[ ! -e "$SAFE/run/host-socket-sentinel" && -e "$SAFE/run-old/host-socket-sentinel" ]]
+[[ -d "$SAFE/run/nscd" && "$GODEBUG" = netdns=go ]]
+[[ ! -v LISTEN_FDS && ! -v NOTIFY_SOCKET && ! -v SSH_AUTH_SOCK ]]
+[[ "$*" = *"--resolv-conf $HOME/resolv.conf"* ]]
+[[ "$(cat "$HOME/resolv.conf")" = $'nameserver 192.0.2.1\noptions timeout:1 attempts:1' ]]
 mkdir -p "$HOME/.kube"
 ln -s "$DATA/kubeconfig" "$HOME/.kube/config"
 printf 'server invoked\n' > "$EXECUTED"`)
 			// Rewrite only kernel/host path literals, preserving production
 			// guards and ordering. All writes are confined to the fixture.
 			script := string(source)
-			for _, prefix := range []string{"/var/lib", "/var/log", "/etc", "/run", "/dev/kmsg", "/proc/sys/net/ipv4/ip_forward"} {
-				script = strings.ReplaceAll(script, prefix, safe+prefix)
-			}
+			script = strings.NewReplacer(
+				"/proc/1/root/run", "/proc/1/root/run",
+				"/var/run", safe+"/var/run", "/var/lib", safe+"/var/lib", "/var/log", safe+"/var/log",
+				"/etc", safe+"/etc", "/run", safe+"/run", "/dev/kmsg", safe+"/dev/kmsg",
+				"/proc/sys/net/ipv4/ip_forward", safe+"/proc/sys/net/ipv4/ip_forward",
+			).Replace(script)
 			testScript := filepath.Join(root, "inner.sh")
 			put(testScript, script, 0700)
 			cmd := exec.Command(bash, testScript, data, "nn-0123456789ab", "net:[1]", "mnt:[2]", "user:[3]", "pid:[4]")
-			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "REAL_READLINK="+readlink, "MOCK_MODE="+mode, "LEAF="+leaf, "SAFE="+safe, "DATA="+data, "MUTATION="+mutation, "EXECUTED="+executed, "NIXNETES_K3S="+filepath.Join(bin, "k3s"), "HOME="+foreignHome, "XDG_RUNTIME_DIR="+foreignHome, "XDG_CONFIG_HOME="+foreignHome, "XDG_CACHE_HOME="+foreignHome, "XDG_STATE_HOME="+foreignHome, "XDG_DATA_HOME="+foreignHome, "XDG_CONFIG_DIRS="+foreignHome, "XDG_DATA_DIRS="+foreignHome)
+			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "REAL_READLINK="+readlink, "REAL_STAT="+realStat, "MOCK_MODE="+mode, "LEAF="+leaf, "SAFE="+safe, "DATA="+data, "MUTATION="+mutation, "EXECUTED="+executed, "NIXNETES_K3S="+filepath.Join(bin, "k3s"), "HOME="+foreignHome, "XDG_RUNTIME_DIR="+foreignHome, "XDG_CONFIG_HOME="+foreignHome, "XDG_CACHE_HOME="+foreignHome, "XDG_STATE_HOME="+foreignHome, "XDG_DATA_HOME="+foreignHome, "XDG_CONFIG_DIRS="+foreignHome, "XDG_DATA_DIRS="+foreignHome, "LISTEN_FDS=2", "NOTIFY_SOCKET="+foreignHome, "SSH_AUTH_SOCK="+foreignHome)
 			out, err := cmd.CombinedOutput()
 			success := mode == "symlink" || mode == "dangling" || mode == "absent" || mode == "empty" || mode == "home-dangling"
 			if success {
@@ -167,6 +222,9 @@ printf 'server invoked\n' > "$EXECUTED"`)
 				if _, err := os.Stat(executed); err != nil {
 					t.Fatal(err)
 				}
+				if got, err := os.ReadFile(filepath.Join(safe, "etc/resolv-old")); err != nil || string(got) != "old resolver\n" {
+					t.Fatalf("original resolver changed: %q %v", got, err)
+				}
 				if target, err := os.Readlink(filepath.Join(home, ".kube/config")); err != nil || target != filepath.Join(data, "kubeconfig") {
 					t.Fatalf("compatibility symlink not private: %q %v", target, err)
 				}
@@ -174,12 +232,17 @@ printf 'server invoked\n' > "$EXECUTED"`)
 				if err == nil || !strings.Contains(string(out), "nixnetes inner:") {
 					t.Fatalf("unexpected guard result: %v %s", err, out)
 				}
-				for _, f := range []string{mutation, executed} {
+				postMutation := mode == "reuse-runtime" || mode == "fresh-alias-mismatch" || mode == "fresh-options" || mode == "resolver-mismatch"
+				paths := []string{executed}
+				if !postMutation {
+					paths = append(paths, mutation)
+				}
+				for _, f := range paths {
 					if _, err := os.Lstat(f); !os.IsNotExist(err) {
 						t.Fatalf("mutation before rejection: %s %v", f, err)
 					}
 				}
-				if got, err := os.ReadFile(filepath.Join(safe, "proc/sys/net/ipv4/ip_forward")); err != nil || string(got) != "0\n" {
+				if got, err := os.ReadFile(filepath.Join(safe, "proc/sys/net/ipv4/ip_forward")); !postMutation && (err != nil || string(got) != "0\n") {
 					t.Fatalf("sysctl fixture changed: %q %v", got, err)
 				}
 				if mode == "file" {
@@ -207,9 +270,71 @@ printf 'server invoked\n' > "$EXECUTED"`)
 					t.Fatalf("outside sentinel changed: %s %q %v", filename, got, err)
 				}
 			}
+			oldRun := filepath.Join(safe, "run-old")
+			if _, err := os.Stat(oldRun); os.IsNotExist(err) {
+				oldRun = filepath.Join(safe, "run")
+			}
+			if got, err := os.ReadFile(filepath.Join(oldRun, "host-socket-sentinel")); err != nil || string(got) != "must remain hidden\n" {
+				t.Fatalf("original runtime sentinel changed: %q %v", got, err)
+			}
 			if _, err := os.Lstat(filepath.Join(foreignHome, ".kube")); !os.IsNotExist(err) {
 				t.Fatalf("outside home mutated: %v", err)
 			}
 		})
+	}
+}
+
+// The outer wrapper must not ask RootlessKit to forward unrelated service
+// activation descriptors or inherited pathname-socket selectors.
+func TestOuterSanitizesActivationAndSocketSelectors(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash unavailable")
+	}
+	realReadlink, err := exec.LookPath("readlink")
+	if err != nil {
+		t.Skip("readlink unavailable")
+	}
+	root := t.TempDir()
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, bin := filepath.Join(root, "data"), filepath.Join(root, "bin")
+	rkstate := filepath.Join(data, "rk-synthetic")
+	for _, d := range []string{rkstate, bin} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mock := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!"+bash+"\n"+body+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mock("id", "echo 1000")
+	mock("readlink", `case "$*" in
+/proc/self/ns/net) echo 'net:[1]';;
+/proc/self/ns/mnt) echo 'mnt:[2]';;
+/proc/self/ns/user) echo 'user:[3]';;
+/proc/self/ns/pid) echo 'pid:[4]';;
+*) exec "$REAL_READLINK" "$@";;
+esac`)
+	mock("rk", `set -eu
+for key in LISTEN_FDS LISTEN_PID LISTEN_FDNAMES NOTIFY_SOCKET WATCHDOG_PID WATCHDOG_USEC SSH_AUTH_SOCK GPG_AGENT_INFO DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS KUBECONFIG HTTP_PROXY; do
+ [[ ! -v "$key" ]] || exit 91
+done
+[[ "$*" = *"--net=none"* && "$*" = *"--state-dir=$RKSTATE"* ]] || exit 92
+printf 'mock wrapper passed\n'`)
+	cmd := exec.Command(bash, "../../scripts/outer-launch.sh", data, "16443", "18080", "nn-0123456789ab", rkstate)
+	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "REAL_READLINK="+realReadlink,
+		"NIXNETES_ROOTLESSKIT="+filepath.Join(bin, "rk"), "NIXNETES_INNER=/synthetic-inner", "RKSTATE="+rkstate,
+		"LISTEN_FDS=2", "LISTEN_PID=123", "LISTEN_FDNAMES=synthetic", "NOTIFY_SOCKET=/unused",
+		"WATCHDOG_PID=123", "WATCHDOG_USEC=1", "SSH_AUTH_SOCK=/unused", "GPG_AGENT_INFO=/unused",
+		"DBUS_SESSION_BUS_ADDRESS=unused", "DBUS_SYSTEM_BUS_ADDRESS=unused", "KUBECONFIG=unused", "HTTP_PROXY=unused")
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "mock wrapper passed") {
+		t.Fatalf("outer guard: %v %s", err, out)
 	}
 }

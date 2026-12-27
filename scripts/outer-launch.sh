@@ -4,6 +4,7 @@ fail(){ printf 'nixnetes outer: %s\n' "$*" >&2; exit 1; }
 [ "$#" -eq 5 ] || fail 'invalid launcher arguments'
 data=$1; api=$2; demo=$3; node=$4; rkstate=$5
 [[ "$data" = /* && "$(readlink -f -- "$data")" = "$data" && -d "$data" && ! -L "$data" ]] || fail 'noncanonical managed data'
+[[ "$data" != /run && "$data" != /run/* ]] || fail 'managed data must be outside the isolated runtime mount'
 [[ "$rkstate" = "$data"/rk-* && "$(readlink -f -- "$rkstate")" = "$rkstate" && -d "$rkstate" && ! -L "$rkstate" ]] || fail 'invalid private RootlessKit state'
 uid="$(id -u)" || fail 'unable to identify host user'
 [[ "$uid" =~ ^[0-9]+$ && "$uid" != 0 ]] || fail 'outer launcher refuses host root'
@@ -17,7 +18,7 @@ hostpid="$(readlink /proc/self/ns/pid)"
 # Do not inherit unrelated cluster credentials/config or proxy variables
 # from the user's systemd manager.
 while IFS= read -r var; do
-  case "$var" in K3S_*|CONTAINERD_*|ROOTLESSKIT_*|_ROOTLESSKIT_*|KUBECONFIG|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy) unset -- "$var";; esac
+  case "$var" in K3S_*|CONTAINERD_*|ROOTLESSKIT_*|_ROOTLESSKIT_*|KUBECONFIG|LISTEN_FDS|LISTEN_PID|LISTEN_FDNAMES|NOTIFY_SOCKET|WATCHDOG_PID|WATCHDOG_USEC|SSH_AUTH_SOCK|GPG_AGENT_INFO|DBUS_SESSION_BUS_ADDRESS|DBUS_SYSTEM_BUS_ADDRESS|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy) unset -- "$var";; esac
 done < <(compgen -e)
 # RootlessKit owns networking only inside its user/service namespaces. No
 # external veth/TAP or SLiRP route; builtin localhost port mappings.
