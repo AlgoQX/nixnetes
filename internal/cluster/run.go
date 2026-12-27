@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -597,7 +598,8 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		return e
 	}
 	c := exec.Command(s.Client, l.clientArgs(s, rest...)...)
-	retainClientLock(c, l)
+	releaseThread := retainClientLock(c, l)
+	defer releaseThread()
 	c.Env = env
 	c.Stdin = os.Stdin
 	c.Stdout = out
@@ -1039,8 +1041,16 @@ func (e *localReadinessFailure) Error() string { return e.reason }
 // Pass the same flock open file description only to the verified pinned
 // kubectl. It remains held if the CLI dies before the direct child exits.
 // Do not pass this descriptor to user systemd, K3s or arbitrary helpers.
-func retainClientLock(c *exec.Cmd, l *location) {
+// Linux Pdeathsig is tied to the creating thread, not merely the parent
+// process. Pin the calling goroutine until Start and Wait have completed;
+// otherwise a normal Go thread retirement could kill an active client.
+// The kernel kills the direct child only; the inherited lock remains valid
+// until that process actually exits. Do not change its terminal group.
+func retainClientLock(c *exec.Cmd, l *location) func() {
+	runtime.LockOSThread()
 	c.ExtraFiles = []*os.File{l.lock}
+	c.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	return runtime.UnlockOSThread
 }
 
 func runClient(ctx context.Context, l *location, s *State, args ...string) error {
@@ -1055,7 +1065,8 @@ func runClient(ctx context.Context, l *location, s *State, args ...string) error
 		return context.DeadlineExceeded
 	}
 	c := exec.CommandContext(ctx, s.Client, l.clientArgs(s, args...)...)
-	retainClientLock(c, l)
+	releaseThread := retainClientLock(c, l)
+	defer releaseThread()
 	c.Env = env
 	c.Stdout = io.Discard
 	c.Stderr = io.Discard

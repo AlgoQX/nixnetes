@@ -89,7 +89,8 @@ func TestPinnedWriterParentHelper(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	c := exec.CommandContext(ctx, s.Client, l.clientArgs(s, "get", "--raw=/readyz")...)
-	retainClientLock(c, l)
+	releaseThread := retainClientLock(c, l)
+	defer releaseThread()
 	c.Env = env
 	c.Stdout = io.Discard
 	c.Stderr = io.Discard
@@ -263,9 +264,9 @@ func TestActualPinnedWriterLockLifetime(t *testing.T) {
 			}
 			assertBusy()
 			if killParent {
-				// Kill/reap only our own test helper, not its client, not
-				// a process group. Client request is still blocked in the
-				// controlled TLS server and bounded by request-timeout.
+				// Kill/reap only our own test helper. The direct pinned
+				// child should die via Pdeathsig while its synthetic
+				// TLS request remains blocked; no guessed PID signal.
 				if e = cmd.Process.Kill(); e != nil {
 					t.Fatal(e)
 				}
@@ -278,10 +279,9 @@ func TestActualPinnedWriterLockLifetime(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("parent not reaped")
 				}
-				assertBusy()
-				t.Log("parent reaped; actual pinned kubectl still holds root lock")
+			} else {
+				releaseWriter()
 			}
-			releaseWriter()
 			if !killParent {
 				select {
 				case e = <-done:
@@ -293,13 +293,18 @@ func TestActualPinnedWriterLockLifetime(t *testing.T) {
 					t.Fatal("normal writer not reaped")
 				}
 			}
-			// Under parent death the orphan is not ours to reap. Instead
-			// require lock release after the synthetic bounded request
-			// completes, without killing any guessed PID or clearing lock.
-			for !contextExpired(ctx) {
+			// Under parent death the child is not ours to reap. Require
+			// lock release BEFORE releasing the synthetic HTTP request;
+			// no guessed PID kill, force-unlock or request timeout.
+			lockCtx, lockCancel := context.WithTimeout(ctx, 3*time.Second)
+			defer lockCancel()
+			for !contextExpired(lockCtx) {
 				next, e := openLocation(root, "trial", false)
 				if e == nil {
 					next.close()
+					if killParent {
+						t.Log("parent death released lock while synthetic TLS response remained blocked")
+					}
 					return
 				}
 				if !errors.Is(e, errLifecycleBusy) {
@@ -307,7 +312,7 @@ func TestActualPinnedWriterLockLifetime(t *testing.T) {
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
-			t.Fatal("lock leaked after controlled pinned writer completion")
+			t.Fatal("lock leaked after client exit or parent death")
 		})
 	}
 }
@@ -319,7 +324,8 @@ func TestFailedPinnedClientStartDoesNotLeakLock(t *testing.T) {
 		t.Fatal(e)
 	}
 	c := exec.Command(filepath.Join(t.TempDir(), "absent-client"))
-	retainClientLock(c, l)
+	releaseThread := retainClientLock(c, l)
+	defer releaseThread()
 	if e = c.Start(); e == nil {
 		_ = c.Process.Kill()
 		_ = c.Wait()

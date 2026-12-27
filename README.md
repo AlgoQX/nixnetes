@@ -169,9 +169,16 @@ cleanup closes its own reference rather than explicitly unlocking the
 shared description. Real systemd/K3s launch and purge helpers do not
 inherit it. A busy down never force-clears a writer lock; retry once the
 client exits. Arbitrary executable descendants or external same-UID
-cache writers remain outside this claim. An inherited lock can stay busy
-until an orphaned interactive client actually exits; do not remove the
-lock file or assume a time-based stale owner. Current tests exercise the
+cache writers remain outside this claim. A Linux parent-death SIGKILL applies to the direct pinned client; the
+creating Go thread remains locked through Start and Wait to avoid normal
+thread retirement. The pinned Go syscall implementation records the parent
+PID and self-signals if the parent dies before installing PR_SET_PDEATHSIG.
+The child remains in the normal terminal group for interactive commands.
+The lock remains held until real exit (kernel-stalled processes or arbitrary
+descendants can still hold it); never remove the lock file or assume a
+time-based stale owner. Interrupt or exit the original foreground command,
+then retry down; if busy persists, inspect your own processes rather than
+force-unlocking or guessing a PID. Current tests exercise the
 real pinned kubectl 1.36.3 with a synthetic TLS API, normal completion,
 abrupt owned CLI-parent death and failed child start. Real K3s and
 long-lived interactive commands remain separate acceptance cases.
