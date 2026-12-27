@@ -75,11 +75,17 @@ func (m manager) call(timeout time.Duration, p string, args ...string) (string, 
 func (m manager) callContext(parent context.Context, timeout time.Duration, p string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
+	if contextExpired(ctx) {
+		return "", context.DeadlineExceeded
+	}
 	cmd := exec.CommandContext(ctx, p, args...)
 	cmd.Env = systemdEnv()
 	b, e := cmd.CombinedOutput()
-	if ctx.Err() != nil {
-		return string(b), ctx.Err()
+	if contextExpired(ctx) {
+		if ctx.Err() != nil {
+			return string(b), ctx.Err()
+		}
+		return string(b), context.DeadlineExceeded
 	}
 	return string(b), e
 }
@@ -89,6 +95,9 @@ func (m manager) show(name string) (unitInfo, error) {
 func (m manager) showContext(parent context.Context, name string) (unitInfo, error) {
 	out, e := m.callContext(parent, 5*time.Second, m.ctl, "--user", "show", "--property=LoadState,ActiveState,Description,InvocationID,ControlGroup", "--", name)
 	u := parseUnitInfo(out)
+	if contextExpired(parent) {
+		return u, context.DeadlineExceeded
+	}
 	if u.Load == "not-found" {
 		return u, nil
 	}
@@ -188,9 +197,17 @@ func (m manager) verifySwapLimit(s *State) error {
 	return nil
 }
 func (m manager) stopped(s *State, force bool, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return m.stoppedContext(ctx, s, force)
+}
+func (m manager) stoppedContext(ctx context.Context, s *State, force bool) error {
+	if contextExpired(ctx) {
+		return context.DeadlineExceeded
+	}
 	name, expected := s.serverUnit(), s.ServerInvocation
 	recorded := s.ServerCGroup
-	u, e := m.show(name)
+	u, e := m.showContext(ctx, name)
 	if e != nil {
 		return e
 	}
@@ -211,17 +228,17 @@ func (m manager) stopped(s *State, force bool, timeout time.Duration) error {
 		return errors.New("active unit invocation not recorded; stop refused, private state retained for inspection")
 	}
 	if force {
-		if _, e = m.call(5*time.Second, m.ctl, "--user", "kill", "--kill-whom=all", "--signal=SIGKILL", "--", name); e != nil {
+		if _, e = m.callContext(ctx, 5*time.Second, m.ctl, "--user", "kill", "--kill-whom=all", "--signal=SIGKILL", "--", name); e != nil {
 			return e
 		}
 	}
-	if _, e = m.call(timeout, m.ctl, "--user", "stop", "--", name); e != nil {
-		after, err := m.show(name)
+	if _, e = m.callContext(ctx, 60*time.Second, m.ctl, "--user", "stop", "--", name); e != nil {
+		after, err := m.showContext(ctx, name)
 		if err != nil || after.running() {
 			return fmt.Errorf("user unit stop unconfirmed: %w", e)
 		}
 	}
-	u, e = m.show(name)
+	u, e = m.showContext(ctx, name)
 	if e != nil {
 		return e
 	}

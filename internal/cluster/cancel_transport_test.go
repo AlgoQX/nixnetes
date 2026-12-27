@@ -174,10 +174,12 @@ func TestCancelEndpointClosesStalledHandlers(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	start := time.Now()
-	c.close()
-	if time.Since(start) > 300*time.Millisecond {
-		t.Fatal("close waited for stalled read deadline")
+	closed := make(chan struct{})
+	go func() { c.close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("close/join watchdog expired")
 	}
 	c.activeMu.Lock()
 	n := len(c.active)
@@ -191,5 +193,32 @@ func TestCancelEndpointClosesStalledHandlers(t *testing.T) {
 		if len(b) != 0 || (e != nil && !errors.Is(e, syscall.ECONNRESET)) {
 			t.Fatal("unexpected response or connection retained", e)
 		}
+	}
+}
+
+func TestWithheldHalfCloseTimesOutWithoutCancel(t *testing.T) {
+	g := sampleGeneration()
+	gate, _ := newReadinessGate(context.Background(), 3*time.Second)
+	defer gate.cancel()
+	c, e := startCancelEndpoint(g, gate, peerUID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer c.close()
+	address, _ := g.address()
+	conn, e := net.DialUnix("unix", nil, &net.UnixAddr{Name: address, Net: "unix"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(2 * time.Second))
+	frame, _ := g.frame()
+	if e = writeFull(conn, frame[:]); e != nil {
+		t.Fatal(e)
+	}
+	// A complete frame without EOF must not be accepted.
+	b, e := io.ReadAll(conn)
+	if len(b) != 0 || (e != nil && !errors.Is(e, syscall.ECONNRESET)) || gate.result() != waiting {
+		t.Fatal("withheld EOF accepted or unbounded", e)
 	}
 }

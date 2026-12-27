@@ -135,6 +135,14 @@ func recordData(l *location, s *State, digest string) error {
 // Caller has verified both exact service identities stopped and cgroups empty,
 // and retains the root-wide lifecycle lock. No shell evaluation is used.
 func purgeManagedData(l *location, s *State) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	return purgeManagedDataContext(ctx, l, s)
+}
+func purgeManagedDataContext(parent context.Context, l *location, s *State) error {
+	if contextExpired(parent) {
+		return context.DeadlineExceeded
+	}
 	if _, e := os.Lstat(l.path("data")); errors.Is(e, os.ErrNotExist) {
 		return nil
 	}
@@ -155,9 +163,12 @@ func purgeManagedData(l *location, s *State) error {
 	if e != nil {
 		return e
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, unshare, "--user", "--map-root-user", "--map-auto", "--fork", "--", rm, "--one-file-system", "-rf", "--", l.path("data"))
+	if contextExpired(ctx) {
+		return context.DeadlineExceeded
+	}
+	cmd := exec.CommandContext(ctx, unshare, "--user", "--map-root-user", "--map-auto", "--fork", "--kill-child=SIGKILL", "--", rm, "--one-file-system", "-rf", "--", l.path("data"))
 	cmd.Env = []string{"PATH=" + path, "LANG=C.UTF-8"}
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard

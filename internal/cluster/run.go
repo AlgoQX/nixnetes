@@ -320,6 +320,12 @@ func Run(args []string, out, errout io.Writer) error {
 	if os.Geteuid() == 0 {
 		return errors.New("refusing root; only rootless Linux is supported")
 	}
+	ctx := context.Background()
+	if cmd == "down" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, o.timeout)
+		defer cancel()
+	}
 	m, e := managerFromEnv()
 	if e != nil {
 		return e
@@ -353,8 +359,18 @@ func Run(args []string, out, errout io.Writer) error {
 			}
 		}
 	}
-	l, e := openLocation(o.root, o.name, cmd == "up")
-	if errors.Is(e, os.ErrNotExist) && cmd == "status" {
+	l, e := openLocationMaybeAbsent(o.root, o.name, cmd == "up", cmd == "down")
+	if errors.Is(e, errLifecycleBusy) {
+		switch cmd {
+		case "status":
+			return busyStatus(ctx, m, o, out)
+		case "down":
+			return waitBusyDown(ctx, m, o, out)
+		default:
+			return e
+		}
+	}
+	if errors.Is(e, os.ErrNotExist) && (cmd == "status" || cmd == "down") {
 		fmt.Fprintln(out, "not created")
 		return nil
 	}
@@ -366,13 +382,17 @@ func Run(args []string, out, errout io.Writer) error {
 		return up(m, l, o, r, hostPath, out)
 	}
 	s, e := l.read()
+	if errors.Is(e, os.ErrNotExist) && cmd == "down" {
+		fmt.Fprintln(out, "not created")
+		return nil
+	}
 	if e != nil {
 		return e
 	}
 	if cmd == "down" {
 		// Stop/purge never executes the recorded client, including state
 		// created by the historical embedded-K3s profile.
-		return down(m, l, s, o, out)
+		return downContext(ctx, m, l, s, o, out)
 	}
 	if e = verifyPinnedClient(s.Client, os.Getenv("NIXNETES_CLIENT")); e != nil {
 		return e
@@ -648,14 +668,24 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 		}
 
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), o.timeout)
-	defer cancel()
-	for ctx.Err() == nil {
+	gate, ctx := newReadinessGate(context.Background(), o.timeout)
+	endpoint, e := startCancelEndpoint(generationOf(l.root, l.name, s), gate, peerUID)
+	if e != nil {
+		gate.cancel()
+		if stopErr := m.stopped(s, false, 60*time.Second); stopErr != nil {
+			return fmt.Errorf("cancel endpoint unavailable; scoped cleanup unconfirmed: %v", stopErr)
+		}
+		return errors.New("cancel endpoint unavailable; exact owned unit stopped")
+	}
+	closeController := func() { gate.cancel(); endpoint.close() }
+	defer closeController()
+	for !contextExpired(ctx) {
 		u, e = m.showContext(ctx, s.serverUnit())
 		if e != nil {
-			if ctx.Err() != nil {
+			if contextExpired(ctx) {
 				break
 			}
+			closeController()
 			if stopErr := m.stopped(s, false, 60*time.Second); stopErr != nil {
 				return fmt.Errorf("cannot inspect owned unit and cleanup unconfirmed: %v; %w", stopErr, e)
 			}
@@ -669,6 +699,7 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 		}
 		apiLoop, err := loopbackState(s.APIPort)
 		if err != nil {
+			closeController()
 			stopErr := m.stopped(s, false, 60*time.Second)
 			if stopErr != nil {
 				return fmt.Errorf("unsafe API listener; scoped stop failed: %v: %w", stopErr, err)
@@ -677,13 +708,15 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 		}
 		demoLoop, err := loopbackState(s.DemoPort)
 		if err != nil {
+			closeController()
 			stopErr := m.stopped(s, false, 60*time.Second)
 			if stopErr != nil {
 				return fmt.Errorf("unsafe demo listener; scoped stop failed: %v: %w", stopErr, err)
 			}
 			return fmt.Errorf("unsafe demo listener; scoped unit stopped: %w", err)
 		}
-		if apiLoop && demoLoop && apiReady(ctx, l, s) && demoOK(ctx, s.DemoPort) && ctx.Err() == nil {
+		if apiLoop && demoLoop && apiReady(ctx, l, s) && demoOK(ctx, s.DemoPort) && gate.commitReady() {
+			endpoint.close()
 			fmt.Fprintf(out, "ready: %s\napi: https://127.0.0.1:%d\nhello: http://127.0.0.1:%d/\nkubeconfig: %s\n", s.Name, s.APIPort, s.DemoPort, l.path("kubeconfig.json"))
 			return nil
 		}
@@ -692,8 +725,17 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 		case <-time.After(time.Second):
 		}
 	}
+	terminal := gate.result()
+	gate.cancel()
+	endpoint.close()
 	if e = m.stopped(s, false, 60*time.Second); e != nil {
+		if terminal == canceled {
+			return fmt.Errorf("startup canceled and cleanup unconfirmed: %w; private state retained", e)
+		}
 		return fmt.Errorf("readiness timed out and cleanup unconfirmed: %w; see %s", e, l.path("server.log"))
+	}
+	if terminal == canceled {
+		return errors.New("startup canceled; exact owned unit stopped, private state retained")
 	}
 	return fmt.Errorf("readiness timed out; owned unit stopped, state/log retained; see %s", l.path("server.log"))
 }
@@ -814,7 +856,12 @@ func demoOK(ctx context.Context, port int) bool {
 	return e == nil && ctx.Err() == nil && resp.StatusCode == 200 && string(b) == "Hello from Nixnetes!\n"
 }
 func down(m manager, l *location, s *State, o options, out io.Writer) error {
-	if e := m.stopped(s, o.force, o.timeout); e != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), o.timeout)
+	defer cancel()
+	return downContext(ctx, m, l, s, o, out)
+}
+func downContext(ctx context.Context, m manager, l *location, s *State, o options, out io.Writer) error {
+	if e := m.stoppedContext(ctx, s, o.force); e != nil {
 		return e
 	}
 	for _, p := range []int{s.APIPort, s.DemoPort} {
@@ -827,10 +874,16 @@ func down(m manager, l *location, s *State, o options, out io.Writer) error {
 		}
 	}
 
+	if contextExpired(ctx) {
+		return errors.New("down budget expired; state retained for retry")
+	}
 	// Do not clear ownership metadata or touch nested files until the
 	// exact recorded directory and marker have been checked and anchored.
 	if e := l.removeCredentials(s, true); e != nil {
 		return fmt.Errorf("stopped, but managed credential cleanup refused; private state retained: %w", e)
+	}
+	if contextExpired(ctx) {
+		return errors.New("down budget expired after credential cleanup; state retained for retry")
 	}
 	s.ServerInvocation = ""
 	s.ServerCGroup = ""
@@ -839,6 +892,9 @@ func down(m manager, l *location, s *State, o options, out io.Writer) error {
 	}
 
 	if o.purge {
+		if contextExpired(ctx) {
+			return errors.New("down budget expired after stop; state retained for retry")
+		}
 		for _, p := range []int{s.APIPort, s.DemoPort} {
 			found, e := loopbackState(p)
 			if e != nil {
@@ -852,21 +908,33 @@ func down(m manager, l *location, s *State, o options, out io.Writer) error {
 			return e
 		}
 		// Keep state metadata intact until the user-owned data tree has been removed.
-		if e := purgeManagedData(l, s); e != nil {
+		if e := purgeManagedDataContext(ctx, l, s); e != nil {
 			return fmt.Errorf("stopped, but some userns-owned data could not be removed; private state retained: %w", e)
 		}
-		for _, name := range []string{"server.log", ".nixnetes-data-owner"} {
-			if e := os.Remove(l.path(name)); e != nil && !errors.Is(e, os.ErrNotExist) {
-				return e
-			}
+		if contextExpired(ctx) {
+			return errors.New("down budget expired after data cleanup; state retained for retry")
 		}
+		// Check all remaining entries before removing the ownership marker,
+		// so a failed purge never discards metadata due to an unknown file.
 		entries, e := os.ReadDir(l.dir)
 		if e != nil {
 			return e
 		}
 		for _, entry := range entries {
-			if entry.Name() != "state.json" {
+			switch entry.Name() {
+			case "state.json", "server.log", ".nixnetes-data-owner":
+			default:
 				return errors.New("unknown state entry; refusing deletion")
+			}
+		}
+		if contextExpired(ctx) {
+			return errors.New("down budget expired before final metadata removal; state retained for retry")
+		}
+		// Final short local metadata operations form one phase: no external
+		// command and no deadline-induced interruption after marker unlink.
+		for _, name := range []string{"server.log", ".nixnetes-data-owner"} {
+			if e = os.Remove(l.path(name)); e != nil && !errors.Is(e, os.ErrNotExist) {
+				return e
 			}
 		}
 		if e = os.Remove(l.path("state.json")); e != nil {

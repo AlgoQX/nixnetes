@@ -84,7 +84,12 @@ func secureDir(path string, create bool) error {
 	return nil
 }
 
+var errLifecycleBusy = errors.New("another lifecycle command is active")
+
 func openLocation(root, name string, create bool) (*location, error) {
+	return openLocationMaybeAbsent(root, name, create, false)
+}
+func openLocationMaybeAbsent(root, name string, create, allowAbsent bool) (*location, error) {
 	if !validName.MatchString(name) {
 		return nil, errors.New("name must match [a-z][a-z0-9-]{0,30}")
 	}
@@ -95,23 +100,34 @@ func openLocation(root, name string, create bool) (*location, error) {
 		return nil, err
 	}
 	// Root-wide lock serializes port allocation, create, and deletion. Never delete the lock.
+	rootDir, err := openPrivateDirectory(root)
+	if err != nil {
+		return nil, err
+	}
+	defer rootDir.Close()
 	p := filepath.Join(root, ".lock")
-	fd, err := syscall.Open(p, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	fd, err := syscall.Openat(int(rootDir.Fd()), ".lock", syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if err != nil {
 		return nil, err
 	}
 	f := os.NewFile(uintptr(fd), p)
 	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
+	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) || st.Sys().(*syscall.Stat_t).Nlink != 1 {
 		f.Close()
 		return nil, errors.New("invalid state lock")
 	}
 	if err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
-		return nil, errors.New("another lifecycle command is active; retry after it completes")
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, errLifecycleBusy
+		}
+		return nil, err
 	}
 	l := &location{root: root, dir: filepath.Join(root, name), name: name, lock: f}
 	if err = secureDir(l.dir, create); err != nil {
+		if allowAbsent && errors.Is(err, os.ErrNotExist) {
+			return l, nil
+		}
 		l.close()
 		return nil, err
 	}
@@ -165,7 +181,12 @@ func writePrivate(path string, data []byte) error {
 	return os.Rename(f.Name(), path)
 }
 func (l *location) read() (*State, error) {
-	b, err := secureRead(l.path("state.json"), 16384)
+	d, err := openPrivateDirectory(l.dir)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	b, err := privateReadAt(d, "state.json", 16384)
 	if err != nil {
 		return nil, err
 	}

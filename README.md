@@ -97,6 +97,24 @@ purge requires matching private state marker, device/inode, subordinate
 map digest, no symlink or mount and a bounded matching user namespace cleanup.
 Retains ownership metadata if incomplete.
 
+### Concurrent startup control (experimental)
+
+While another lifecycle command holds the root-wide lock, status reports a
+read-only identity snapshot rather than asserting Ready. A down request
+may ask the exact starting invocation to cancel over a private local
+authenticated abstract Unix socket, then waits for the existing lifecycle
+lock. It does not bypass that lock or signal the CLI. Generation changes
+(including a new target replacing initial absence or blank identity) cause
+refusal rather than stopping a replacement; retry explicitly. The down
+timeout covers socket, lock wait, stop and purge under one monotonic budget.
+A cancellation acknowledgement is not an assertion the cluster stopped.
+Up may still need its separate bounded scoped-stop cleanup allowance.
+A timed-out cleanup reports uncertainty and preserves metadata; short
+local filesystem operations are not hard-real-time bounded.
+
+This concurrency path has synthetic fake-manager and local socket tests;
+it is not independently verified against actual K3s yet.
+
 ## Development
 
     go test -race ./...
