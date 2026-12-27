@@ -35,6 +35,14 @@ func TestOptionalIPv6ListenerTable(t *testing.T) {
 		{name: "IPv6 wrong family", v4: v4, v6: tcp6Header + " 0: 0100007F:403B 00000000:0000 0A" + tcpCounters, fail: true},
 		{name: "IPv4 invalid state", v4: tcpHeader + " 0: 0100007F:403B 00000000:0000 QZ" + tcpCounters, v6: v6, fail: true},
 		{name: "IPv4 malformed tail", v4: tcpHeader + " 0: 0100007F:403B 00000000:0000 0A bogus bogus bogus 1000 0 42", v6: v6, fail: true},
+		{name: "truncated header", v4: "sl local_address rem_address st\n", v6: v6, fail: true},
+		{name: "header missing inode", v4: "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout\n", v6: v6, fail: true},
+		{name: "wrong header column", v4: "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt user timeout inode\n", v6: v6, fail: true},
+		{name: "IPv4 unknown FF state", v4: tcpHeader + " 0: 0100007F:403B 00000000:0000 FF" + tcpCounters, v6: v6, fail: true},
+		{name: "IPv6 sentinel 0E state", v4: tcpHeader, v6: tcp6Header + " 0: 00000000000000000000000001000000:403B 00000000000000000000000000000000:0000 0E" + tcpCounters, fail: true},
+		{name: "unknown state unrelated port", v4: tcpHeader + " 0: 0100007F:403C 00000000:0000 00" + tcpCounters, v6: v6, fail: true},
+		{name: "bound inactive not listener", v4: tcpHeader + " 0: 0100007F:403B 00000000:0000 0D" + tcpCounters, v6: tcp6Header},
+		{name: "established not listener", v4: tcpHeader + " 0: 0100007F:403B 00000000:0000 01" + tcpCounters, v6: tcp6Header},
 		{name: "IPv6 not a directory", v4: v4, v6err: syscall.ENOTDIR, fail: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -245,8 +246,11 @@ func parseListeners(raw string, port, addressWidth int) (bool, error) {
 	// read must not be mistaken for proof that a port is free/loopback.
 	lines := strings.Split(raw, "\n")
 	header := strings.Fields(lines[0])
-	if len(header) < 4 || header[0] != "sl" || header[1] != "local_address" ||
-		(header[2] != "rem_address" && header[2] != "remote_address") || header[3] != "st" {
+	// Linux tcp4_seq_show/tcp6_seq_show emit this complete common
+	// prefix, with different spellings for the remote address column.
+	if len(header) < 12 || header[0] != "sl" || header[1] != "local_address" ||
+		(header[2] != "rem_address" && header[2] != "remote_address") ||
+		!slices.Equal(header[3:12], []string{"st", "tx_queue", "rx_queue", "tr", "tm->when", "retrnsmt", "uid", "timeout", "inode"}) {
 		return false, errors.New("malformed proc TCP listener table header")
 	}
 	validHex := func(s string, width int) bool {
@@ -269,6 +273,14 @@ func parseListeners(raw string, port, addressWidth int) (bool, error) {
 		}
 		if len(f) < 10 || !validHex(f[3], 2) {
 			return false, errors.New("malformed proc TCP listener table row")
+		}
+		// Linux include/net/tcp_states.h enumerates 01..0D. 0D
+		// (bound inactive, inet_diag pseudo-state) is not a listener;
+		// 0A is LISTEN. Unknown/sentinel states are not evidence of
+		// a free port. Reject even when the row is for another port.
+		state, e := strconv.ParseUint(f[3], 16, 8)
+		if e != nil || state < 1 || state > 13 {
+			return false, errors.New("unknown proc TCP socket state")
 		}
 		index, ok := strings.CutSuffix(f[0], ":")
 		if _, e := strconv.ParseUint(index, 10, 64); !ok || e != nil {
@@ -296,7 +308,7 @@ func parseListeners(raw string, port, addressWidth int) (bool, error) {
 				return false, errors.New("malformed proc TCP listener numeric field")
 			}
 		}
-		if strings.ToUpper(f[3]) != "0A" || p != want {
+		if state != 10 || p != want {
 			continue
 		}
 		if addr != "0100007F" && addr != "00000000000000000000000001000000" {

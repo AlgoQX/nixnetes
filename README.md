@@ -93,6 +93,12 @@ A changed or linked data path retains metadata and refuses nested access.
 The listener check requires procfs and a valid TCP table. An unavailable
 IPv6 TCP table (ENOENT only) is supported; missing IPv4, permission and
 other read failures, malformed tables or non-loopback listeners fail closed.
+Only the known complete Linux TCP common header through inode and known
+states 01–0D are accepted; 0A is LISTEN, 0D is the bound-inactive diagnostic
+state. Unrecognized future table layouts/states require review, not an
+assumption that a port is free. See [kernel TCP states](https://github.com/torvalds/linux/blob/v6.18/include/net/tcp_states.h),
+[IPv4 proc formatter](https://github.com/torvalds/linux/blob/v6.18/net/ipv4/tcp_ipv4.c#L2792-L2814)
+and [IPv6 proc formatter](https://github.com/torvalds/linux/blob/v6.18/net/ipv6/tcp_ipv6.c#L2140-L2163).
 Attached/bundled shorthand flags or underscores in long option names are not accepted; use canonical flags and separate values. Host
 plugins, external editor and kuberc preferences are disabled. The
 readiness client runs the executable directly without a shell. Its process
