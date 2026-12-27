@@ -61,10 +61,14 @@ to the new directory. No old copy-up links are recreated. State beneath
 managed state or port-driver socket.
 
 An explicitly specified, namespace-local resolver file uses a reserved
-TEST-NET upstream address, with no real external gateway. The file
-covers RootlessKit's resolver bind without changing its backing file.
+TEST-NET upstream address, with no real external gateway. For RootlessKit's network-none path, a missing or copied resolver leaf
+(including dangling symlinks) is replaced only inside verified private /etc.
+Unexpected real files or mounts are refused, and the new file is verified
+against its opened descriptor. No original target is opened or changed.
 This avoids K3s's automatic public resolver fallback; Go DNS is selected
-as defense in depth. Cluster-local CoreDNS and both stock K3s versions
+as defense in depth, not a general NSS restriction: cgo helpers can still
+consult other services (for example SSSD under /var/lib). The claim is
+limited to canonical runtime IPC and the explicit DNS input. Cluster-local CoreDNS and both stock K3s versions
 still require real acceptance.
 
 This limits **canonical** runtime path exposure, not arbitrary host

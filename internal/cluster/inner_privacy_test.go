@@ -29,7 +29,7 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 	if err != nil {
 		t.Skip("stat unavailable")
 	}
-	for _, mode := range []string{"symlink", "dangling", "absent", "empty", "file", "nonempty", "mounted", "nested-mount", "bad-parent", "mixed-mount", "unowned", "home-nonempty", "home-dangling", "bad-proc", "bad-supervisor", "bad-var-run", "bad-supervisor-root", "ambiguous-mount", "reuse-runtime", "fresh-alias-mismatch", "fresh-options", "resolver-mismatch"} {
+	for _, mode := range []string{"symlink", "dangling", "absent", "empty", "file", "nonempty", "mounted", "nested-mount", "bad-parent", "mixed-mount", "unowned", "home-nonempty", "home-dangling", "bad-proc", "bad-supervisor", "bad-var-run", "bad-supervisor-root", "ambiguous-mount", "reuse-runtime", "fresh-alias-mismatch", "fresh-options", "resolver-mismatch", "resolver-absolute", "resolver-relative-run", "resolver-dangling", "resolver-absent", "resolver-real-file", "resolver-directory", "resolver-mounted", "resolver-submount"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			root, err := filepath.EvalSymlinks(root)
@@ -60,7 +60,35 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 			put(asset, "host asset must remain untouched\n", 0700)
 			put(filepath.Join(foreignHome, "sentinel"), "host home must remain untouched\n", 0600)
 			put(filepath.Join(safe, "dev/kmsg"), "", 0600)
-			put(filepath.Join(safe, "etc/resolv.conf"), "old resolver\n", 0644)
+			resolver := filepath.Join(safe, "etc/resolv.conf")
+			copyUpResolver := filepath.Join(safe, "etc/.ro-synthetic/resolv.conf")
+			if err := os.MkdirAll(filepath.Dir(copyUpResolver), 0700); err != nil {
+				t.Fatal(err)
+			}
+			put(copyUpResolver, "old resolver\n", 0644)
+			put(filepath.Join(safe, "run/foreign-resolver"), "old runtime resolver\n", 0644)
+			switch mode {
+			case "resolver-absent":
+			case "resolver-real-file":
+				put(resolver, "untrusted real resolver\n", 0644)
+			case "resolver-directory":
+				if err := os.Mkdir(resolver, 0700); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				target := ".ro-synthetic/resolv.conf"
+				switch mode {
+				case "resolver-absolute":
+					target = filepath.Join(safe, "run/foreign-resolver")
+				case "resolver-relative-run":
+					target = "../run/foreign-resolver"
+				case "resolver-dangling":
+					target = filepath.Join(host, "never-existed")
+				}
+				if err := os.Symlink(target, resolver); err != nil {
+					t.Fatal(err)
+				}
+			}
 			put(filepath.Join(safe, "run", "host-socket-sentinel"), "must remain hidden\n", 0600)
 			alias := filepath.Join(safe, "var/run")
 			aliasTarget := filepath.Join(safe, "run")
@@ -127,12 +155,14 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 esac`)
 			mock("stat", `case "$2" in
 %a:%u) if [[ "${@: -1}" = "$SAFE/run" ]]; then echo 755:0; else echo 700:0; fi;;
+%a:%u:%h) echo 644:0:1;;
 %d:%i)
  path="${@: -1}"
  if [[ "$path" = "/proc/1/root/run" ]]; then
   if [[ "$MOCK_MODE" = bad-supervisor-root || ( "$MOCK_MODE" = fresh-alias-mismatch && -d "$SAFE/run-old" ) ]]; then echo 9:9; exit; fi
   path="$SAFE/run"
  fi
+ if [[ "$MOCK_MODE" = resolver-mismatch && "$path" = /proc/*/fd/* ]]; then echo 9:9; exit; fi
  exec "$REAL_STAT" -Lc '%d:%i' -- "$path";;
 %u) if [[ "$MOCK_MODE" = unowned && "${@: -1}" = "$LEAF" ]]; then echo 123; else echo 0; fi;;
 *) exit 1;;
@@ -142,7 +172,7 @@ case "$3" in
 PROPAGATION) echo private;;
 TARGET)
  printf '%s\n' / "$SAFE/etc" "$SAFE/run" "$SAFE/var/lib" "$SAFE/var/log"
- case "$MOCK_MODE" in mounted) printf '%s\n' "$LEAF";; nested-mount) printf '%s\n' "$LEAF/k3s";; esac
+ case "$MOCK_MODE" in mounted) printf '%s\n' "$LEAF";; nested-mount) printf '%s\n' "$LEAF/k3s";; resolver-mounted) printf '%s\n' "$SAFE/etc/resolv.conf";; resolver-submount) printf '%s\n' "$SAFE/etc/resolv.conf/foreign";; esac
  ;;
 TARGET,FSTYPE,PROPAGATION,ID,OPTIONS)
  mid="$5"
@@ -150,8 +180,8 @@ TARGET,FSTYPE,PROPAGATION,ID,OPTIONS)
  if [[ "$arg" = /proc ]]; then
   fs=proc
   if [[ "$MOCK_MODE" = bad-proc ]]; then fs=tmpfs; fi
- elif [[ "$arg" = "$SAFE/etc/resolv.conf" && ! -e "$SAFE/run/nixnetes-home/resolv.conf" ]]; then
-  fs=ext4
+ elif [[ "$arg" = "$SAFE/etc/resolv.conf" ]]; then
+  arg="$SAFE/etc"
  elif [[ "$arg" = "$SAFE/run" && -d "$SAFE/run-old" && "$MOCK_MODE" = fresh-options ]]; then
   opts=rw
  fi
@@ -180,10 +210,6 @@ if [[ "$1" = -t && "${@: -1}" = "$SAFE/run" ]]; then
  if [[ "$MOCK_MODE" = reuse-runtime ]]; then exit; fi
  mv "$SAFE/run" "$SAFE/run-old"
  mkdir -m 0755 "$SAFE/run"
-elif [[ "$1" = --bind && "${@: -1}" = "$SAFE/etc/resolv.conf" ]]; then
- if [[ "$MOCK_MODE" = resolver-mismatch ]]; then exit; fi
- mv "$SAFE/etc/resolv.conf" "$SAFE/etc/resolv-old"
- ln "$2" "$SAFE/etc/resolv.conf"
 fi`)
 			// The stand-in confirms the child server inherits no host home/cache
 			// lookup, and that the host fallback is absent at its normal path.
@@ -195,8 +221,8 @@ fi`)
 [[ ! -e "$SAFE/run/host-socket-sentinel" && -e "$SAFE/run-old/host-socket-sentinel" ]]
 [[ -d "$SAFE/run/nscd" && "$GODEBUG" = netdns=go ]]
 [[ ! -v LISTEN_FDS && ! -v NOTIFY_SOCKET && ! -v SSH_AUTH_SOCK ]]
-[[ "$*" = *"--resolv-conf $HOME/resolv.conf"* ]]
-[[ "$(cat "$HOME/resolv.conf")" = $'nameserver 192.0.2.1\noptions timeout:1 attempts:1' ]]
+[[ "$*" = *"--resolv-conf $SAFE/etc/resolv.conf"* ]]
+[[ ! -L "$SAFE/etc/resolv.conf" && "$(cat "$SAFE/etc/resolv.conf")" = $'nameserver 192.0.2.1\noptions timeout:1 attempts:1' ]]
 mkdir -p "$HOME/.kube"
 ln -s "$DATA/kubeconfig" "$HOME/.kube/config"
 printf 'server invoked\n' > "$EXECUTED"`)
@@ -214,7 +240,7 @@ printf 'server invoked\n' > "$EXECUTED"`)
 			cmd := exec.Command(bash, testScript, data, "nn-0123456789ab", "net:[1]", "mnt:[2]", "user:[3]", "pid:[4]")
 			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "REAL_READLINK="+readlink, "REAL_STAT="+realStat, "MOCK_MODE="+mode, "LEAF="+leaf, "SAFE="+safe, "DATA="+data, "MUTATION="+mutation, "EXECUTED="+executed, "NIXNETES_K3S="+filepath.Join(bin, "k3s"), "HOME="+foreignHome, "XDG_RUNTIME_DIR="+foreignHome, "XDG_CONFIG_HOME="+foreignHome, "XDG_CACHE_HOME="+foreignHome, "XDG_STATE_HOME="+foreignHome, "XDG_DATA_HOME="+foreignHome, "XDG_CONFIG_DIRS="+foreignHome, "XDG_DATA_DIRS="+foreignHome, "LISTEN_FDS=2", "NOTIFY_SOCKET="+foreignHome, "SSH_AUTH_SOCK="+foreignHome)
 			out, err := cmd.CombinedOutput()
-			success := mode == "symlink" || mode == "dangling" || mode == "absent" || mode == "empty" || mode == "home-dangling"
+			success := mode == "symlink" || mode == "dangling" || mode == "absent" || mode == "empty" || mode == "home-dangling" || mode == "resolver-absolute" || mode == "resolver-relative-run" || mode == "resolver-dangling" || mode == "resolver-absent"
 			if success {
 				if err != nil {
 					t.Fatalf("private replacement failed: %v %s", err, out)
@@ -222,7 +248,7 @@ printf 'server invoked\n' > "$EXECUTED"`)
 				if _, err := os.Stat(executed); err != nil {
 					t.Fatal(err)
 				}
-				if got, err := os.ReadFile(filepath.Join(safe, "etc/resolv-old")); err != nil || string(got) != "old resolver\n" {
+				if got, err := os.ReadFile(copyUpResolver); err != nil || string(got) != "old resolver\n" {
 					t.Fatalf("original resolver changed: %q %v", got, err)
 				}
 				if target, err := os.Readlink(filepath.Join(home, ".kube/config")); err != nil || target != filepath.Join(data, "kubeconfig") {
@@ -244,6 +270,16 @@ printf 'server invoked\n' > "$EXECUTED"`)
 				}
 				if got, err := os.ReadFile(filepath.Join(safe, "proc/sys/net/ipv4/ip_forward")); !postMutation && (err != nil || string(got) != "0\n") {
 					t.Fatalf("sysctl fixture changed: %q %v", got, err)
+				}
+				if mode == "resolver-real-file" {
+					if got, err := os.ReadFile(resolver); err != nil || string(got) != "untrusted real resolver\n" {
+						t.Fatalf("unexpected resolver modified: %q %v", got, err)
+					}
+				}
+				if mode == "resolver-directory" {
+					if got, err := os.Stat(resolver); err != nil || !got.IsDir() {
+						t.Fatalf("unexpected resolver directory modified: %v", err)
+					}
 				}
 				if mode == "file" {
 					if got, err := os.ReadFile(leaf); err != nil || string(got) != "foreign file\n" {
@@ -273,6 +309,12 @@ printf 'server invoked\n' > "$EXECUTED"`)
 			oldRun := filepath.Join(safe, "run-old")
 			if _, err := os.Stat(oldRun); os.IsNotExist(err) {
 				oldRun = filepath.Join(safe, "run")
+			}
+			if got, err := os.ReadFile(copyUpResolver); err != nil || string(got) != "old resolver\n" {
+				t.Fatalf("copy-up resolver target changed: %q %v", got, err)
+			}
+			if got, err := os.ReadFile(filepath.Join(oldRun, "foreign-resolver")); err != nil || string(got) != "old runtime resolver\n" {
+				t.Fatalf("runtime resolver target changed: %q %v", got, err)
 			}
 			if got, err := os.ReadFile(filepath.Join(oldRun, "host-socket-sentinel")); err != nil || string(got) != "must remain hidden\n" {
 				t.Fatalf("original runtime sentinel changed: %q %v", got, err)

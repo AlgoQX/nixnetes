@@ -67,6 +67,36 @@ runtime_aliases(){
   [[ "$(readlink -f -- /var/run)" = /run ]] || fail 'unsupported /var/run alias'
   [[ "$(stat -Lc '%d:%i' -- /var/run)" = "$inode" && "$(stat -Lc '%d:%i' -- /proc/1/root/run)" = "$inode" ]] || fail 'runtime alias identity mismatch'
 }
+# RootlessKit --net=none preserves copied /etc symlinks (there is no
+# generated resolver bind in that path). Inspect only the leaf and its
+# enclosing private tmpfs; never dereference a copied/dangling resolver.
+resolver_preflight(){
+  local mounts target
+  private_parent /etc
+  active_mount /etc /etc tmpfs
+  mounts="$(findmnt -rn -o TARGET)" || fail 'unable to inspect resolver mount entries'
+  [[ -n "$mounts" ]] || fail 'empty mount table for resolver'
+  while IFS= read -r target; do
+    case "$target" in /etc/resolv.conf|/etc/resolv.conf/*) fail 'unexpected mounted resolver entry';; esac
+  done <<< "$mounts"
+  [[ -L /etc/resolv.conf || ! -e /etc/resolv.conf ]] || fail 'unexpected non-symlink resolver entry'
+}
+install_offline_resolver(){
+  local resolver=/etc/resolv.conf fd inode descriptor_inode
+  resolver_preflight
+  if [[ -L "$resolver" ]]; then rm -- "$resolver"; fi
+  [[ ! -e "$resolver" && ! -L "$resolver" ]] || fail 'resolver replacement entry not absent'
+  # Noclobber, never modify an old backing file. The enclosing /etc is
+  # verified private and only trusted namespace processes exist here.
+  ( set -C; printf 'nameserver 192.0.2.1\noptions timeout:1 attempts:1\n' > "$resolver" ) || fail 'cannot create private resolver'
+  [[ -f "$resolver" && ! -L "$resolver" && "$(stat -c '%a:%u:%h' -- "$resolver")" = 644:0:1 ]] || fail 'unsafe new resolver'
+  active_mount "$resolver" /etc tmpfs
+  exec {fd}< "$resolver" || fail 'cannot open private resolver'
+  inode="$(stat -Lc '%d:%i' -- "$resolver")" || fail 'resolver identity unreadable'
+  descriptor_inode="$(stat -Lc '%d:%i' -- "/proc/$$/fd/$fd")" || fail 'resolver descriptor identity unreadable'
+  exec {fd}<&-
+  [[ "$inode" =~ ^[0-9]+:[0-9]+$ && "$inode" = "$descriptor_inode" ]] || fail 'offline resolver identity mismatch'
+}
 runtime_preflight(){
   [[ -d /proc && ! -L /proc && "$(readlink -f -- /proc)" = /proc ]] || fail 'noncanonical procfs'
   active_mount /proc /proc proc
@@ -75,14 +105,13 @@ runtime_preflight(){
   old_runtime="$(stat -Lc '%d:%i' -- /run)" || fail 'runtime identity unreadable'
   [[ "$old_runtime" =~ ^[0-9]+:[0-9]+$ ]] || fail 'invalid runtime identity'
   runtime_aliases "$old_runtime"
-  [[ -f /etc/resolv.conf && ! -L /etc/resolv.conf && "$(readlink -f -- /etc/resolv.conf)" = /etc/resolv.conf ]] || fail 'unexpected resolver mount entry'
-  active_mount /etc/resolv.conf /etc/resolv.conf ""
+  resolver_preflight
 }
 fresh_runtime(){
   local new_runtime entries
   # Only after preflight, inside the already private child mount namespace.
-  # The RootlessKit state/socket and generated hosts file live in managed data,
-  # not here. Never recreate the copy-up links to the old /run.
+  # RootlessKit state and port-driver sockets live in managed data, not
+  # here. Never recreate the copy-up links to the old /run.
   mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs /run
   active_mount /run /run tmpfs fresh
   new_runtime="$(stat -Lc '%d:%i' -- /run)" || fail 'new runtime identity unreadable'
@@ -171,14 +200,10 @@ export XDG_CONFIG_DIRS="$XDG_CONFIG_HOME" XDG_DATA_DIRS="$XDG_DATA_HOME"
 # Explicit offline upstream avoids the stock K3s public DNS fallback. The
 # TEST-NET address has no real gateway in this isolated network. CoreDNS
 # may still serve cluster-local records; external lookup is intentionally
-# unavailable. Bind over the existing private resolver mount, never edit
-# its backing file. Go's DNS resolver avoids optional host NSS IPC.
-resolver="$HOME/resolv.conf"
-printf 'nameserver 192.0.2.1\noptions timeout:1 attempts:1\n' > "$resolver"
-chmod 0644 -- "$resolver"
-mount --bind "$resolver" /etc/resolv.conf
-active_mount /etc/resolv.conf /etc/resolv.conf tmpfs
-[[ "$(stat -Lc '%d:%i' -- "$resolver")" = "$(stat -Lc '%d:%i' -- /etc/resolv.conf)" ]] || fail 'offline resolver identity mismatch'
+# unavailable. Replace only the copied leaf in verified private /etc,
+# never its original target. Go DNS avoids optional host NSS IPC.
+install_offline_resolver
+resolver=/etc/resolv.conf
 export GODEBUG=netdns=go
 exec "$NIXNETES_K3S" server --config "$data/config.yaml" --data-dir "$data/k3s" \
   --write-kubeconfig "$data/kubeconfig" --write-kubeconfig-mode 0600 --resolv-conf "$resolver" \
