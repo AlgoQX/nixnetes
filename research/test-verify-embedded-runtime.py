@@ -383,10 +383,74 @@ class EmbeddedTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "non-root-owned"):
                     mod.verify_finished(*args)
 
+    def test_wrapper_pin_is_enforced_in_build_and_finished_checks(self):
+        store = self.base / "wrapper-test-store"
+        runtime = store / "runtime"
+        wrapper = runtime / "bin/k3s"
+        outer = runtime / "bin/.k3s-wrapped"
+        cni = store / "cni/bin/cni"
+        shim = store / "shim/bin/containerd-shim-runc-v2"
+        wrapper_bytes = b"#!/bin/sh\nexit 0\n"  # data only; never executed
+        payloads = {wrapper: wrapper_bytes, outer: b"synthetic elf",
+                    cni: b"synthetic cni", shim: b"synthetic shim"}
+        for path, data in payloads.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            path.chmod(0o555)
+        os.link(wrapper, self.base / "deduplicated-wrapper")
+        self.assertEqual(wrapper.stat().st_nlink, 2)
+        dirs = [runtime, runtime / "bin", cni.parent.parent, cni.parent,
+                shim.parent.parent, shim.parent]
+        for path in dirs:
+            path.chmod(0o555)
+        version = "1.35.10+k3s1"
+        pin = dict(mod.PINS[version], runtime_path=str(runtime),
+                   wrapper=(len(wrapper_bytes), sha(wrapper_bytes)),
+                   outer=sha(payloads[outer]), shim=sha(payloads[shim]))
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(mod, "STORE_ROOT", store))
+                stack.enter_context(patch.object(mod, "TRUSTED_UID", os.getuid()))
+                stack.enter_context(patch.object(mod, "CNI", sha(payloads[cni])))
+                stack.enter_context(patch.dict(mod.PINS, {version: pin}))
+                with patch.object(mod.subprocess, "run",
+                                  side_effect=AssertionError("verification executed wrapper")):
+                    for finished in (False, True):
+                        with self.subTest(finished=finished):
+                            self.assertEqual(mod.verify_pinned_runtime(version, runtime, cni, shim,
+                                                                      finished=finished), wrapper)
+                            with self.assertRaisesRegex(ValueError, "runtime store output path mismatch"):
+                                mod.verify_pinned_runtime(version, store / "different-runtime", cni, shim,
+                                                          finished=finished)
+                            # Same-size substitution would defeat mode/size-only trust.
+                            wrapper.chmod(0o755)
+                            wrapper.write_bytes(wrapper_bytes.replace(b"exit 0", b"exit 1"))
+                            wrapper.chmod(0o555)
+                            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                                mod.verify_pinned_runtime(version, runtime, cni, shim, finished=finished)
+                            wrapper.chmod(0o755)
+                            wrapper.write_bytes(wrapper_bytes + b"#extra\n")
+                            wrapper.chmod(0o555)
+                            with self.assertRaisesRegex(ValueError, "file size"):
+                                mod.verify_pinned_runtime(version, runtime, cni, shim, finished=finished)
+                            wrapper.chmod(0o755)
+                            wrapper.write_bytes(wrapper_bytes)
+                            with self.assertRaises(ValueError):
+                                mod.verify_pinned_runtime(version, runtime, cni, shim, finished=finished)
+                            wrapper.chmod(0o555)
+                            self.assertEqual(mod.verify_pinned_runtime(version, runtime, cni, shim,
+                                                                      finished=finished), wrapper)
+        finally:
+            for path in dirs:
+                path.chmod(0o755)
+
     def test_report_pins_have_expected_shape(self):
         self.assertEqual(set(mod.PINS), {"1.35.10+k3s1", "1.36.6+k3s1"})
-        for pin in mod.PINS.values():
-            for digest in [pin["asset"], pin["outer"], pin["k3s"][1], pin["links"][1], pin["shim"], pin["sums"], mod.CHECK, mod.CNI]:
+        for version, pin in mod.PINS.items():
+            self.assertRegex(pin["runtime_path"], r"^/nix/store/[0-9a-z]{32}-k3s-")
+            self.assertTrue(pin["runtime_path"].endswith("-k3s-" + version))
+            self.assertGreater(pin["wrapper"][0], 0)
+            for digest in [pin["asset"], pin["outer"], pin["wrapper"][1], pin["k3s"][1], pin["links"][1], pin["shim"], pin["sums"], mod.CHECK, mod.CNI]:
                 self.assertEqual(len(digest), 64)
                 int(digest, 16)
             dirs, files, links = mod.inventory(pin, Path("/nix/store/cni"), Path("/nix/store/shim"))

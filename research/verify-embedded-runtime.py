@@ -42,6 +42,8 @@ CHECK = "6bcb732ad5185b8e6589d38b2d21a67c677b45336e418dddba027283ebfea5d4"
 CNI = "8d1b09b44d023060fda168da00e58cab0a82ebf6508e8ffb344bbbed93ebefa2"
 PINS = {
     "1.35.10+k3s1": {
+        "runtime_path": "/nix/store/fczr2jvsz4jfjmlfdkwkbwqawr4ig1za-k3s-1.35.10+k3s1",
+        "wrapper": (16264, "accd2b663ab4856766fa6aa2bf96cfbbf04444dbb8cdc0ff366c09f77dd928f7"),
         "asset": "8c448c5782b6d648274a9cc16af4e1ba507ec8d0ebba87d3eaf66a8bee4140cc",
         "outer": "b36d68770d5c1e7b2f372b6a7f78177dbe1f5f5b18e0579039caf02323d97117",
         "k3s": (320964328, "5a8fa32faee8e5e4a4c3c52ae25a413aedd897b806f2924772faaad574442835"),
@@ -50,6 +52,8 @@ PINS = {
         "shim": "b0f2f936277527dbb65a89ebb85a91571a611abf87b20f07cd0cfd03cd92a8b9",
     },
     "1.36.6+k3s1": {
+        "runtime_path": "/nix/store/a2y6xy1y8jyi0gypyrqs5b4jmjhkd54d-k3s-1.36.6+k3s1",
+        "wrapper": (16264, "e98a3a9131f3e200a19715183395eb162a38456c464ac4a02d3008a679751414"),
         "asset": "880d831b7dc85216c2a39ddbd96db6480e27a3a200fd3ff71a38728d07e08ea6",
         "outer": "f6cfea94a8e0c4dfad6784683226708845623aac3adfeee960ac99ea48dcf10f",
         "k3s": (325975688, "c71452cb1212c5a1ddedb37e04c2b205b4a9f5323491d1c1e580435128fcf966"),
@@ -93,13 +97,17 @@ def digest(path: Path, expected_size: int | None = None, *, singleton: bool = Fa
         return h.hexdigest()
 
 
-def store_regular(path: Path, expected_hash: str | None = None, *, finished: bool = False) -> None:
-    if not path.is_absolute() or not str(path).startswith("/nix/store/") or path.resolve(strict=True) != path:
+def store_regular(path: Path, expected_hash: str, *, expected_size: int | None = None,
+                  finished: bool = False) -> None:
+    if not path.is_absolute() or STORE_ROOT not in path.parents or path.resolve(strict=True) != path:
         fail("noncanonical pinned store executable")
     st = path.lstat()
     if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o555:
         fail("pinned store executable is not regular and immutable")
-    if expected_hash is not None and digest(path, finished_mode=0o555 if finished else None) != expected_hash:
+    # Every executable must have an independent expected digest. Never
+    # treat a trusted-looking path or a self-reported kit hash as the pin.
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_hash) or digest(
+            path, expected_size, finished_mode=0o555 if finished else None) != expected_hash:
         fail("pinned store executable digest mismatch")
 
 
@@ -345,6 +353,11 @@ def require_finished_target(path: Path) -> None:
 
 def verify_pinned_runtime(version: str, runtime: Path, cni: Path, shim: Path, *, finished: bool = False) -> Path:
     pin = PINS[version]
+    # wrapProgram embeds the exact runtime output path. Check that the
+    # outer ELF being verified is the wrapper's actual fixed target, not a
+    # same-byte copy of the wrapper in a different package.
+    if runtime != Path(pin["runtime_path"]):
+        fail("pinned runtime store output path mismatch")
     executable = runtime / "bin/k3s"
     outer = runtime / "bin/.k3s-wrapped"
     if finished:
@@ -352,7 +365,8 @@ def verify_pinned_runtime(version: str, runtime: Path, cni: Path, shim: Path, *,
             require_finished_target(path)
     # Wrapper is never executed in finished verification. The underlying
     # pinned binaries are checked through their trusted FDs.
-    store_regular(executable, finished=finished)
+    wrapper_size, wrapper_hash = pin["wrapper"]
+    store_regular(executable, wrapper_hash, expected_size=wrapper_size, finished=finished)
     store_regular(outer, pin["outer"], finished=finished)
     store_regular(cni, CNI, finished=finished)
     store_regular(shim, pin["shim"], finished=finished)

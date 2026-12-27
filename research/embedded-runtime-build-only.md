@@ -49,9 +49,19 @@ new evidence, not a relaxed allowlist.
 
 ## Builder protocol
 
-1. Match pin and exact real outer `.k3s-wrapped` digest, store-owned executable
-   mode, CNI and shim exact content digests and paths from runtime passthru.
-   Nix store package identity supplies wrapper and closure provenance.
+1. Match the exact x86_64-linux Nixpkgs runtime output path and the real
+   `bin/k3s` wrapper's exact length and SHA-256, plus the outer
+   `.k3s-wrapped` ELF digest, immutable executable modes, CNI/shim exact
+   content digests and paths from runtime passthru. Independent lab
+   measurements agreed across the realized outputs and verified official
+   cache archives; both wrapper ELFs were root-owned mode 0555 and 16,264
+   bytes (finished files may be deduplicated). Exact path/size/hash pins
+   are in source, never supplied by the kit's own provenance. The wrapper
+   embeds store paths, so even another output with the same wrapper bytes
+   is refused. A different closure requires new independent pins; no claim
+   of portability beyond these exact pinned x86_64-linux outputs. Dynamic
+   dependency trust remains the genuine protected Nix daemon store.
+   Existing provenance format 1 remains unchanged.
 2. Refuse a visible global K3s data directory: upstream can fall back to it.
    Run only pinned wrapper `ctr --version` with isolated scratch HOME, TMPDIR,
    K3S_DATA_DIR and empty config; no credentials or inherited PATH. Actual
@@ -100,8 +110,8 @@ either an ordinary initial-namespace user or initial-namespace root.
 This is not proof against a malicious host administrator or hostile
 idmapped store/mount configuration, and the trusted daemon-store
 assumption still applies. Finished verification never executes the wrapper.
-It re-verifies the pinned upstream outer,
-CNI and shim binaries, exact manifest, entire asset inventory, immutable modes,
+It re-verifies the pinned runtime output path, wrapper length and hash,
+upstream outer, CNI and shim binaries, exact manifest, entire asset inventory, immutable modes,
 sizes, bytes and link targets. The fresh build path never enables that exception.
 No source or store writes are performed by finished verification. Its ownership, hash/path
 and mode constraints do not make arbitrary writable trees trusted or prove
