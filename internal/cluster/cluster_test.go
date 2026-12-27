@@ -274,18 +274,23 @@ printf 'ip mutation' > "$SENTINEL"; exit 99`)
 		})
 	}
 }
+
+const tcpHeader = "  sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n"
+const tcp6Header = "  sl local_address remote_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n"
+const tcpCounters = " 00000000:00000000 00:00000000 00000000 1000 0 42\n"
+
 func TestListenerBinding(t *testing.T) {
-	good := " 0: 0100007F:403B 00000000:0000 0A "
-	if found, e := parseListeners(good, 16443); !found || e != nil {
+	good := tcpHeader + " 0: 0100007F:403B 00000000:0000 0A" + tcpCounters
+	if found, e := parseListeners(good, 16443, 8); !found || e != nil {
 		t.Fatalf("%t %v", found, e)
 	}
-	if _, e := parseListeners(" 0: 00000000:403B 00000000:0000 0A ", 16443); e == nil {
+	if _, e := parseListeners(tcpHeader+" 0: 00000000:403B 00000000:0000 0A"+tcpCounters, 16443, 8); e == nil {
 		t.Fatal("wildcard accepted")
 	}
-	if _, e := parseListeners(" 0: 00000000000000000000000000000000:403B 00000000:0000 0A ", 16443); e == nil {
+	if _, e := parseListeners(tcp6Header+" 0: 00000000000000000000000000000000:403B 00000000000000000000000000000000:0000 0A"+tcpCounters, 16443, 32); e == nil {
 		t.Fatal("IPv6 wildcard accepted")
 	}
-	if found, e := parseListeners(good, 18080); found || e != nil {
+	if found, e := parseListeners(good, 18080, 8); found || e != nil {
 		t.Fatalf("%t %v", found, e)
 	}
 }

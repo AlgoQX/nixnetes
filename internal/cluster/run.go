@@ -237,16 +237,66 @@ func preflight(m manager, memory int) (string, error) {
 
 // Inspect host kernel listening sockets. An unexpected external listener on a
 // selected port is a hard failure, not proof of rootless isolation.
-func parseListeners(raw string, port int) (bool, error) {
+func parseListeners(raw string, port, addressWidth int) (bool, error) {
+	if !validPort(port) || (addressWidth != 8 && addressWidth != 32) {
+		return false, errors.New("invalid listener table parameters")
+	}
+	// Require the actual proc table header. An empty/truncated/malformed
+	// read must not be mistaken for proof that a port is free/loopback.
+	lines := strings.Split(raw, "\n")
+	header := strings.Fields(lines[0])
+	if len(header) < 4 || header[0] != "sl" || header[1] != "local_address" ||
+		(header[2] != "rem_address" && header[2] != "remote_address") || header[3] != "st" {
+		return false, errors.New("malformed proc TCP listener table header")
+	}
+	validHex := func(s string, width int) bool {
+		if len(s) != width {
+			return false
+		}
+		_, e := hex.DecodeString(s)
+		return e == nil
+	}
+	endpoint := func(s string) (string, string, bool) {
+		addr, p, ok := strings.Cut(s, ":")
+		return strings.ToUpper(addr), strings.ToUpper(p), ok && validHex(addr, addressWidth) && validHex(p, 4)
+	}
 	want := fmt.Sprintf("%04X", port)
 	found := false
-	for _, line := range strings.Split(raw, "\n") {
+	for _, line := range lines[1:] {
 		f := strings.Fields(line)
-		if len(f) < 4 || f[3] != "0A" {
+		if len(f) == 0 {
 			continue
 		}
-		addr, p, ok := strings.Cut(f[1], ":")
-		if !ok || p != want {
+		if len(f) < 10 || !validHex(f[3], 2) {
+			return false, errors.New("malformed proc TCP listener table row")
+		}
+		index, ok := strings.CutSuffix(f[0], ":")
+		if _, e := strconv.ParseUint(index, 10, 64); !ok || e != nil {
+			return false, errors.New("malformed proc TCP listener slot")
+		}
+		addr, p, ok := endpoint(f[1])
+		_, _, remoteOK := endpoint(f[2])
+		if !ok || !remoteOK {
+			return false, errors.New("malformed proc TCP listener endpoint")
+		}
+		// Validate the common queue/timer/retransmission and numeric fields.
+		// Ignore optional kernel-version-specific fields after the inode.
+		q1, q2, queuesOK := strings.Cut(f[4], ":")
+		t1, t2, timerOK := strings.Cut(f[5], ":")
+		if !queuesOK || !validHex(q1, 8) || !validHex(q2, 8) ||
+			!timerOK || !validHex(t1, 2) || len(t2) < 8 || len(t2) > 16 ||
+			!validHex(f[6], 8) {
+			return false, errors.New("malformed proc TCP listener counters")
+		}
+		if _, e := strconv.ParseUint(t2, 16, 64); e != nil {
+			return false, errors.New("malformed proc TCP listener timer")
+		}
+		for _, field := range f[7:10] {
+			if _, e := strconv.ParseUint(field, 10, 64); e != nil {
+				return false, errors.New("malformed proc TCP listener numeric field")
+			}
+		}
+		if strings.ToUpper(f[3]) != "0A" || p != want {
 			continue
 		}
 		if addr != "0100007F" && addr != "00000000000000000000000001000000" {
@@ -256,20 +306,39 @@ func parseListeners(raw string, port int) (bool, error) {
 	}
 	return found, nil
 }
-func loopbackState(port int) (bool, error) {
+
+func loopbackStateFrom(port int, read func(string) ([]byte, error)) (bool, error) {
 	found := false
-	for _, path := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
-		b, e := os.ReadFile(path)
+	for _, table := range []struct {
+		path  string
+		width int
+	}{
+		{"/proc/net/tcp", 8},
+		{"/proc/net/tcp6", 32},
+	} {
+		b, e := read(table.path)
+		// On a kernel with IPv6 unavailable /proc/net/tcp6 may not
+		// exist. Only this exact optional table's ENOENT is benign.
+		if table.path == "/proc/net/tcp6" && errors.Is(e, os.ErrNotExist) {
+			continue
+		}
 		if e != nil {
 			return false, e
 		}
-		yes, e := parseListeners(string(b), port)
+		yes, e := parseListeners(string(b), port, table.width)
 		if e != nil {
 			return false, e
 		}
 		found = found || yes
 	}
 	return found, nil
+}
+func loopbackState(port int) (bool, error) {
+	var fs syscall.Statfs_t
+	if e := syscall.Statfs("/proc/net", &fs); e != nil || uint64(fs.Type) != 0x9fa0 {
+		return false, errors.New("proc TCP listener tables unavailable or not procfs")
+	}
+	return loopbackStateFrom(port, os.ReadFile)
 }
 func checkFreePorts(a, b int) error {
 	var ls []net.Listener

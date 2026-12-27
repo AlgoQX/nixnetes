@@ -90,6 +90,9 @@ Credential export and teardown anchor the cluster/data directories with
 relative no-follow opens, verify the recorded data inode/device and
 ownership marker, and use descriptor-relative read, replace and unlink.
 A changed or linked data path retains metadata and refuses nested access.
+The listener check requires procfs and a valid TCP table. An unavailable
+IPv6 TCP table (ENOENT only) is supported; missing IPv4, permission and
+other read failures, malformed tables or non-loopback listeners fail closed.
 Attached/bundled shorthand flags or underscores in long option names are not accepted; use canonical flags and separate values. Host
 plugins, external editor and kuberc preferences are disabled. The
 readiness client runs the executable directly without a shell. Its process
