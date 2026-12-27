@@ -213,11 +213,10 @@ func preflightPurgeMetadata(l *location, s *State, allowData, allowExports bool)
 		}
 	}
 	names, e := cluster.Readdirnames(129)
-	if e != nil && e != io.EOF {
+	// A generic private write stage is ambiguous (admin export or state).
+	// Refuse it before inspecting or removing any metadata target.
+	if e = checkInterruptedPrivateStages(names, e); e != nil {
 		return e
-	}
-	if len(names) > 128 {
-		return errors.New("purge metadata entry bound exceeded")
 	}
 	for _, name := range names {
 		switch {

@@ -177,6 +177,20 @@ owner-private, inspect only identity/permissions and explicitly stop the
 exact owned generation before any separately authorized review or cleanup.
 Credential file removal is not revocation, nor deletion of cluster PKI or
 backup copies. No automatic cleanup of unknown temporary files.
+A killed private writer can leave a top-level temporary entry named
+.nixnetes- followed by 32 lowercase hexadecimal characters. It may hold
+an admin kubeconfig or private state; the name does not identify its
+payload. After exact stop and selected-port absence, ordinary down and
+down --purge refuse cleanup if such a stage is present, or the bounded
+private-stage inventory cannot be completed. At preflight refusal, recorded
+state, credentials and data remain for inspection without a stopped-state
+commit; if a stage is discovered on a later recheck, the stopped-state
+commit or earlier cleanup may already have occurred. No successful purge
+or revocation is claimed. Stage contents and names are
+not logged, opened, or removed automatically, even when the entry is a
+link or other unexpected type. Use separately authorized identity-only
+review before any manual remediation; never print staged contents or
+blindly retry purge.
 Existing state records a runtime device number and inode, not a durable
 filesystem/subvolume/file-handle receipt. A legitimate reboot/remount can
 change the device number; an unexpected replacement can look similar.

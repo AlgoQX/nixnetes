@@ -240,6 +240,32 @@ func (l *location) credentialDirectories(s *State, allowMissing bool) (*os.File,
 	return cluster, data, nil
 }
 
+// privateWriteAt stages several kinds of private payload using the same
+// 32-hex name. After an interrupted writer we cannot identify the payload
+// safely from its name, so retain every matching entry without opening it.
+var interruptedPrivateStageName = regexp.MustCompile(`^\.nixnetes-[0-9a-f]{32}$`)
+
+var errInterruptedPrivateStage = errors.New("interrupted private write stage may contain credential or state data; retained unopened; manual inspection required (not revoked)")
+var errPrivateStageInventory = errors.New("private stage inventory incomplete; credential or state stages may remain; retain for inspection (not revoked)")
+
+// The inventory is already descriptor-relative and bounded. Match exact
+// names only; neither stat nor open the entry (including a link, FIFO,
+// or replacement). Do not echo the name or any unknown contents.
+func checkInterruptedPrivateStages(names []string, readErr error) error {
+	if readErr != nil && readErr != io.EOF {
+		return errPrivateStageInventory
+	}
+	for _, name := range names {
+		if interruptedPrivateStageName.MatchString(name) {
+			return errInterruptedPrivateStage
+		}
+	}
+	if len(names) > 128 {
+		return errPrivateStageInventory
+	}
+	return nil
+}
+
 // preflightCredentialCleanup checks exactly the same paths as cleanup without
 // unlinking any file. Down uses it before committing the stopped metadata.
 func (l *location) preflightCredentialCleanup(s *State, allowMissing bool) error {
@@ -271,6 +297,14 @@ func (l *location) credentialCleanup(s *State, allowMissing, remove bool) error 
 	defer cluster.Close()
 	if data != nil {
 		defer data.Close()
+	}
+	// Enumerate before any credential mutation, including preflight and
+	// post-commit cleanup. Reuse this bounded inventory for learner stages.
+	entries, readErr := cluster.Readdirnames(129)
+	if e = checkInterruptedPrivateStages(entries, readErr); e != nil {
+		return e
+	}
+	if data != nil {
 		if e = operation(data, "kubeconfig"); e != nil {
 			return e
 		}
@@ -278,13 +312,6 @@ func (l *location) credentialCleanup(s *State, allowMissing, remove bool) error 
 	if s.Learner {
 		if e = operation(cluster, learnerCredentialName); e != nil {
 			return e
-		}
-		entries, e := cluster.Readdirnames(129)
-		if e != nil && e != io.EOF {
-			return e
-		}
-		if len(entries) > 128 {
-			return errors.New("learner cleanup entry bound exceeded")
 		}
 		pattern := regexp.MustCompile(`^\.learner-stage-[0-9a-f]{32}$`)
 		for _, n := range entries {
