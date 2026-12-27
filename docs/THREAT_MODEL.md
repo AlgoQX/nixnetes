@@ -30,7 +30,14 @@ none, internal dummy veth and port-driver only, explicitly selected parent
 IPv4 loopback API and NodePort. Actual service-parent net/mount/user/PID IDs
 must differ in child, root mount private, copy-up roots private tmpfs, initial
 network lo-only/no default route before any mutation. Only then set namespace
-IPv4 forwarding and bind managed kubelet/log directories. Never use host
+IPv4 forwarding and bind managed kubelet/log directories. Before any
+mutation, verify the direct copy-up parents are canonical private tmpfs
+mounts and each private child is not a separate mount or a mounted subtree.
+Unlink leaf symlinks only within these parents; refuse unexpected files,
+nonempty or unowned directories. This includes the legacy K3s
+/var/lib/rancher asset fallback and a fresh /run/nixnetes-home for
+the server's HOME/XDG paths and compatibility kubeconfig symlink.
+Never use host
 IP forwarding or modify system settings. Network policy disabled for local
 isolated cluster; this still shares host kernel and is not hostile-workload
 isolation. Source guards tested separately; real pinned-profile proof pending.

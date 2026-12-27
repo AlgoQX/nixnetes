@@ -60,6 +60,15 @@ propagation, private tmpfs copy-ups and initial lo-only network/no route before
 any mounting, network changes or namespace-local sysctl. The host state
 root must remain 0700; the isolated child uses umask 022 for runtime
 files consumed by non-root pods, with explicit 0600 for credentials.
+Before mutation the child also verifies each copy-up leaf has no mount
+of its own (or descendant mount), and is absent, an unlinkable symlink
+in the private tmpfs, or an empty namespace-root-owned directory there.
+The legacy K3s asset fallback path under /var/lib/rancher is replaced
+inside that private tmpfs; the symlink's original target is not followed.
+Server HOME and XDG lookup/write paths use a private ephemeral /run
+directory, so K3s's compatibility kubeconfig link cannot target the
+caller's home. These guards are covered by synthetic tests; real-runtime
+confirmation on both pinned profiles is still required.
 Kube-proxy masquerade-all supports in-cluster DNS in the isolated network.
 The standalone host kubectl 1.36.3 is pinned by the same immutable Nixpkgs
 revision; its supported client skew covers both server profiles
