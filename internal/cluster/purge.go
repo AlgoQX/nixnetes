@@ -168,15 +168,44 @@ func purgeManagedDataContext(parent context.Context, l *location, s *State) erro
 	if contextExpired(ctx) {
 		return context.DeadlineExceeded
 	}
-	cmd := exec.CommandContext(ctx, unshare, "--user", "--map-root-user", "--map-auto", "--fork", "--kill-child=SIGKILL", "--", rm, "--one-file-system", "-rf", "--", l.path("data"))
-	cmd.Env = []string{"PATH=" + path, "LANG=C.UTF-8"}
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
-	if e = cmd.Run(); e != nil {
+	// util-linux 2.42.4 synchronously waits for UID/GID mapping
+	// helpers, then execs the requested program when --fork is absent.
+	// The pinned coreutils rm therefore occupies the original child PID;
+	// CommandContext.Run waits/reaps that data-mutating process before
+	// the caller can release its lifecycle lock. --kill-child implies
+	// --fork and would allow the wrapper to die before rm is reaped.
+	if e = runDirectCleanup(ctx, unshare, cleanupArgs(rm, l.path("data")), []string{"PATH=" + path, "LANG=C.UTF-8"}); e != nil {
 		return fmt.Errorf("managed namespace cleanup incomplete; retaining ownership metadata: %w", e)
 	}
 	if _, e = os.Lstat(l.path("data")); !errors.Is(e, os.ErrNotExist) {
 		return errors.New("managed data still present; retaining metadata")
+	}
+	return nil
+}
+
+// No fork or kill-child: those flags would create a distinct data mutator.
+// The existing map-auto helper subprocesses only write namespace ID maps and
+// are synchronously awaited before direct exec on the successful path.
+func cleanupArgs(rm, target string) []string {
+	return []string{"--user", "--map-root-user", "--map-auto", "--", rm, "--one-file-system", "-rf", "--", target}
+}
+func runDirectCleanup(ctx context.Context, exe string, args, env []string) error {
+	if contextExpired(ctx) {
+		return context.DeadlineExceeded
+	}
+	cmd := exec.CommandContext(ctx, exe, args...)
+	cmd.Env = env
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	// Run includes Wait: on cancellation, do not relinquish the lock until
+	// this directly exec'd mutation process has exited. Kernel D-state may
+	// delay that exit. Do not guess PIDs or claim cleanup in such a case.
+	e := cmd.Run()
+	if e != nil {
+		return e
+	}
+	if contextExpired(ctx) {
+		return context.DeadlineExceeded
 	}
 	return nil
 }

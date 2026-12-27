@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -799,5 +800,96 @@ func TestSwapCapVerification(t *testing.T) {
 	s.SwapMiB = nil
 	if e := m.verifySwapLimit(s); e == nil {
 		t.Fatal("legacy policy accepted")
+	}
+}
+
+func TestCleanupArgumentsDirectExec(t *testing.T) {
+	expected := "--user|--map-root-user|--map-auto|--|/nix/store/rm/bin/rm|--one-file-system|-rf|--|/tmp/private/data"
+	if got := strings.Join(cleanupArgs("/nix/store/rm/bin/rm", "/tmp/private/data"), "|"); got != expected {
+		t.Fatalf("unexpected cleanup flags %s", got)
+	}
+}
+
+// This fixture uses no namespace or deletion. The wrapper execs the Go test
+// helper; the same child PID would otherwise write a harmless marker after
+// a delay. Verify cancellation waits and prevents the delayed mutation.
+func TestDirectCleanupProcessHelper(t *testing.T) {
+	if os.Getenv("NIXNETES_TEST_DIRECT_HELPER") != "1" {
+		return
+	}
+	if e := os.WriteFile(os.Getenv("NIXNETES_TEST_STARTED"), []byte(strconv.Itoa(os.Getpid())), 0600); e != nil {
+		os.Exit(91)
+	}
+	time.Sleep(800 * time.Millisecond)
+	if e := os.WriteFile(os.Getenv("NIXNETES_TEST_SENTINEL"), []byte("late"), 0600); e != nil {
+		os.Exit(92)
+	}
+	os.Exit(0)
+}
+func TestDirectCleanupCancellationWaitsForMutator(t *testing.T) {
+	bash, e := exec.LookPath("bash")
+	if e != nil {
+		t.Skip("bash unavailable")
+	}
+	root := filepath.Join(t.TempDir(), "state")
+	l, e := openLocation(root, "trial", true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.close()
+	dir := t.TempDir()
+	wrapper := filepath.Join(dir, "wrapper")
+	if e = os.WriteFile(wrapper, []byte("#!"+bash+"\nprintf '%s' \"$$\" > \"$NIXNETES_TEST_WRAPPER_PID\"\nexec \"$@\"\n"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	exe, e := os.Executable()
+	if e != nil {
+		t.Fatal(e)
+	}
+	started := filepath.Join(dir, "started")
+	wrapperPID := filepath.Join(dir, "wrapper-pid")
+	sentinel := filepath.Join(dir, "sentinel")
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- runDirectCleanup(parent, wrapper, []string{exe, "-test.run=^TestDirectCleanupProcessHelper$"}, []string{"NIXNETES_TEST_DIRECT_HELPER=1", "NIXNETES_TEST_STARTED=" + started, "NIXNETES_TEST_WRAPPER_PID=" + wrapperPID, "NIXNETES_TEST_SENTINEL=" + sentinel, "PATH=/nonexistent"})
+	}()
+	until := time.Now().Add(3 * time.Second)
+	for {
+		if b, e := os.ReadFile(started); e == nil && len(b) > 0 {
+			break
+		}
+		if time.Now().After(until) {
+			cancel()
+			<-done
+			t.Fatal("synthetic direct process did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	wrapperBytes, e := os.ReadFile(wrapperPID)
+	childBytes, childErr := os.ReadFile(started)
+	if e != nil || childErr != nil || !bytes.Equal(wrapperBytes, childBytes) {
+		cancel()
+		<-done
+		t.Fatal("wrapper and direct mutator PID differ", e, childErr)
+	}
+	if other, e := openLocation(root, "other", true); e == nil {
+		other.close()
+		t.Fatal("lifecycle lock released during mutation")
+	}
+	cancel()
+	select {
+	case e = <-done:
+		if e == nil {
+			t.Fatal("canceled mutator reported success")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("direct mutator did not reap")
+	}
+	// Beyond the original child's delay, no late mutation can occur.
+	time.Sleep(850 * time.Millisecond)
+	if _, e = os.Stat(sentinel); !os.IsNotExist(e) {
+		t.Fatal("late mutation after cancellation", e)
 	}
 }

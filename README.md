@@ -95,7 +95,17 @@ kubeconfig YAML is strictly parsed and rewritten to the selected loopback
 forward. Owned service identity/cgroup/ports are checked before teardown;
 purge requires matching private state marker, device/inode, subordinate
 map digest, no symlink or mount and a bounded matching user namespace cleanup.
-Retains ownership metadata if incomplete.
+Retains ownership metadata if incomplete. The pinned util-linux 2.42.4
+user-namespace helper waits for mapping subprocesses then directly execs
+pinned coreutils 9.11 rm (no fork/kill-child wrapper). Go waits/reaps
+the data-mutating PID before releasing the lifecycle lock. A kernel-stalled
+mutator may delay exit beyond the deadline; no unrelated process is
+signaled. If canceled before the exec, ID mapping helpers may exist but
+do not delete cluster data; their termination is not asserted.
+[util-linux source](https://github.com/util-linux/util-linux/blob/v2.42.4/sys-utils/unshare.c)
+and [coreutils removal source](https://github.com/coreutils/coreutils/blob/v9.11/src/remove.c).
+The direct-exec cancellation path is covered by a harmless synthetic
+process test, not an independently tested actual namespace purge.
 
 ### Concurrent startup control (experimental)
 
