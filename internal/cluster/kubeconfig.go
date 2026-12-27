@@ -324,7 +324,7 @@ func validateKubectlArgs(args []string) error {
 				return errors.New("underscores in long option names are disabled")
 			}
 		}
-		for _, flag := range []string{"--kubeconfig", "--server", "--context", "--cluster", "--user", "--token", "--certificate-authority", "--client-certificate", "--client-key", "--insecure-skip-tls-verify", "--tls-server-name", "--proxy-url", "--request-timeout", "--cache-dir", "--kuberc", "--enable-alpha-plugins", "--enable-exec", "--enable-helm"} {
+		for _, flag := range []string{"--kubeconfig", "--server", "--context", "--cluster", "--user", "--token", "--certificate-authority", "--client-certificate", "--client-key", "--insecure-skip-tls-verify", "--tls-server-name", "--proxy-url", "--request-timeout", "--operation-timeout", "--cache-dir", "--kuberc", "--enable-alpha-plugins", "--enable-exec", "--enable-helm"} {
 			if a == flag || len(a) > len(flag) && a[:len(flag)+1] == flag+"=" {
 				return fmt.Errorf("%s override is not allowed", flag)
 			}

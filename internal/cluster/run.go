@@ -41,19 +41,22 @@ up accepts --api-port 16443 --demo-port 18080 --memory 2048 --swap-memory 0 --co
            --experimental-learner requires fresh state, no renewal or reuse.
            --experimental-persistent enables one static trusted local PV (no hard quota), use same flag on reuse.
 kubeconfig/kubectl: --trusted-admin explicitly selects owner-private admin credentials for learner clusters.
+kubectl wrapper (before --): --request-timeout 30s (1s–120s per request),
+           --operation-timeout 180s (1s–10m client wall cap; no longer than learner local cutoff).
 down accepts --timeout 60s --force (abrupt owned unit kill) --purge (delete managed data).
 `
 
 type options struct {
-	root, name                        string
-	api, demo, memory, swapMiB, cores int
-	timeout                           time.Duration
-	lowMemory, force, purge           bool
-	pidLimits                         pidLimits
-	timingEnabled                     bool
-	learner, trustedAdmin             bool
-	persistent                        bool
-	timing                            *phaseTiming
+	root, name                                   string
+	api, demo, memory, swapMiB, cores            int
+	timeout                                      time.Duration
+	clientRequestTimeout, clientOperationTimeout time.Duration
+	lowMemory, force, purge                      bool
+	pidLimits                                    pidLimits
+	timingEnabled                                bool
+	learner, trustedAdmin                        bool
+	persistent                                   bool
+	timing                                       *phaseTiming
 }
 type runtimeConfig struct{ client, version, image, manifest, launcher, airgap string }
 
@@ -61,6 +64,10 @@ func parse(cmd string, args []string, errout io.Writer) (options, []string, erro
 	var o options
 	f := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	f.SetOutput(errout)
+	// New kubectl wrapper parsing errors must not echo arbitrary user values.
+	if cmd == "kubectl" {
+		f.SetOutput(io.Discard)
+	}
 	f.StringVar(&o.name, "name", "default", "cluster name")
 	f.StringVar(&o.root, "state-dir", "", "private absolute state directory")
 	if cmd == "up" {
@@ -81,12 +88,24 @@ func parse(cmd string, args []string, errout io.Writer) (options, []string, erro
 	if cmd == "kubectl" || cmd == "kubeconfig" {
 		f.BoolVar(&o.trustedAdmin, "trusted-admin", false, "explicit trusted admin credentials")
 	}
+	if cmd == "kubectl" {
+		f.DurationVar(&o.clientRequestTimeout, "request-timeout", defaultUserRequestTimeout, "per API request; wrapper option before --")
+		f.DurationVar(&o.clientOperationTimeout, "operation-timeout", defaultUserOperationTimeout, "maximum pinned client process wall time; wrapper option before --")
+	}
 	if cmd == "down" {
 		f.DurationVar(&o.timeout, "timeout", 60*time.Second, "stop timeout")
 		f.BoolVar(&o.force, "force", false, "kill only recorded unit")
 		f.BoolVar(&o.purge, "purge", false, "remove cluster-managed data")
 	}
 	if e := f.Parse(args); e != nil {
+		if cmd == "kubectl" {
+			if errors.Is(e, flag.ErrHelp) {
+				f.SetOutput(errout)
+				f.Usage()
+				return o, nil, e
+			}
+			return o, nil, errors.New("invalid kubectl wrapper flags; use --help and put client arguments after --")
+		}
 		return o, nil, e
 	}
 	if !validName.MatchString(o.name) {
@@ -125,6 +144,11 @@ func parse(cmd string, args []string, errout io.Writer) (options, []string, erro
 	}
 	if cmd == "up" {
 		if e := o.pidLimits.validate(); e != nil {
+			return o, nil, e
+		}
+	}
+	if cmd == "kubectl" {
+		if e := validateUserClientTimeouts(o.clientRequestTimeout, o.clientOperationTimeout); e != nil {
 			return o, nil, e
 		}
 	}
@@ -467,7 +491,7 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, o.timeout)
 		defer cancel()
-	} else if cmd == "up" || cmd == "doctor" {
+	} else if cmd == "up" || cmd == "doctor" || cmd == "kubectl" {
 		var stop context.CancelFunc
 		ctx, stop = startupInterruptContext()
 		defer stop()
@@ -557,7 +581,7 @@ func Run(args []string, out, errout io.Writer) (result error) {
 	if e = verifyPinnedClient(s.Client, os.Getenv("NIXNETES_CLIENT")); e != nil {
 		return e
 	}
-	u, e := m.show(s.serverUnit())
+	u, e := m.showContext(ctx, s.serverUnit())
 	if e != nil {
 		return e
 	}
@@ -638,8 +662,9 @@ func Run(args []string, out, errout io.Writer) (result error) {
 	if o.trustedAdmin && !s.Learner {
 		return errors.New("--trusted-admin applies only to learner experiment")
 	}
+	var learnerCutoff time.Time
 	if learner {
-		if e = l.checkLearnerCredential(s); e != nil {
+		if learnerCutoff, e = l.learnerLocalCutoff(s); e != nil {
 			return errors.New("learner credential unavailable or past local cutoff; renewal unsupported; workload retained; no admin fallback or automatic purge")
 		}
 	} else {
@@ -670,18 +695,8 @@ func Run(args []string, out, errout io.Writer) (result error) {
 	if e != nil {
 		return e
 	}
-	clientArgs := l.clientArgs(s, rest...)
-	if learner {
-		clientArgs = l.learnerClientArgs(rest...)
-	}
-	c := exec.Command(s.Client, clientArgs...)
-	releaseThread := retainClientLock(c, l)
-	defer releaseThread()
-	c.Env = env
-	c.Stdin = os.Stdin
-	c.Stdout = out
-	c.Stderr = errout
-	return c.Run()
+	clientArgs := l.operationClientArgs(learner, o.clientRequestTimeout, rest...)
+	return runUserClient(ctx, l, s.Client, clientArgs, env, os.Stdin, out, errout, o.clientOperationTimeout, learnerCutoff)
 }
 func copyPrivate(dst, src string) error {
 	input, e := os.Open(src)
