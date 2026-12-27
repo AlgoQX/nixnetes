@@ -191,3 +191,50 @@ func TestPersistentMountOptions(t *testing.T) {
 		}
 	}
 }
+
+// The complete mapping digest is part of startup/reuse identity, even if
+// namespace workload UID/GID 999 still translate to the same host IDs.
+// No location or filesystem is needed: an already recorded mapping must
+// never be rewritten; a wrong map must return a refusal.
+func TestPersistentMappingRecordFullDigestIdentity(t *testing.T) {
+	m := fixturePersistentMapping()
+	digest, err := m.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, gid, err := m.WorkloadIDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := State{Persistent: true, PersistentInode: 42, PersistentMapDigest: digest, PersistentMappedUID: uid, PersistentMappedGID: gid}
+	for _, tc := range []struct {
+		name    string
+		edit    func(*State, *volumeguard.Mapping)
+		wantErr bool
+	}{
+		{"exact", func(*State, *volumeguard.Mapping) {}, false},
+		{"UID-count", func(_ *State, m *volumeguard.Mapping) { m.UID.Count++ }, true},
+		{"GID-count", func(_ *State, m *volumeguard.Mapping) { m.GID.Count++ }, true},
+		{"UID-owner", func(_ *State, m *volumeguard.Mapping) { m.UID.Owner++ }, true},
+		{"GID-owner", func(_ *State, m *volumeguard.Mapping) { m.GID.Owner++ }, true},
+		{"invalid-record-digest", func(s *State, _ *volumeguard.Mapping) { s.PersistentMapDigest = "bad" }, true},
+		{"missing-record-digest", func(s *State, _ *volumeguard.Mapping) { s.PersistentMapDigest = "" }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, actual := original, m
+			tc.edit(&s, &actual)
+			before := s
+			gotUID, gotGID, e := actual.WorkloadIDs()
+			if e != nil || gotUID != uid || gotGID != gid {
+				t.Fatal("fixture changed workload IDs", e)
+			}
+			e = recordPersistentMapping(nil, &s, actual)
+			if (e != nil) != tc.wantErr {
+				t.Fatalf("recorded full mapping change result: %v; want error=%v", e, tc.wantErr)
+			}
+			if !reflect.DeepEqual(before, s) {
+				t.Fatal("mapping check modified state")
+			}
+		})
+	}
+}
