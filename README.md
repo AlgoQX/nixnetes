@@ -263,3 +263,101 @@ it is not independently verified against actual K3s yet.
 [threat model](docs/THREAT_MODEL.md), [contributing](CONTRIBUTING.md),
 [governance](GOVERNANCE.md), [security](SECURITY.md), [releasing](RELEASING.md).
 Licensed [Apache-2.0](LICENSE).
+
+## Experimental trusted static PostgreSQL volume (not native-verified)
+
+This is **opt-in, stock trusted local development only**, separate from the
+restricted learner experiment. Do not use production/valuable data. Both
+pinned runtime acceptance tests, offline image import, backup/restore and
+actual rootless mount/PVC binding are outstanding. No stable release claim.
+
+    nix run .#v1-36 -- up --experimental-persistent --name pg-lab --memory 4096 --cores 4
+    nix run .#v1-36 -- kubectl --name pg-lab -- get storageclass nixnetes-static
+    nix run .#v1-36 -- kubectl --name pg-lab -- get pv nixnetes-postgres
+
+Use an explicitly fresh owned state root outside the private runtime and
+copy-up paths; retain exactly the same profile/name/root/ports/resources
+and `--experimental-persistent` on subsequent `up`. Both pins use one
+static Linux local PV (`nixnetes-postgres`, RWO, Filesystem, 1Gi **declared
+capacity only**) with exact isolated node affinity and a nondefault
+`nixnetes-static` StorageClass (`kubernetes.io/no-provisioner`, Retain,
+WaitForFirstConsumer, expansion disabled). No dynamic provisioner, privileged
+helper Pod, hostPath workload volume, external storage or host daemon socket
+is enabled. This is not hostile-workload isolation: stock owner remains
+trusted admin. Do not mix persistent mode with learner, change persisted
+profile identity, or run older CLI against schema6 state.
+
+The only backing root is `data/persistent/postgres` beneath the verified,
+owned private data directory. The profile records its device and inode,
+rejects unrecorded/existing replacement roots, mount crossings and links;
+inside the already verified child user/mount/PID/network namespaces a
+pinned helper walks the tree descriptor-relative without following symlinks
+or opening devices and refuses hardlinked regular files, unexpected UID/GID,
+special/writable modes and unsupported mount identity. Root directory only
+is initialized from empty namespace-root-owned 0700 to namespace UID0,
+GID999 and 02770; this exact child root is bind-mounted on private
+`/var/lib/nixnetes-postgres` with identity plus nosuid/nodev/noexec readback.
+No host mount changes or global permissions are needed. The host state
+ancestor remains 0700. Readiness checks the exact StorageClass/PV API
+specification as well as existing API/Hello gates, not actual PVC binding
+or data integrity. Same-owner concurrent modification/hostile workload
+remains outside the threat model.
+
+Apply the ordinary PVC below in your disposable workload namespace; choose
+one claim, not a claim per replica. Local PV is single-node, no failover.
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-data
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Filesystem
+  storageClassName: nixnetes-static
+  volumeName: nixnetes-postgres
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+Use an official reviewed pre-cached PostgreSQL Debian image running UID/GID
+999, `imagePullPolicy: Never`, `PGDATA=/data/pgdata`, PVC mounted at `/data`,
+bounded separate emptyDir for `/tmp` and `/var/run/postgresql`, explicitly
+non-root, all capabilities dropped, no service-account token, read-only
+container root, requests/limits, fsync and synchronous_commit enabled.
+Do not set `fsGroup` (it can recursively mutate on-disk group/permissions);
+no external tablespaces/symlinks, WAL symlink, multiple pods writing the
+same claim or host-facing DB Service. Use an ephemeral synthetic password
+in a Kubernetes Secret via stdin, never log it. Upstream airgap and bundled
+Hello archives are the only current guaranteed pinned inputs; supply a
+separately reviewed offline immutable image pack through a safe importer
+before this experiment. No runtime pull, egress, host socket or ad hoc
+image import bypass is authorized by this profile.
+
+**Limits:** Kubernetes 1Gi capacity is scheduling metadata, not filesystem
+quota. The preflight scan bounds depth (64), entries (250,000), and logical
+regular-file bytes (1Gi) on startup; it does not enforce live disk quota,
+physical blocks or runtime growth. A large database may be refused on next
+boot with data retained. Use bounded synthetic data and monitor actual
+allocated bytes/free space; if real quota isolation is required, do not use
+this prototype. A real per-volume quota or dedicated separately approved
+storage filesystem requires additional design, host prerequisites and
+independent tests. No dynamic storage, CSI, encryption, HA, automatic
+backup, snapshot or production durability guarantee.
+
+Ordinary `down` and failed startup retain all verified database files and
+cluster PKI (export cleanup is not certificate revocation). Re-run exact
+stock `up --experimental-persistent` to test persistence. Do not purge to
+recover from a failed DB startup. **`down --purge` intentionally deletes
+verified PostgreSQL data** and the owned cluster, only after stop and
+listener/identity confirmation. Missing/mismatched volume root or uncertain
+unrecorded path refuses purge; inspect manually, never force-unlock or
+blindly remove paths. The Retain reclaim policy is not a backup; removing
+a PVC can leave PV Released. Before an explicit purge, export and test
+restoring a synthetic backup into a fresh separately owned lab. Both pins
+must independently prove DB init, ordinary PVC binding, committed-row and
+checksum integrity after pod and graceful cluster restart, bounded stress,
+safe backup/restore, read-only/negative isolation and exact cleanup before
+stable release. Keep metrics-server, ingress, network policy enforcement
+and learner storage unsupported rather than bypassing isolation.

@@ -17,6 +17,7 @@
       };
       cli = build "nixnetes" "cmd/nixnetes";
       hello = build "nixnetes-hello" "cmd/hello";
+      volumeGuard = build "nixnetes-volume-guard" "cmd/nixnetes-volume-guard";
       image = pkgs.dockerTools.buildLayeredImage {
         name = "nixnetes-hello";
         tag = "0.1.0";
@@ -50,6 +51,7 @@
         inner = pkgs.writeShellScript "nixnetes-inner" ''
           export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.util-linux pkgs.iproute2 pkgs.gnugrep ]}:$PATH
           export NIXNETES_K3S=${runtime}/bin/k3s
+          export NIXNETES_VOLUME_GUARD=${volumeGuard}/bin/nixnetes-volume-guard
           ${builtins.readFile ./scripts/inner.sh}
         '';
         launcher = pkgs.writeShellScript "nixnetes-outer" ''

@@ -1,12 +1,19 @@
 # Sourced into a Nix-pinned shell executable; invoked only by owned user unit.
 set -euo pipefail
 fail(){ printf 'nixnetes outer: %s\n' "$*" >&2; exit 1; }
-[[ "$#" -eq 8 || ( "$#" -eq 9 && "${9}" = learner ) ]] || fail 'invalid launcher arguments'
-learner_args=()
-if [[ "$#" -eq 9 ]]; then learner_args=(learner); fi
+[[ "$#" -eq 8 || ( "$#" -eq 9 && "${9}" = learner ) || ( "$#" -eq 11 && "${9}" = persistent ) ]] || fail 'invalid launcher arguments'
+mode_args=()
+if [[ "$#" -eq 9 ]]; then mode_args=(learner); fi
+if [[ "$#" -eq 11 ]]; then
+  [[ "${10}" =~ ^[0-9]+$ && "${11}" =~ ^[1-9][0-9]*$ ]] || fail 'invalid persistent volume identity'
+  mode_args=(persistent "${10}" "${11}")
+fi
 data=$1; api=$2; demo=$3; node=$4; rkstate=$5; tasks=$6; podpids=$7; maxpods=$8
 [[ "$data" = /* && "$(readlink -f -- "$data")" = "$data" && -d "$data" && ! -L "$data" ]] || fail 'noncanonical managed data'
 [[ "$data" != /run && "$data" != /run/* ]] || fail 'managed data must be outside the isolated runtime mount'
+if [[ "$#" -eq 11 ]]; then
+  case "$data" in /etc|/etc/*|/var/lib|/var/lib/*|/var/log|/var/log/*) fail 'managed data must be outside private mount paths';; esac
+fi
 if [[ "$#" -eq 9 ]]; then
   case "$data" in /tmp|/tmp/*|/var|/var/*) fail 'managed data must be outside learner private tmp/var mounts';; esac
 fi
@@ -58,4 +65,4 @@ exec "$NIXNETES_ROOTLESSKIT" --state-dir="$rkstate" --net=none --port-driver=bui
   -p "127.0.0.1:$api:6443/tcp" -p "127.0.0.1:$demo:30080/tcp" \
   --copy-up=/etc --copy-up=/run --copy-up=/var/lib --copy-up=/var/log \
   --pidns --cgroupns --utsns --ipcns --evacuate-cgroup2=evac \
-  -- "$NIXNETES_INNER" "$data" "$node" "$hostnet" "$hostmnt" "$hostuser" "$hostpid" "$tasks" "$podpids" "$maxpods" "${learner_args[@]}"
+  -- "$NIXNETES_INNER" "$data" "$node" "$hostnet" "$hostmnt" "$hostuser" "$hostpid" "$tasks" "$podpids" "$maxpods" "${mode_args[@]}"

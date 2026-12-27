@@ -1,13 +1,19 @@
 # Runs as namespace root only after independently establishing isolation.
 set -euo pipefail
 fail(){ printf 'nixnetes inner: %s\n' "$*" >&2; exit 1; }
-[[ "$#" -eq 9 || ( "$#" -eq 10 && "${10}" = learner ) ]] || fail 'invalid inner arguments'
+[[ "$#" -eq 9 || ( "$#" -eq 10 && "${10}" = learner ) || ( "$#" -eq 12 && "${10}" = persistent ) ]] || fail 'invalid inner arguments'
 learner_args=()
 learner_layout=false
 [[ "$#" -ne 10 ]] || learner_layout=true
+persistent_layout=false
+[[ "$#" -ne 12 ]] || persistent_layout=true
 data=$1; node=$2; hostnet=$3; hostmnt=$4; hostuser=$5; hostpid=$6; tasks=$7; podpids=$8; maxpods=$9
 [[ "$data" = /* && "$(readlink -f -- "$data")" = "$data" && -d "$data" && ! -L "$data" ]] || fail 'noncanonical managed data'
 [[ "$data" != /run && "$data" != /run/* ]] || fail 'managed data must be outside the isolated runtime mount'
+if "$persistent_layout"; then
+  [[ "${11}" =~ ^[0-9]+$ && "${12}" =~ ^[1-9][0-9]*$ ]] || fail 'invalid persistent volume identity'
+  case "$data" in /etc|/etc/*|/var/lib|/var/lib/*|/var/log|/var/log/*) fail 'managed data must be outside private mount paths';; esac
+fi
 if "$learner_layout"; then
   case "$data" in /tmp|/tmp/*|/var|/var/*) fail 'managed data must be outside learner private tmp/var mounts';; esac
 fi
@@ -309,6 +315,7 @@ private_child(){
 private_children=(/var/lib/kubelet /var/lib/rancher /var/log/pods /var/log/containers
   /run/k3s /run/containerd /run/flannel /run/cni /run/systemd /run/user
   /etc/rancher /etc/cni /run/nixnetes-home /run/nscd)
+if "$persistent_layout"; then private_children+=(/var/lib/nixnetes-postgres); fi
 links="$(ip -o link show)"
 [[ "$(printf '%s\n' "$links" | cut -d: -f2 | tr -d ' ')" = lo ]] || fail 'unexpected interface in initial isolated network'
 r4="$(ip -4 route show default)" || fail 'IPv4 route probe failed'
@@ -340,7 +347,13 @@ if [[ "$#" -eq 10 ]]; then
   [[ -f "$policy" && ! -L "$policy" && "$(readlink -f -- "$policy")" = "$policy" && "$(stat -c '%a:%u:%h' -- "$policy")" = 600:0:1 ]] || fail 'invalid learner admission file'
   learner_args=("--kube-apiserver-arg=admission-control-config-file=$policy")
 fi
-# This is the first state-changing point inside the child namespaces.
+# The opt-in guard may set ownership/mode only on the recorded empty volume root.
+# No helper or API access is available outside the verified child namespace.
+if "$persistent_layout"; then
+  [[ -x "${NIXNETES_VOLUME_GUARD:-}" && "$NIXNETES_VOLUME_GUARD" = /nix/store/* ]] || fail 'pinned volume guard unavailable'
+  "$NIXNETES_VOLUME_GUARD" "$data" "$hostuser" "${11}" "${12}" || fail 'persistent volume preflight refused; data retained'
+fi
+# This is the first topology-changing point inside the child namespaces.
 if "$learner_layout"; then learner_private_layout; fi
 fresh_runtime
 for d in "${private_children[@]}"; do
@@ -356,6 +369,16 @@ mount --bind /dev/null /dev/kmsg
 printf '1\n' > /proc/sys/net/ipv4/ip_forward
 # Perform only the preflighted leaf replacements inside the private mounts.
 for d in "${private_children[@]}"; do private_child "$d"; done
+if "$persistent_layout"; then
+  source="$data/persistent/postgres"; target=/var/lib/nixnetes-postgres
+  [[ "$(readlink -f -- "$source")" = "$source" && "$(stat -Lc '%d:%i' -- "$source")" = "${11}:${12}" ]] || fail 'persistent volume source changed'
+  mount --bind "$source" "$target" || fail 'persistent local mount refused'
+  mount -o remount,bind,nosuid,nodev,noexec "$target" || fail 'persistent local mount flags refused'
+  active_mount "$target" "$target" ""
+  [[ "$(stat -Lc '%d:%i' -- "$target")" = "${11}:${12}" ]] || fail 'persistent mount source identity mismatch'
+  opts="$(findmnt -rn -o OPTIONS --id "$active_mount_id" --target "$target")" || fail 'persistent mount options unreadable'
+  for opt in nosuid nodev noexec; do [[ ",$opts," = *",$opt,"* ]] || fail 'persistent mount option missing'; done
+fi
 mkdir -p -- "$data/kl" "$data/logs/pods" "$data/logs/containers"
 for d in "$data/kl" "$data/logs/pods" "$data/logs/containers"; do [[ "$(readlink -f -- "$d")" = "$d" && ! -L "$d" ]] || fail 'unsafe managed mount source'; done
 mount --bind "$data/kl" /var/lib/kubelet

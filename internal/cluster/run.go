@@ -39,6 +39,7 @@ up accepts --api-port 16443 --demo-port 18080 --memory 2048 --swap-memory 0 --co
            --timeout 300s; --timing emits opt-in stderr milestone JSON.
            --experimental-low-memory permits 1024–2047 MiB only for benchmarks.
            --experimental-learner requires fresh state, no renewal or reuse.
+           --experimental-persistent enables one static trusted local PV (no hard quota), use same flag on reuse.
 kubeconfig/kubectl: --trusted-admin explicitly selects owner-private admin credentials for learner clusters.
 down accepts --timeout 60s --force (abrupt owned unit kill) --purge (delete managed data).
 `
@@ -51,6 +52,7 @@ type options struct {
 	pidLimits                         pidLimits
 	timingEnabled                     bool
 	learner, trustedAdmin             bool
+	persistent                        bool
 	timing                            *phaseTiming
 }
 type runtimeConfig struct{ client, version, image, manifest, launcher, airgap string }
@@ -74,6 +76,7 @@ func parse(cmd string, args []string, errout io.Writer) (options, []string, erro
 		f.BoolVar(&o.lowMemory, "experimental-low-memory", false, "unsupported experiments only")
 		f.BoolVar(&o.timingEnabled, "timing", false, "emit redacted monotonic up milestone JSON on stderr")
 		f.BoolVar(&o.learner, "experimental-learner", false, "fresh restricted learner experiment; no reuse or renewal")
+		f.BoolVar(&o.persistent, "experimental-persistent", false, "trusted static local volume experiment; no dynamic provisioning")
 	}
 	if cmd == "kubectl" || cmd == "kubeconfig" {
 		f.BoolVar(&o.trustedAdmin, "trusted-admin", false, "explicit trusted admin credentials")
@@ -96,6 +99,16 @@ func parse(cmd string, args []string, errout io.Writer) (options, []string, erro
 	o.root, e = rootPath(o.root)
 	if e != nil {
 		return o, nil, e
+	}
+	if o.learner && o.persistent {
+		return o, nil, errors.New("learner and persistent modes are mutually exclusive")
+	}
+	if o.persistent {
+		for _, masked := range []string{"/run", "/etc", "/var/lib", "/var/log"} {
+			if o.root == masked || strings.HasPrefix(o.root, masked+"/") {
+				return o, nil, errors.New("persistent state must be outside private mount paths")
+			}
+		}
 	}
 	if o.learner {
 		for _, masked := range []string{"/run", "/tmp", "/var"} {
@@ -544,6 +557,9 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		return errors.New("active unit invocation not recorded; refuse adoption; private state retained for inspection")
 	}
 	if u.running() {
+		if e = verifyPersistentVolume(l, s); e != nil {
+			return e
+		}
 		if u.CGroup != s.ServerCGroup {
 			return errors.New("active unit cgroup changed; stop and inspect")
 		}
@@ -709,6 +725,9 @@ func prepare(l *location, s *State, r runtimeConfig) (string, error) {
 	if e = recordData(l, s, digest); e != nil {
 		return "", e
 	}
+	if e = preparePersistent(l, s); e != nil {
+		return "", e
+	}
 	for _, d := range []string{"data/k3s", "data/k3s/agent", "data/k3s/agent/images", "data/k3s/server", "data/k3s/server/manifests", "data/kl", "data/logs", "data/logs/pods", "data/logs/containers"} {
 		p := l.path(d)
 		if e = os.Mkdir(p, 0700); e != nil && !errors.Is(e, os.ErrExist) {
@@ -749,12 +768,17 @@ func prepare(l *location, s *State, r runtimeConfig) (string, error) {
 	if e = copyPrivate(l.path("data/k3s/server/manifests/nixnetes-demo.yaml"), r.manifest); e != nil {
 		return "", e
 	}
+	if e = stagePersistentManifests(l, s); e != nil {
+		return "", e
+	}
 	return os.MkdirTemp(l.path("data"), "rk-")
 }
 func serverArgs(l *location, s *State, rkstate string) []string {
 	args := []string{s.Launcher, l.path("data"), strconv.Itoa(s.APIPort), strconv.Itoa(s.DemoPort), "nn-" + s.Token[:12], rkstate, strconv.Itoa(s.PIDLimits.TasksMax), strconv.Itoa(s.PIDLimits.PodMaxPIDs), strconv.Itoa(s.PIDLimits.MaxPods)}
 	if s.Learner {
 		args = append(args, "learner")
+	} else if s.Persistent {
+		args = append(args, "persistent", strconv.FormatUint(s.PersistentDev, 10), strconv.FormatUint(s.PersistentInode, 10))
 	}
 	return args
 }
@@ -900,6 +924,9 @@ func up(interrupt context.Context, m manager, l *location, o options, r runtimeC
 		if o.learner {
 			s.Learner = true
 			s.Schema = learnerSchema
+		} else if o.persistent {
+			s.Persistent = true
+			s.Schema = persistentSchema
 		}
 		if e = l.save(s); e != nil {
 			return e
@@ -909,7 +936,7 @@ func up(interrupt context.Context, m manager, l *location, o options, r runtimeC
 	} else if o.learner || s.Learner {
 		return errors.New("learner experiment forbids reuse or renewal; down --purge using exact profile")
 	}
-	if s.Client != r.client || s.Launcher != r.launcher || s.Backend != "outer-stock-experimental" || s.Runtime != r.version || s.APIPort != o.api || s.DemoPort != o.demo || s.Memory != o.memory || s.SwapMiB == nil || *s.SwapMiB != o.swapMiB || s.Cores != o.cores || s.PIDLimits == nil || *s.PIDLimits != o.pidLimits {
+	if s.Persistent != o.persistent || s.Client != r.client || s.Launcher != r.launcher || s.Backend != "outer-stock-experimental" || s.Runtime != r.version || s.APIPort != o.api || s.DemoPort != o.demo || s.Memory != o.memory || s.SwapMiB == nil || *s.SwapMiB != o.swapMiB || s.Cores != o.cores || s.PIDLimits == nil || *s.PIDLimits != o.pidLimits {
 		return errors.New("reuse same profile/resources or choose a new name; legacy uncapped state must be stopped and purged before reuse")
 	}
 	u, e := m.show(s.serverUnit())
@@ -923,6 +950,9 @@ func up(interrupt context.Context, m manager, l *location, o options, r runtimeC
 		return errors.New("active unit invocation not recorded; refuse adoption; private state retained for inspection")
 	}
 	if u.running() {
+		if e = verifyPersistentVolume(l, s); e != nil {
+			return e
+		}
 		if u.CGroup != s.ServerCGroup {
 			return errors.New("active unit cgroup changed; stop and inspect")
 		}
@@ -1313,6 +1343,9 @@ func apiReadyWithTiming(parent context.Context, l *location, s *State, timing *p
 		// Successful observed probe, not an internal K3s timestamp.
 		timing.mark([3]phaseMarker{markerAPIReady, markerNodeReady, markerRolloutReady}[i])
 	}
+	if s.Persistent {
+		return persistentReady(parent, l, s)
+	}
 	return !contextExpired(parent), nil
 }
 func demoOK(ctx context.Context, port int) bool {
@@ -1351,6 +1384,14 @@ func downContext(ctx context.Context, m manager, l *location, s *State, o option
 
 	if contextExpired(ctx) {
 		return errors.New("down budget expired; state retained for retry")
+	}
+	// Explicit data destruction must verify its persistent identity before
+	// removing credentials or clearing ownership metadata. Ordinary down
+	// retains the persistent data and does not invoke destructive cleanup.
+	if o.purge {
+		if e := verifyPersistentPurge(l, s); e != nil {
+			return fmt.Errorf("stopped, but persistent purge refused; private state retained: %w", e)
+		}
 	}
 	// Do not clear ownership metadata or touch nested files until the
 	// exact recorded directory and marker have been checked and anchored.

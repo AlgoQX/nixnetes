@@ -1,0 +1,325 @@
+//go:build linux
+
+package cluster
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"reflect"
+	"syscall"
+
+	"github.com/AlgoQX/nixnetes/internal/volumeguard"
+)
+
+const persistentSchema = 6
+const persistentClass = "nixnetes-static"
+const persistentPV = "nixnetes-postgres"
+const persistentMount = "/var/lib/nixnetes-postgres"
+
+func persistentVolumeIdentity(data *os.File, s *State) (syscall.Stat_t, error) {
+	var zero syscall.Stat_t
+	p, e := openPrivateChild(data, "persistent", false)
+	if e != nil {
+		return zero, e
+	}
+	defer p.Close()
+	if e = volumeguard.SameMount(data, p); e != nil {
+		return zero, e
+	}
+	v, e := volumeguard.OpenChild(p, "postgres")
+	if e != nil {
+		return zero, e
+	}
+	defer v.Close()
+	if e = volumeguard.SameMount(p, v); e != nil {
+		return zero, e
+	}
+	st, e := volumeguard.Identity(v)
+	if e != nil || st.Ino == 0 || st.Uid != uint32(os.Getuid()) || (st.Mode&07777 != 0700 && st.Mode&07777 != 02770) || uint64(st.Dev) != s.DataDev {
+		return zero, errors.New("invalid persistent volume root")
+	}
+	return st, nil
+}
+
+func verifyPersistentVolume(l *location, s *State) error {
+	if !s.Persistent {
+		return nil
+	}
+	if s.PersistentInode == 0 {
+		return errors.New("persistent volume identity unrecorded; retain for inspection")
+	}
+	cluster, data, e := l.credentialDirectories(s, false)
+	if e != nil {
+		return e
+	}
+	defer cluster.Close()
+	defer data.Close()
+	st, e := persistentVolumeIdentity(data, s)
+	if e != nil || st.Ino != s.PersistentInode || uint64(st.Dev) != s.PersistentDev {
+		return errors.New("persistent volume root identity changed; retain data for inspection")
+	}
+	return nil
+}
+
+// Called only during stopped/exact-generation preparation under lifecycle lock.
+func preparePersistent(l *location, s *State) error {
+	if !s.Persistent {
+		return nil
+	}
+	cluster, data, e := l.credentialDirectories(s, false)
+	if e != nil {
+		return e
+	}
+	defer cluster.Close()
+	defer data.Close()
+	if s.PersistentInode == 0 {
+		// Never adopt an existing path without a durable recorded identity;
+		// interrupted creation requires inspection instead of overwriting.
+		if e = syscall.Mkdirat(int(data.Fd()), "persistent", 0700); e != nil {
+			return errors.New("unrecorded persistent path exists or creation refused")
+		}
+		p, e := openPrivateChild(data, "persistent", false)
+		if e != nil {
+			return e
+		}
+		if e = volumeguard.SameMount(data, p); e == nil {
+			e = syscall.Mkdirat(int(p.Fd()), "postgres", 0700)
+		}
+		p.Close()
+		if e != nil {
+			return e
+		}
+		st, e := persistentVolumeIdentity(data, s)
+		if e != nil {
+			return e
+		}
+		s.PersistentDev = uint64(st.Dev)
+		s.PersistentInode = st.Ino
+		if e = l.save(s); e != nil {
+			return e
+		}
+	}
+	st, e := persistentVolumeIdentity(data, s)
+	if e != nil || st.Ino != s.PersistentInode || uint64(st.Dev) != s.PersistentDev {
+		return errors.New("persistent volume identity changed")
+	}
+	return nil
+}
+
+func persistentManifests(s *State) ([]byte, []byte, error) {
+	if !s.Persistent || s.Learner || s.Schema != persistentSchema || !validToken.MatchString(s.Token) {
+		return nil, nil, errors.New("invalid persistent mode")
+	}
+	sc := map[string]any{
+		"apiVersion": "storage.k8s.io/v1", "kind": "StorageClass",
+		"metadata":      map[string]any{"name": persistentClass},
+		"provisioner":   "kubernetes.io/no-provisioner",
+		"reclaimPolicy": "Retain", "volumeBindingMode": "WaitForFirstConsumer",
+		"allowVolumeExpansion": false,
+	}
+	pv := map[string]any{
+		"apiVersion": "v1", "kind": "PersistentVolume",
+		"metadata": map[string]any{"name": persistentPV},
+		"spec": map[string]any{
+			"capacity":                      map[string]string{"storage": "1Gi"},
+			"volumeMode":                    "Filesystem",
+			"accessModes":                   []string{"ReadWriteOnce"},
+			"persistentVolumeReclaimPolicy": "Retain",
+			"storageClassName":              persistentClass,
+			"local":                         map[string]any{"path": persistentMount},
+			"nodeAffinity": map[string]any{"required": map[string]any{"nodeSelectorTerms": []any{
+				map[string]any{"matchExpressions": []any{map[string]any{"key": "kubernetes.io/hostname", "operator": "In", "values": []string{"nn-" + s.Token[:12]}}}},
+			}}},
+		},
+	}
+	a, e := json.MarshalIndent(sc, "", "  ")
+	if e != nil {
+		return nil, nil, e
+	}
+	b, e := json.MarshalIndent(pv, "", "  ")
+	if e != nil {
+		return nil, nil, e
+	}
+	return append(a, '\n'), append(b, '\n'), nil
+}
+
+// K3s may make its own nested directories readable (the managed data
+// ancestor is still 0700). Match existing prepare's ownership/write checks
+// while anchoring every traversal and verifying the mount identity.
+func persistentManifestDir(parent *os.File, name string) (*os.File, error) {
+	f, e := volumeguard.OpenChild(parent, name)
+	if e != nil {
+		return nil, e
+	}
+	st, e := volumeguard.Identity(f)
+	if e != nil || st.Uid != uint32(os.Getuid()) || st.Mode&07022 != 0 {
+		f.Close()
+		return nil, errors.New("invalid persistent manifest directory")
+	}
+	if e = volumeguard.SameMount(parent, f); e != nil {
+		f.Close()
+		return nil, e
+	}
+	return f, nil
+}
+
+// Persistent declarations are deterministic and immutable; do not overwrite
+// a changed existing manifest (could otherwise change PV reclaim semantics).
+func stagePersistentManifests(l *location, s *State) error {
+	if !s.Persistent {
+		return nil
+	}
+	a, b, e := persistentManifests(s)
+	if e != nil {
+		return e
+	}
+	cluster, data, e := l.credentialDirectories(s, false)
+	if e != nil {
+		return e
+	}
+	defer cluster.Close()
+	defer data.Close()
+	k3s, e := persistentManifestDir(data, "k3s")
+	if e != nil {
+		return e
+	}
+	defer k3s.Close()
+	server, e := persistentManifestDir(k3s, "server")
+	if e != nil {
+		return e
+	}
+	defer server.Close()
+	manifests, e := persistentManifestDir(server, "manifests")
+	if e != nil {
+		return e
+	}
+	defer manifests.Close()
+	for _, entry := range []struct {
+		name string
+		body []byte
+	}{{"nixnetes-static-class.yaml", a}, {"nixnetes-static-pv.yaml", b}} {
+		old, e := privateReadAt(manifests, entry.name, 16384)
+		if e == nil {
+			if !bytes.Equal(old, entry.body) {
+				return errors.New("persistent declaration changed; retain for inspection")
+			}
+			continue
+		}
+		if !errors.Is(e, os.ErrNotExist) {
+			return e
+		}
+		if e = privateWriteAt(manifests, entry.name, entry.body); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+// Observe only the exact static declarations with the existing redacted,
+// certificate-only loopback API transport. No privilege addition or mutation.
+// Existence/spec verification is not a claim that a PVC can bind or persist.
+func persistentReady(ctx context.Context, l *location, s *State) (bool, error) {
+	if !s.Persistent {
+		return true, nil
+	}
+	if e := verifyPersistentVolume(l, s); e != nil {
+		return false, &localReadinessFailure{"persistent volume root identity unavailable"}
+	}
+	cluster, data, e := l.credentialDirectories(s, false)
+	if e != nil {
+		return false, &localReadinessFailure{"persistent cluster credentials unavailable"}
+	}
+	defer cluster.Close()
+	data.Close()
+	admin, e := privateReadAt(cluster, "kubeconfig.json", 262144)
+	if e != nil {
+		return false, &localReadinessFailure{"persistent cluster credentials unavailable"}
+	}
+	h, e := newLearnerHTTP(admin, s.APIPort, "")
+	if e != nil {
+		return false, &localReadinessFailure{"persistent cluster transport unavailable"}
+	}
+	a, b, e := persistentManifests(s)
+	if e != nil {
+		return false, e
+	}
+	for _, x := range []struct {
+		path string
+		want []byte
+		pv   bool
+	}{
+		{"/apis/storage.k8s.io/v1/storageclasses/" + persistentClass, a, false},
+		{"/api/v1/persistentvolumes/" + persistentPV, b, true},
+	} {
+		status, body, e := h.requestStatus(ctx, "GET", x.path, "application/json", nil)
+		if e != nil || status == 404 || status == 429 || status >= 500 {
+			return false, nil
+		}
+		if status != 200 || !validatePersistentDeclaration(body, x.want, x.pv) {
+			return false, &localReadinessFailure{"static volume declaration differs from exact profile; inspect retained state"}
+		}
+	}
+	return !contextExpired(ctx), nil
+}
+
+func validatePersistentDeclaration(body, want []byte, pv bool) bool {
+	var actual, expected map[string]any
+	if json.Unmarshal(body, &actual) != nil || json.Unmarshal(want, &expected) != nil {
+		return false
+	}
+	if actual["apiVersion"] != expected["apiVersion"] || actual["kind"] != expected["kind"] {
+		return false
+	}
+	meta, ok := actual["metadata"].(map[string]any)
+	if !ok {
+		return false
+	}
+	expMeta := expected["metadata"].(map[string]any)
+	uid, ok := meta["uid"].(string)
+	if !ok || uid == "" || meta["name"] != expMeta["name"] || meta["deletionTimestamp"] != nil {
+		return false
+	}
+	if pv {
+		spec, ok := actual["spec"].(map[string]any)
+		if !ok {
+			return false
+		}
+		// Controller adds claimRef independently; never reset an existing bound
+		// claim or recycle a released volume through this readiness probe.
+		delete(spec, "claimRef")
+		return reflect.DeepEqual(spec, expected["spec"])
+	}
+	annotations, _ := meta["annotations"].(map[string]any)
+	for _, key := range []string{"storageclass.kubernetes.io/is-default-class", "storageclass.beta.kubernetes.io/is-default-class"} {
+		if annotations[key] != nil && annotations[key] != "false" {
+			return false
+		}
+	}
+	for _, key := range []string{"provisioner", "reclaimPolicy", "volumeBindingMode", "allowVolumeExpansion"} {
+		if !reflect.DeepEqual(actual[key], expected[key]) {
+			return false
+		}
+	}
+	// No parameters, mount options or topology constraints should be
+	// admitted/added for the static no-provisioner class.
+	for _, key := range []string{"parameters", "mountOptions", "allowedTopologies"} {
+		if v, exists := actual[key]; exists && v != nil {
+			switch typed := v.(type) {
+			case map[string]any:
+				if len(typed) != 0 {
+					return false
+				}
+			case []any:
+				if len(typed) != 0 {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}

@@ -132,6 +132,48 @@ func recordData(l *location, s *State, digest string) error {
 	return l.save(s)
 }
 
+// The persistent PostgreSQL root is reserved to schema 6. Reject
+// inconsistent state and unrecorded volume paths before either the
+// explicit purge preflight or the destructive namespace cleanup.
+// No ordinary down or failed-start cleanup calls this guard.
+func verifyPersistentPurge(l *location, s *State) error {
+	if s.Schema != persistentSchema && !s.Persistent && s.PersistentInode == 0 && s.PersistentDev == 0 {
+		return nil
+	}
+	if s.Schema != persistentSchema || !s.Persistent {
+		return errors.New("inconsistent persistent state; inspect before purge")
+	}
+	if s.PersistentInode != 0 {
+		// A previously recorded root must still be provably identical,
+		// including after a partial purge. Never infer deletion from
+		// a missing/replaced root.
+		return verifyPersistentVolume(l, s)
+	}
+	if s.PersistentDev != 0 {
+		return errors.New("incomplete persistent identity; inspect before purge")
+	}
+	cluster, data, e := l.credentialDirectories(s, true)
+	if e != nil {
+		return e
+	}
+	defer cluster.Close()
+	if data == nil {
+		return nil
+	}
+	defer data.Close()
+	// A fresh interrupted startup may have created data but not the
+	// persistent parent. Only ENOENT under the validated data descriptor
+	// proves it is absent. Do not follow or inspect unknown entries.
+	fd, e := syscall.Openat(int(data.Fd()), "persistent", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if e == nil {
+		syscall.Close(fd)
+	}
+	if !errors.Is(e, os.ErrNotExist) {
+		return errors.New("unrecorded persistent path present or uninspectable; inspect before purge")
+	}
+	return nil
+}
+
 // Caller has verified both exact service identities stopped and cgroups empty,
 // and retains the root-wide lifecycle lock. No shell evaluation is used.
 func purgeManagedData(l *location, s *State) error {
@@ -142,6 +184,11 @@ func purgeManagedData(l *location, s *State) error {
 func purgeManagedDataContext(parent context.Context, l *location, s *State) error {
 	if contextExpired(parent) {
 		return context.DeadlineExceeded
+	}
+	// Recheck immediately before the destructive purge path, including the
+	// missing-data shortcut. This also protects direct internal callers.
+	if e := verifyPersistentPurge(l, s); e != nil {
+		return e
 	}
 	if _, e := os.Lstat(l.path("data")); errors.Is(e, os.ErrNotExist) {
 		return nil
