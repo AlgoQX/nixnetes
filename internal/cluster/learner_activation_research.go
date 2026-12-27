@@ -11,8 +11,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -105,6 +107,11 @@ func learnerAdmissionProbe(ctx context.Context, h learnerHTTP) error {
 			container["volumeMounts"] = []any{map[string]any{"name": "host", "mountPath": "/mnt/test", "readOnly": true}}
 		case "privileged":
 			containerSecurity["privileged"] = true
+			// Kubernetes rejects privileged:true combined with
+			// allowPrivilegeEscalation:false during ordinary validation
+			// (422), before PodSecurity can decide. Omit it only in
+			// this dry-run negative probe; never create such a Pod.
+			delete(containerSecurity, "allowPrivilegeEscalation")
 		case "hostpid":
 			spec["hostPID"] = true
 		case "hostnetwork":
@@ -117,22 +124,25 @@ func learnerAdmissionProbe(ctx context.Context, h learnerHTTP) error {
 		raw, _ := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]string{"name": "nixnetes-admission-probe", "namespace": learnerNamespace}, "spec": spec})
 		status, body, e := h.requestStatus(ctx, "POST", "/api/v1/namespaces/"+learnerNamespace+"/pods?dryRun=All", "application/json", raw)
 		if e != nil {
-			return errors.New("learner admission probe unavailable")
+			return fmt.Errorf("admission-%s: response unavailable", mode)
 		}
 		var result struct {
-			Kind, APIVersion, Reason string
-			Metadata                 struct{ Name, Namespace string }
-			Code                     int
+			Kind, APIVersion, Reason, Message string
+			Metadata                          struct{ Name, Namespace string }
+			Code                              int
 		}
 		if json.Unmarshal(body, &result) != nil {
-			return errors.New("learner admission response invalid")
+			return fmt.Errorf("admission-%s: HTTP %d invalid response", mode, status)
 		}
 		if mode == "allowed" {
 			if status < 200 || status >= 300 || result.Kind != "Pod" || result.APIVersion != "v1" || result.Metadata.Name != "nixnetes-admission-probe" || result.Metadata.Namespace != learnerNamespace {
-				return errors.New("learner restricted control refused")
+				return fmt.Errorf("admission-%s: HTTP %d restricted control refused", mode, status)
 			}
-		} else if status != 403 || result.Kind != "Status" || result.APIVersion != "v1" || result.Reason != "Forbidden" || result.Code != 403 {
-			return errors.New("learner prohibited pod not positively refused")
+		} else if status != 403 || result.Kind != "Status" || result.APIVersion != "v1" || result.Reason != "Forbidden" || result.Code != 403 || !strings.Contains(result.Message, ` is forbidden: violates PodSecurity "`) {
+			// Do not mistake generic RBAC Forbidden (or malformed
+			// request Invalid) for an actual PodSecurity refusal.
+			// Never include arbitrary server response text in errors.
+			return fmt.Errorf("admission-%s: HTTP %d PodSecurity refusal unverified", mode, status)
 		}
 	}
 	return nil
@@ -218,38 +228,38 @@ type learnerFactory func(token string) (learnerHTTP, error)
 func learnerActivate(parent context.Context, runtime string, admin []byte, port int, bootstrap bool, factory learnerFactory, now func() time.Time) ([]byte, time.Time, error) {
 	ctx, cancel := context.WithTimeout(parent, 35*time.Second)
 	defer cancel()
-	bad := func() ([]byte, time.Time, error) {
-		return nil, time.Time{}, errors.New("learner activation refused; no credential published")
+	bad := func(phase string) ([]byte, time.Time, error) {
+		return nil, time.Time{}, fmt.Errorf("learner activation refused (%s); no credential published", phase)
 	}
 	if _, e := learnerPolicyVersion(runtime); e != nil {
-		return bad()
+		return bad("policy")
 	}
 	h, e := factory("")
 	if e != nil {
-		return bad()
+		return bad("admin-transport")
 	}
 	if bootstrap {
 		if e = learnerApply(ctx, h, runtime); e != nil {
-			return bad()
+			return bad("bootstrap")
 		}
 	}
 	tokenReq := []byte(`{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"audiences":["https://kubernetes.default.svc.cluster.local"],"expirationSeconds":900}}`)
 	raw, e := h.request(ctx, "POST", "/api/v1/namespaces/"+learnerNamespace+"/serviceaccounts/"+learnerAccount+"/token", "application/json", tokenReq)
 	if e != nil {
-		return bad()
+		return bad("token-request")
 	}
 	var issued learnerTokenResponse
 	if json.Unmarshal(raw, &issued) != nil || issued.APIVersion != "authentication.k8s.io/v1" || issued.Kind != "TokenRequest" || len(issued.Status.Token) > 16384 || !learnerJWT.MatchString(issued.Status.Token) || !issued.Status.Expiration.After(now()) || issued.Status.Expiration.Sub(now()) > 16*time.Minute {
-		return bad()
+		return bad("token-response")
 	}
 	learner, e := factory(issued.Status.Token)
 	if e != nil {
-		return bad()
+		return bad("learner-transport")
 	}
 	raw, e = learner.request(ctx, "POST", "/apis/authentication.k8s.io/v1/selfsubjectreviews", "application/json", []byte(`{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}`))
 	var identity learnerIdentityResponse
 	if e != nil || json.Unmarshal(raw, &identity) != nil || identity.APIVersion != "authentication.k8s.io/v1" || identity.Kind != "SelfSubjectReview" || !learnerIdentityAllowed(identity.Status.UserInfo.Username, identity.Status.UserInfo.Groups) {
-		return bad()
+		return bad("identity")
 	}
 	for _, c := range learnerChecks() {
 		attrs := map[string]string{"group": c.group, "resource": c.resource, "subresource": c.subresource, "verb": c.verb, "namespace": c.namespace}
@@ -257,15 +267,15 @@ func learnerActivate(parent context.Context, runtime string, admin []byte, port 
 		raw, e = learner.request(ctx, "POST", "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", "application/json", review)
 		var ssar learnerAccessResponse
 		if e != nil || json.Unmarshal(raw, &ssar) != nil || ssar.APIVersion != "authorization.k8s.io/v1" || ssar.Kind != "SelfSubjectAccessReview" || ssar.Status.Allowed == nil || *ssar.Status.Allowed != c.allowed || ssar.Status.EvaluationError != "" {
-			return bad()
+			return bad("access-review")
 		}
 	}
-	if learnerAdmissionProbe(ctx, learner) != nil {
-		return bad()
+	if e = learnerAdmissionProbe(ctx, learner); e != nil {
+		return bad(e.Error())
 	}
 	b, e := learnerKubeconfig(admin, port, issued.Status.Token, now(), issued.Status.Expiration, identity.Status.UserInfo.Username, identity.Status.UserInfo.Groups)
 	if e != nil || contextExpired(ctx) {
-		return bad()
+		return bad("credential")
 	}
 	return b, issued.Status.Expiration, nil
 }

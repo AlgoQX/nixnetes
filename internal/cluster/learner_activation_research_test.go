@@ -15,7 +15,7 @@ type learnerRoundTrip func(*http.Request) (*http.Response, error)
 
 func (f learnerRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func TestLearnerActivationTransaction(t *testing.T) {
-	for _, mode := range []string{"valid", "bootstrap-fail", "token-fail", "expired", "admin-identity", "unsafe-access", "missing-allowed", "evaluation-error", "renew", "cancel", "oversize", "admission-open", "admission-unavailable"} {
+	for _, mode := range []string{"valid", "bootstrap-fail", "token-fail", "expired", "admin-identity", "unsafe-access", "missing-allowed", "evaluation-error", "renew", "cancel", "oversize", "admission-open", "admission-unavailable", "admission-invalid", "admission-rbac", "admission-warning"} {
 		t.Run(mode, func(t *testing.T) {
 			now := time.Now().UTC()
 			admin := fixture(t, 16443)
@@ -103,12 +103,48 @@ func TestLearnerActivationTransaction(t *testing.T) {
 							t.Fatal("unsafe admission probe")
 						}
 						admission++
+						// Validate every negative/control body rather than
+						// manufacturing a generic denial for invalid input.
+						var pod struct {
+							Spec struct {
+								Containers []struct {
+									SecurityContext map[string]any
+								}
+							}
+						}
+						if json.Unmarshal(body, &pod) != nil || len(pod.Spec.Containers) != 1 {
+							t.Fatal("invalid dry-run pod body")
+						}
+						sc := pod.Spec.Containers[0].SecurityContext
+						if admission == 3 {
+							if sc["privileged"] != true {
+								t.Fatal("privileged probe lost its negative condition")
+							}
+							if _, present := sc["allowPrivilegeEscalation"]; present {
+								t.Fatal("privileged probe must omit conflicting escalation field")
+							}
+						} else {
+							want := admission == 7
+							if sc["allowPrivilegeEscalation"] != want || sc["privileged"] == true {
+								t.Fatal("control or other negative probe changed")
+							}
+						}
 						if admission == 1 || mode == "admission-open" {
 							status = 201
 							out = `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"nixnetes-admission-probe","namespace":"nixnetes-learner"}}`
 						} else {
 							status = 403
-							out = `{"apiVersion":"v1","kind":"Status","reason":"Forbidden","code":403}`
+							out = `{"apiVersion":"v1","kind":"Status","reason":"Forbidden","code":403,"message":"pods \"nixnetes-admission-probe\" is forbidden: violates PodSecurity \"restricted:v1.35\": synthetic policy violation"}`
+							if mode == "admission-invalid" && admission == 3 {
+								status = 422
+								out = `{"apiVersion":"v1","kind":"Status","reason":"Invalid","code":422,"message":"sensitive-fixture-text"}`
+							}
+							if mode == "admission-rbac" && admission == 3 {
+								out = `{"apiVersion":"v1","kind":"Status","reason":"Forbidden","code":403,"message":"pods is forbidden: User cannot create resource pods; sensitive-fixture-text"}`
+							}
+							if mode == "admission-warning" && admission == 3 {
+								out = `{"apiVersion":"v1","kind":"Status","reason":"Forbidden","code":403,"message":"pods is forbidden: would violate PodSecurity \"restricted:v1.35\": sensitive-fixture-text"}`
+							}
 							if mode == "admission-unavailable" {
 								status = 503
 							}
@@ -133,6 +169,19 @@ func TestLearnerActivationTransaction(t *testing.T) {
 				}
 			} else if e == nil || len(b) != 0 || !expiry.IsZero() {
 				t.Fatal("failed transaction exposes credential")
+			} else {
+				if strings.Contains(e.Error(), "sensitive-fixture-text") || strings.Contains(e.Error(), "fake.test.token") {
+					t.Fatal("diagnostic leaked an API response or token")
+				}
+				if mode == "admission-invalid" || mode == "admission-rbac" || mode == "admission-warning" {
+					want := "admission-privileged: HTTP 403 PodSecurity refusal unverified"
+					if mode == "admission-invalid" {
+						want = strings.Replace(want, "403", "422", 1)
+					}
+					if !strings.Contains(e.Error(), want) || admission != 3 {
+						t.Fatalf("incorrect bounded failure: %v, admission count %d", e, admission)
+					}
+				}
 			}
 		})
 	}
