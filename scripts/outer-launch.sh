@@ -7,6 +7,9 @@ if [[ "$#" -eq 9 ]]; then learner_args=(learner); fi
 data=$1; api=$2; demo=$3; node=$4; rkstate=$5; tasks=$6; podpids=$7; maxpods=$8
 [[ "$data" = /* && "$(readlink -f -- "$data")" = "$data" && -d "$data" && ! -L "$data" ]] || fail 'noncanonical managed data'
 [[ "$data" != /run && "$data" != /run/* ]] || fail 'managed data must be outside the isolated runtime mount'
+if [[ "$#" -eq 9 ]]; then
+  case "$data" in /tmp|/tmp/*|/var|/var/*) fail 'managed data must be outside learner private tmp/var mounts';; esac
+fi
 [[ "$rkstate" = "$data"/rk-* && "$(readlink -f -- "$rkstate")" = "$rkstate" && -d "$rkstate" && ! -L "$rkstate" ]] || fail 'invalid private RootlessKit state'
 uid="$(id -u)" || fail 'unable to identify host user'
 [[ "$uid" =~ ^[0-9]+$ && "$uid" != 0 ]] || fail 'outer launcher refuses host root'

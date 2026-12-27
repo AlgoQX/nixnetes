@@ -22,7 +22,7 @@ func TestLearnerWiringFlagsSchemaAndClientPaths(t *testing.T) {
 		{"kubeconfig", []string{"--trusted-admin"}, false, true, false},
 		{"kubectl", []string{"--experimental-learner"}, false, false, true},
 	} {
-		o, _, e := parse(tc.cmd, append([]string{"--state-dir", root}, tc.args...), io.Discard)
+		o, _, e := parse(tc.cmd, append([]string{"--state-dir", "/home/fixture/nixnetes"}, tc.args...), io.Discard)
 		if (e != nil) != tc.wantErr || !tc.wantErr && (o.learner != tc.wantLearner || o.trustedAdmin != tc.wantAdmin) {
 			t.Fatalf("flag scope failed: %v %v", tc, e)
 		}
@@ -67,5 +67,21 @@ func TestLearnerWiringFlagsSchemaAndClientPaths(t *testing.T) {
 	}
 	if validateLearnerClientArgs([]string{"get", "pods"}) != nil {
 		t.Fatal("learner normal command refused")
+	}
+}
+
+func TestLearnerMaskStatePath(t *testing.T) {
+	for _, path := range []string{"/run", "/run/user/123/nixnetes", "/tmp", "/tmp/nixnetes", "/var", "/var/lib/nixnetes", "/var/tmp/nixnetes", "/home/../tmp/nixnetes"} {
+		if _, _, err := parse("up", []string{"--experimental-learner", "--state-dir", path}, io.Discard); err == nil {
+			t.Fatalf("masked state accepted: %s", path)
+		}
+	}
+	for _, path := range []string{"/home/fixture/nixnetes", "/tmp-other/nixnetes", "/various/nixnetes"} {
+		if _, _, err := parse("up", []string{"--experimental-learner", "--state-dir", path}, io.Discard); err != nil {
+			t.Fatalf("unmasked state rejected: %s: %v", path, err)
+		}
+	}
+	if _, _, err := parse("up", []string{"--state-dir", "/tmp/nixnetes"}, io.Discard); err != nil {
+		t.Fatal("stock state policy changed")
 	}
 }

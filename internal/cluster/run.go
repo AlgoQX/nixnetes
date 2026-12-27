@@ -97,6 +97,13 @@ func parse(cmd string, args []string, errout io.Writer) (options, []string, erro
 	if e != nil {
 		return o, nil, e
 	}
+	if o.learner {
+		for _, masked := range []string{"/run", "/tmp", "/var"} {
+			if o.root == masked || strings.HasPrefix(o.root, masked+"/") {
+				return o, nil, errors.New("learner state must be outside private /run, /tmp and /var")
+			}
+		}
+	}
 	if strings.ContainsAny(o.root, "\r\n\x00") {
 		return o, nil, errors.New("invalid state path")
 	}

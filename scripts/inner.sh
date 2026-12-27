@@ -3,9 +3,14 @@ set -euo pipefail
 fail(){ printf 'nixnetes inner: %s\n' "$*" >&2; exit 1; }
 [[ "$#" -eq 9 || ( "$#" -eq 10 && "${10}" = learner ) ]] || fail 'invalid inner arguments'
 learner_args=()
+learner_layout=false
+[[ "$#" -ne 10 ]] || learner_layout=true
 data=$1; node=$2; hostnet=$3; hostmnt=$4; hostuser=$5; hostpid=$6; tasks=$7; podpids=$8; maxpods=$9
 [[ "$data" = /* && "$(readlink -f -- "$data")" = "$data" && -d "$data" && ! -L "$data" ]] || fail 'noncanonical managed data'
 [[ "$data" != /run && "$data" != /run/* ]] || fail 'managed data must be outside the isolated runtime mount'
+if "$learner_layout"; then
+  case "$data" in /tmp|/tmp/*|/var|/var/*) fail 'managed data must be outside learner private tmp/var mounts';; esac
+fi
 [[ "$(stat -c '%a:%u' -- "$data")" = 700:0 ]] || fail 'managed data must be namespace-root-owned mode 0700'
 [[ "$node" =~ ^nn-[0-9a-f]{12}$ ]] || fail 'invalid node name'
 [[ "$hostnet" =~ ^net:\[[0-9]+\]$ && "$hostmnt" =~ ^mnt:\[[0-9]+\]$ && "$hostuser" =~ ^user:\[[0-9]+\]$ && "$hostpid" =~ ^pid:\[[0-9]+\]$ ]] || fail 'invalid parent identifiers'
@@ -57,9 +62,12 @@ active_mount(){
   read -r mt typ prop id options extra <<< "$row"
   [[ "$mt" = "$target" && "$prop" = private && "$id" = "$mid" && -n "$options" && -z "$extra" ]] || fail "unexpected active mount for $target"
   [[ -z "$fs" || "$typ" = "$fs" ]] || fail "unexpected filesystem for $target"
-  if [[ "$target" = /run && "$fs" = tmpfs && "${4:-}" = fresh ]]; then
+  if [[ "$fs" = tmpfs && "${4:-}" = fresh ]]; then
+    if "$learner_layout" && [[ "$target" != /run ]]; then
+      [[ ",$options," = *",rw,"* && ",$options," != *",ro,"* ]] || fail "new learner mount not writable"
+    fi
     for opt in nosuid nodev noexec; do
-      [[ ",$options," = *",$opt,"* ]] || fail "new runtime mount missing $opt"
+      [[ ",$options," = *",$opt,"* ]] || fail "new private mount missing $opt"
     done
   fi
   active_mount_id="$mid"
@@ -206,6 +214,56 @@ fresh_runtime(){
   [[ "$(stat -c '%a:%u' -- /run)" = 755:0 && -z "$entries" ]] || fail 'new runtime mount not empty/owned'
   runtime_aliases "$new_runtime"
 }
+# Learner-only canonical masks. Old host paths are not modified, copied,
+# unmounted or traversed. The already private RootlessKit mount/PID
+# namespace is shared with its supervisor, not a nested mount namespace.
+learner_mask_preflight(){
+  local target="$1" propagation
+  [[ -d "$target" && ! -L "$target" && "$(readlink -f -- "$target")" = "$target" ]] || fail "noncanonical learner mount target $target"
+  propagation="$(findmnt -n -o PROPAGATION --target "$target")" || fail "learner mount propagation unreadable"
+  [[ "$propagation" = private ]] || fail "learner mount propagation not private"
+}
+learner_supervisor_identity(){
+  local target="$1" inode="$2"
+  [[ "$(stat -Lc '%d:%i' -- "/proc/1/root$target")" = "$inode" ]] || fail "learner supervisor mount mismatch $target"
+}
+learner_fresh_mask(){
+  local target="$1" mode="$2" old="$3" inode entries
+  learner_mask_preflight "$target"
+  [[ "$(stat -Lc '%d:%i' -- "$target")" = "$old" ]] || fail "learner mountpoint changed before masking"
+  learner_supervisor_identity "$target" "$old"
+  mount -t tmpfs -o "rw,mode=$mode,nosuid,nodev,noexec" tmpfs "$target"
+  active_mount "$target" "$target" tmpfs fresh
+  runtime_no_child_mounts "$target" "$active_mount_id" /proc/self/mountinfo
+  inode="$(stat -Lc '%d:%i' -- "$target")" || fail "learner mount identity unreadable"
+  [[ "$inode" =~ ^[0-9]+:[0-9]+$ && "$inode" != "$old" ]] || fail "learner mount was not replaced"
+  entries="$(ls -A -- "$target")" || fail "learner mount unreadable"
+  [[ -z "$entries" && "$(stat -c '%a:%u' -- "$target")" = "${mode#0}:0" ]] || fail "learner mount not empty/owned/mode"
+  learner_supervisor_identity "$target" "$inode"
+}
+learner_private_layout(){
+  local target mode old
+  local original_data
+  original_data="$(stat -Lc '%d:%i' -- "$data")" || fail 'managed data identity unreadable'
+  # Remove any inherited cwd reference to a hidden mount before masking.
+  cd /
+  learner_fresh_mask /var 0755 "$learner_old_var"
+  learner_fresh_mask /tmp 1777 "$learner_old_tmp"
+  # Rebuild only required ephemeral layout. /var/lib/kubelet and pod logs
+  # are subsequently bound from the exact existing managed data sources.
+  for target in /var/lib /var/log /var/tmp; do
+    [[ ! -e "$target" && ! -L "$target" ]] || fail "unexpected learner mount entry $target"
+    mode=0755
+    [[ "$target" != /var/tmp ]] || mode=1777
+    mkdir -m "$mode" -- "$target"
+    old="$(stat -Lc '%d:%i' -- "$target")" || fail "learner mountpoint identity unreadable"
+    learner_fresh_mask "$target" "$mode" "$old"
+  done
+  [[ ! -e /var/run && ! -L /var/run ]] || fail 'unexpected learner runtime alias'
+  ln -s /run /var/run
+  runtime_aliases "$old_runtime"
+  [[ "$(readlink -f -- "$data")" = "$data" && "$(stat -Lc '%d:%i' -- "$data")" = "$original_data" ]] || fail 'managed data identity changed while masking learner paths'
+}
 # Start private-child helpers. Preflight non-runtime leaves before any
 # mutation, and runtime leaves only after the old tree is hidden by the
 # fresh verified mount. All leaves are checked before network changes. A leaf symlink may be unlinked,
@@ -214,9 +272,9 @@ fresh_runtime(){
 private_child_preflight(){
   local target="$1" parent="${1%/*}" mounts mount_target entries
   private_parent "$parent"
-  if [[ "$parent" = /run ]]; then
-    active_mount /run /run tmpfs
-    runtime_no_child_mounts /run "$active_mount_id" /proc/self/mountinfo
+  if [[ "$parent" = /run ]] || { "$learner_layout" && [[ "$parent" = /var/lib || "$parent" = /var/log ]]; }; then
+    active_mount "$parent" "$parent" tmpfs
+    runtime_no_child_mounts "$parent" "$active_mount_id" /proc/self/mountinfo
   else
     mounts="$(findmnt -rn -o TARGET)" || fail "unable to inspect mounts for $target"
     [[ -n "$mounts" ]] || fail "empty mount table for $target"
@@ -260,9 +318,18 @@ r6="$(ip -6 route show default)" || fail 'IPv6 route probe failed'
 # RootlessKit copy-up mounts old runtime data under /run/.ro*; the old
 # tree is deliberately masked, never traversed for leaf replacement.
 for d in "${private_children[@]}"; do
-  [[ "${d%/*}" = /run ]] || private_child_preflight "$d"
+  [[ "${d%/*}" = /run ]] || { "$learner_layout" && [[ "${d%/*}" = /var/lib || "${d%/*}" = /var/log ]]; } || private_child_preflight "$d"
 done
 runtime_preflight
+if "$learner_layout"; then
+  learner_mask_preflight /var
+  learner_mask_preflight /tmp
+  learner_old_var="$(stat -Lc '%d:%i' -- /var)" || fail 'old var identity unreadable'
+  learner_old_tmp="$(stat -Lc '%d:%i' -- /tmp)" || fail 'old tmp identity unreadable'
+  [[ "$learner_old_var" =~ ^[0-9]+:[0-9]+$ && "$learner_old_tmp" =~ ^[0-9]+:[0-9]+$ ]] || fail 'invalid learner old mount identity'
+  learner_supervisor_identity /var "$learner_old_var"
+  learner_supervisor_identity /tmp "$learner_old_tmp"
+fi
 # The host state root stays 0700. K3s extracts files used by non-root
 # pods (notably CoreDNS), so use normal permissions inside the isolated
 # child instead of inheriting the CLI/service's restrictive umask.
@@ -274,9 +341,10 @@ if [[ "$#" -eq 10 ]]; then
   learner_args=("--kube-apiserver-arg=admission-control-config-file=$policy")
 fi
 # This is the first state-changing point inside the child namespaces.
+if "$learner_layout"; then learner_private_layout; fi
 fresh_runtime
 for d in "${private_children[@]}"; do
-  if [[ "${d%/*}" = /run ]]; then private_child_preflight "$d"; fi
+  if [[ "${d%/*}" = /run ]] || { "$learner_layout" && [[ "${d%/*}" = /var/lib || "${d%/*}" = /var/log ]]; }; then private_child_preflight "$d"; fi
 done
 ip link set lo up
 ip link add dummy0 type veth peer name dummy1
@@ -308,6 +376,7 @@ export XDG_CONFIG_DIRS="$XDG_CONFIG_HOME" XDG_DATA_DIRS="$XDG_DATA_HOME"
 # never its original target. Go DNS avoids optional host NSS IPC.
 install_offline_resolver
 resolver=/etc/resolv.conf
+if "$learner_layout"; then export TMPDIR=/tmp TMP=/tmp TEMP=/tmp; fi
 export GODEBUG=netdns=go
 exec "$NIXNETES_K3S" server --config "$data/config.yaml" --data-dir "$data/k3s" \
   --write-kubeconfig "$data/kubeconfig" --write-kubeconfig-mode 0600 --resolv-conf "$resolver" \
