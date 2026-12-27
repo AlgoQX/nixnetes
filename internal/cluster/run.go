@@ -750,6 +750,7 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 			return e
 		}
 	}
+	launchedHere := false
 	if !u.running() {
 		if e = m.stopped(s, false, 60*time.Second); e != nil {
 			return e
@@ -779,49 +780,63 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 		if e = recordLaunched(m, l, s); e != nil {
 			return e
 		}
-
+		launchedHere = true
 	}
+	return waitReadiness(m, l, s, o, out, launchedHere)
+}
+
+// An invocation observed running before this up call is never stopped
+// implicitly by a readiness/health-check failure. The explicit down
+// command remains the only way to stop that generation.
+func finishCheckFailure(m manager, l *location, s *State, gate *readinessGate, closeEndpoint func(), cause error, allowStop, launchedHere bool) error {
+	if launchedHere {
+		return finishReadinessFailure(m, l, s, gate, closeEndpoint, cause, allowStop)
+	}
+	terminal := gate.finishFailure()
+	closeEndpoint()
+	if terminal == canceled {
+		return fmt.Errorf("health check canceled; existing cluster not stopped by this command; private state retained: %w", cause)
+	}
+	return fmt.Errorf("health check failed; existing cluster not stopped by this command; inspect status/logs or use explicit down: %w", cause)
+}
+func waitReadiness(m manager, l *location, s *State, o options, out io.Writer, launchedHere bool) error {
 	gate, ctx := newReadinessGate(context.Background(), o.timeout)
 	endpoint, e := startCancelEndpoint(generationOf(l.root, l.name, s), gate, peerUID)
 	if e != nil {
-		gate.cancel()
-		if stopErr := m.stopped(s, false, 60*time.Second); stopErr != nil {
-			return fmt.Errorf("cancel endpoint unavailable; scoped cleanup unconfirmed: %v", stopErr)
-		}
-		return errors.New("cancel endpoint unavailable; exact owned unit stopped")
+		return finishCheckFailure(m, l, s, gate, func() {}, errors.New("cancel endpoint unavailable"), true, launchedHere)
 	}
 	closeController := func() { gate.cancel(); endpoint.close() }
 	defer closeController()
 	for !contextExpired(ctx) {
-		u, e = m.showContext(ctx, s.serverUnit())
+		u, e := m.showContext(ctx, s.serverUnit())
 		if e != nil {
 			if contextExpired(ctx) {
 				break
 			}
-			return finishReadinessFailure(m, l, s, gate, endpoint.close, e, true)
+			return finishCheckFailure(m, l, s, gate, endpoint.close, e, true, launchedHere)
 		}
 		if e = verifyOwned(u, s.description(), s.ServerInvocation); e != nil {
-			return finishReadinessFailure(m, l, s, gate, endpoint.close, e, false)
+			return finishCheckFailure(m, l, s, gate, endpoint.close, e, false, launchedHere)
 		}
 		if u.running() && u.CGroup != s.ServerCGroup {
-			return finishReadinessFailure(m, l, s, gate, endpoint.close, errors.New("owned unit cgroup identity changed"), false)
+			return finishCheckFailure(m, l, s, gate, endpoint.close, errors.New("owned unit cgroup identity changed"), false, launchedHere)
 		}
 		if !u.running() {
-			return finishReadinessFailure(m, l, s, gate, endpoint.close, errors.New("rootless server exited"), true)
+			return finishCheckFailure(m, l, s, gate, endpoint.close, errors.New("rootless server exited"), true, launchedHere)
 		}
 		apiLoop, err := loopbackState(s.APIPort)
 		if err != nil {
-			return finishReadinessFailure(m, l, s, gate, endpoint.close, fmt.Errorf("unsafe API listener: %w", err), true)
+			return finishCheckFailure(m, l, s, gate, endpoint.close, fmt.Errorf("unsafe API listener: %w", err), true, launchedHere)
 		}
 		demoLoop, err := loopbackState(s.DemoPort)
 		if err != nil {
-			return finishReadinessFailure(m, l, s, gate, endpoint.close, fmt.Errorf("unsafe demo listener: %w", err), true)
+			return finishCheckFailure(m, l, s, gate, endpoint.close, fmt.Errorf("unsafe demo listener: %w", err), true, launchedHere)
 		}
 		probeReady := false
 		if apiLoop && demoLoop {
 			probeReady, e = apiReady(ctx, l, s)
 			if e != nil {
-				return finishReadinessFailure(m, l, s, gate, endpoint.close, e, true)
+				return finishCheckFailure(m, l, s, gate, endpoint.close, e, true, launchedHere)
 			}
 		}
 		if probeReady && demoOK(ctx, s.DemoPort) && gate.commitReady() {
@@ -838,7 +853,7 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 	if gate.result() == canceled {
 		cause = errors.New("readiness context canceled")
 	}
-	return finishReadinessFailure(m, l, s, gate, endpoint.close, cause, true)
+	return finishCheckFailure(m, l, s, gate, endpoint.close, cause, true, launchedHere)
 }
 
 // Treat cache data as private, generated state, not user-provided executable

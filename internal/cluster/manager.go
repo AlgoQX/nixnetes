@@ -133,7 +133,7 @@ func (m manager) launch(l *location, s *State, argv []string, hostPath string) (
 		return "", e
 	}
 	if u.running() {
-		return u.Invocation, nil
+		return "", errors.New("unit became active before launch; refuse adoption")
 	}
 	// Random, persisted unit name; never attach a workload to an existing unrelated unit.
 	log := l.path("server.log")
