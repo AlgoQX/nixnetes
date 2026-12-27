@@ -85,6 +85,13 @@
       packages.${system} = rec {
         v1-35 = mkProfile pkgs.k3s_1_35;
         v1-36 = mkProfile pkgs.k3s_1_36;
+        # Separate build-only research outputs. No default profile uses them.
+        embedded-runtime-research-v1-35 = import ./nix/embedded-runtime-research.nix {
+          inherit pkgs; runtime = pkgs.k3s_1_35;
+        };
+        embedded-runtime-research-v1-36 = import ./nix/embedded-runtime-research.nix {
+          inherit pkgs; runtime = pkgs.k3s_1_36;
+        };
         default = v1-35;
       };
       checks.${system} = { go-unit = cli; };
