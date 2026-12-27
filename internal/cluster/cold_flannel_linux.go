@@ -174,13 +174,20 @@ func coldFlannelPatchConfirmed(raw []byte, name, uid string, subnet coldSubnet) 
 	return true
 }
 
-type coldCapture struct{ bytes.Buffer }
+// Do not embed Buffer: its promoted ReadFrom lets io.Copy bypass Write.
+type coldCapture struct {
+	buf      bytes.Buffer
+	exceeded bool
+}
+
+func (c *coldCapture) Bytes() []byte { return c.buf.Bytes() }
 
 func (c *coldCapture) Write(p []byte) (int, error) {
-	if c.Len()+len(p) > 256*1024 {
+	if len(p) > 256*1024-c.buf.Len() {
+		c.exceeded = true
 		return 0, errors.New("cold gate response exceeds bound")
 	}
-	return c.Buffer.Write(p)
+	return c.buf.Write(p)
 }
 
 func coldKubectl(ctx context.Context, l *location, s *State, args ...string) ([]byte, error) {
@@ -205,7 +212,11 @@ func coldKubectl(ctx context.Context, l *location, s *State, args ...string) ([]
 	if err = cmd.Start(); err != nil {
 		return nil, &localReadinessFailure{"cold gate pinned client cannot start"}
 	}
-	if err = cmd.Wait(); err != nil {
+	err = cmd.Wait()
+	if capture.exceeded {
+		return nil, &localReadinessFailure{"cold gate response exceeds bound"}
+	}
+	if err != nil {
 		return nil, err
 	}
 	if contextExpired(ctx) {

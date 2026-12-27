@@ -155,6 +155,23 @@ func TestColdFlannelDefaultAndOptInArguments(t *testing.T) {
 	}
 }
 
+func TestColdFlannelCaptureBound(t *testing.T) {
+	var capture coldCapture
+	// LimitedReader has no WriterTo; io.Copy would prefer a promoted
+	// Buffer.ReadFrom on the old embedded destination and bypass Write.
+	if _, promoted := any(&capture).(io.ReaderFrom); promoted {
+		t.Fatal("capture exposes uncapped ReadFrom")
+	}
+	src := io.LimitReader(strings.NewReader(strings.Repeat("x", 300*1024)), 300*1024)
+	if _, e := io.Copy(&capture, src); e == nil || !capture.exceeded || len(capture.Bytes()) > 256*1024 {
+		t.Fatalf("capture bound not enforced: bytes=%d exceeded=%v err=%v", len(capture.Bytes()), capture.exceeded, e)
+	}
+	var exact coldCapture
+	if n, e := io.Copy(&exact, io.LimitReader(strings.NewReader(strings.Repeat("x", 256*1024)), 256*1024)); e != nil || n != 256*1024 || exact.exceeded {
+		t.Fatal(n, e)
+	}
+}
+
 // Optional real pinned client, only against an ephemeral localhost TLS
 // endpoint. This is a transport/CAS fixture, not a live K3s/Flannel proof.
 func TestColdFlannelPinnedClientCAS(t *testing.T) {
@@ -166,7 +183,7 @@ func TestColdFlannelPinnedClientCAS(t *testing.T) {
 		t.Fatal(e)
 	}
 	t.Setenv("NIXNETES_CLIENT", binary)
-	for _, mode := range []string{"success", "conflict", "missing-marker", "linked-marker", "stale-marker"} {
+	for _, mode := range []string{"success", "conflict", "missing-marker", "linked-marker", "stale-marker", "oversized-list"} {
 		t.Run(mode, func(t *testing.T) {
 			oldMask := syscall.Umask(0077)
 			defer syscall.Umask(oldMask)
@@ -206,6 +223,10 @@ func TestColdFlannelPinnedClientCAS(t *testing.T) {
 					fmt.Fprint(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"v1","resources":[{"name":"nodes","singularName":"node","namespaced":false,"kind":"Node","verbs":["get","list","patch"]}]}`)
 				case "/api/v1/nodes":
 					nodeCalls.Add(1)
+					if mode == "oversized-list" {
+						fmt.Fprint(w, strings.Repeat("x", 300*1024))
+						return
+					}
 					w.Write(gateListJSON(gateNodeJSON()))
 				case "/api/v1/nodes/" + gateNode:
 					fmt.Fprint(w, gateNodeJSON())
@@ -295,6 +316,10 @@ func TestColdFlannelPinnedClientCAS(t *testing.T) {
 				if mode == "conflict" {
 					if patchCalls.Load() != 1 {
 						t.Fatal("CAS mutation not exactly once", patchCalls.Load())
+					}
+				} else if mode == "oversized-list" {
+					if patchCalls.Load() != 0 || nodeCalls.Load() != 1 || !strings.Contains(e.Error(), "exceeds bound") {
+						t.Fatal("oversized response failed differently", e, patchCalls.Load(), nodeCalls.Load())
 					}
 				} else if patchCalls.Load() != 0 || nodeCalls.Load() != 0 {
 					t.Fatal("untrusted marker reached API")
