@@ -34,6 +34,7 @@ Usage: nixnetes <command> [flags]
   doctor      check rootless prerequisites without changing system settings
 All commands accept --name (default: default) and --state-dir.
 up accepts --api-port 16443 --demo-port 18080 --memory 2048 --swap-memory 0 --cores 2
+           --tasks-max 2048 --pod-max-pids 128 --max-pods 10
            --timeout 300s; --timing emits opt-in stderr milestone JSON.
            --experimental-low-memory permits 1024–2047 MiB only for benchmarks.
 down accepts --timeout 60s --force (abrupt owned unit kill) --purge (delete managed data).
@@ -44,6 +45,7 @@ type options struct {
 	api, demo, memory, swapMiB, cores int
 	timeout                           time.Duration
 	lowMemory, force, purge           bool
+	pidLimits                         pidLimits
 	timingEnabled                     bool
 	timing                            *phaseTiming
 }
@@ -61,6 +63,9 @@ func parse(cmd string, args []string, errout io.Writer) (options, []string, erro
 		f.IntVar(&o.memory, "memory", 2048, "cluster cgroup RAM limit MiB")
 		f.IntVar(&o.swapMiB, "swap-memory", 0, "cluster cgroup swap limit MiB (0 disables swap)")
 		f.IntVar(&o.cores, "cores", 2, "cluster CPU quota in cores")
+		f.IntVar(&o.pidLimits.TasksMax, "tasks-max", defaultPIDLimits.TasksMax, "finite outer unit task cap (threads included)")
+		f.IntVar(&o.pidLimits.PodMaxPIDs, "pod-max-pids", defaultPIDLimits.PodMaxPIDs, "finite kubelet per-pod PID cap")
+		f.IntVar(&o.pidLimits.MaxPods, "max-pods", defaultPIDLimits.MaxPods, "maximum pods including system pods")
 		f.DurationVar(&o.timeout, "timeout", 300*time.Second, "readiness timeout")
 		f.BoolVar(&o.lowMemory, "experimental-low-memory", false, "unsupported experiments only")
 		f.BoolVar(&o.timingEnabled, "timing", false, "emit redacted monotonic up milestone JSON on stderr")
@@ -89,6 +94,11 @@ func parse(cmd string, args []string, errout io.Writer) (options, []string, erro
 	}
 	if cmd == "up" && (!validPort(o.api) || !validPort(o.demo) || o.api == o.demo || o.memory < 1024 || o.memory > 16384 || o.swapMiB < 0 || o.swapMiB > 4096 || (!o.lowMemory && o.memory < 2048) || o.cores < 2 || o.cores > 16 || o.timeout < time.Second || o.timeout > 30*time.Minute) {
 		return o, nil, errors.New("invalid ports, memory, cores or timeout")
+	}
+	if cmd == "up" {
+		if e := o.pidLimits.validate(); e != nil {
+			return o, nil, e
+		}
 	}
 	if cmd == "down" && (o.timeout < time.Second || o.timeout > 10*time.Minute) {
 		return o, nil, errors.New("invalid shutdown timeout")
@@ -522,7 +532,7 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		if u.CGroup != s.ServerCGroup {
 			return errors.New("active unit cgroup changed; stop and inspect")
 		}
-		if e = m.verifySwapLimit(s); e != nil {
+		if e = m.verifyResourceLimits(s); e != nil {
 			return e
 		}
 	}
@@ -673,7 +683,7 @@ func prepare(l *location, s *State, r runtimeConfig) (string, error) {
 	return os.MkdirTemp(l.path("data"), "rk-")
 }
 func serverArgs(l *location, s *State, rkstate string) []string {
-	return []string{s.Launcher, l.path("data"), strconv.Itoa(s.APIPort), strconv.Itoa(s.DemoPort), "nn-" + s.Token[:12], rkstate}
+	return []string{s.Launcher, l.path("data"), strconv.Itoa(s.APIPort), strconv.Itoa(s.DemoPort), "nn-" + s.Token[:12], rkstate, strconv.Itoa(s.PIDLimits.TasksMax), strconv.Itoa(s.PIDLimits.PodMaxPIDs), strconv.Itoa(s.PIDLimits.MaxPods)}
 }
 
 // A transient unit has already been launched and its invocation was
@@ -707,7 +717,7 @@ func recordLaunched(m manager, l *location, s *State) error {
 		return recoverFailure(errors.New("owned unit returned invalid cgroup identity"))
 	}
 	s.ServerCGroup = owned.CGroup
-	if e = m.verifySwapLimit(s); e != nil {
+	if e = m.verifyResourceLimits(s); e != nil {
 		return recoverFailure(e)
 	}
 	if e = l.save(s); e != nil {
@@ -740,6 +750,9 @@ func finishReadinessFailure(m manager, l *location, s *State, gate *readinessGat
 	return fmt.Errorf("readiness failed; exact owned unit stopped; state/log retained; see %s: %w", l.path("server.log"), cause)
 }
 func up(interrupt context.Context, m manager, l *location, o options, r runtimeConfig, hostPath string, out io.Writer) error {
+	if e := o.pidLimits.validate(); e != nil {
+		return e
+	}
 	m.separateTerminalGroup = true
 	if interrupt.Err() != nil {
 		return errors.New("startup canceled before launch; existing cluster not stopped by this command")
@@ -757,14 +770,14 @@ func up(interrupt context.Context, m manager, l *location, o options, r runtimeC
 		if _, e = rand.Read(b); e != nil {
 			return e
 		}
-		s = &State{Schema: schema, Name: o.name, Runtime: r.version, Client: r.client, Launcher: r.launcher, Backend: "outer-stock-experimental", APIPort: o.api, DemoPort: o.demo, Memory: o.memory, SwapMiB: &o.swapMiB, Cores: o.cores, Token: hex.EncodeToString(b)}
+		s = &State{Schema: schema, Name: o.name, Runtime: r.version, Client: r.client, Launcher: r.launcher, Backend: "outer-stock-experimental", APIPort: o.api, DemoPort: o.demo, Memory: o.memory, SwapMiB: &o.swapMiB, Cores: o.cores, PIDLimits: &o.pidLimits, Token: hex.EncodeToString(b)}
 		if e = l.save(s); e != nil {
 			return e
 		}
 	} else if e != nil {
 		return e
 	}
-	if s.Client != r.client || s.Launcher != r.launcher || s.Backend != "outer-stock-experimental" || s.Runtime != r.version || s.APIPort != o.api || s.DemoPort != o.demo || s.Memory != o.memory || s.SwapMiB == nil || *s.SwapMiB != o.swapMiB || s.Cores != o.cores {
+	if s.Client != r.client || s.Launcher != r.launcher || s.Backend != "outer-stock-experimental" || s.Runtime != r.version || s.APIPort != o.api || s.DemoPort != o.demo || s.Memory != o.memory || s.SwapMiB == nil || *s.SwapMiB != o.swapMiB || s.Cores != o.cores || s.PIDLimits == nil || *s.PIDLimits != o.pidLimits {
 		return errors.New("reuse same profile/resources or choose a new name; legacy uncapped state must be stopped and purged before reuse")
 	}
 	u, e := m.show(s.serverUnit())
@@ -781,7 +794,7 @@ func up(interrupt context.Context, m manager, l *location, o options, r runtimeC
 		if u.CGroup != s.ServerCGroup {
 			return errors.New("active unit cgroup changed; stop and inspect")
 		}
-		if e = m.verifySwapLimit(s); e != nil {
+		if e = m.verifyResourceLimits(s); e != nil {
 			return e
 		}
 	}

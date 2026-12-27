@@ -214,6 +214,7 @@ fi`)
 			// The stand-in confirms the child server inherits no host home/cache
 			// lookup, and that the host fallback is absent at its normal path.
 			mock("k3s", `set -eu
+[[ " $* " = *" --kubelet-arg=cgroups-per-qos=true "* && " $* " = *" --kubelet-arg=pod-max-pids=128 "* && " $* " = *" --kubelet-arg=max-pods=10 "* ]]
 [[ ! -L "$LEAF" && -d "$LEAF" && ! -e "$LEAF/k3s" ]]
 [[ "$HOME" = "$SAFE/run/nixnetes-home" && -d "$HOME" && ! -L "$HOME" ]]
 [[ "$XDG_CONFIG_HOME" = "$HOME/config" && "$XDG_CACHE_HOME" = "$HOME/cache" && "$XDG_STATE_HOME" = "$HOME/state" && "$XDG_DATA_HOME" = "$HOME/data" ]]
@@ -237,7 +238,7 @@ printf 'server invoked\n' > "$EXECUTED"`)
 			).Replace(script)
 			testScript := filepath.Join(root, "inner.sh")
 			put(testScript, script, 0700)
-			cmd := exec.Command(bash, testScript, data, "nn-0123456789ab", "net:[1]", "mnt:[2]", "user:[3]", "pid:[4]")
+			cmd := exec.Command(bash, testScript, data, "nn-0123456789ab", "net:[1]", "mnt:[2]", "user:[3]", "pid:[4]", "2048", "128", "10")
 			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "REAL_READLINK="+readlink, "REAL_STAT="+realStat, "MOCK_MODE="+mode, "LEAF="+leaf, "SAFE="+safe, "DATA="+data, "MUTATION="+mutation, "EXECUTED="+executed, "NIXNETES_K3S="+filepath.Join(bin, "k3s"), "HOME="+foreignHome, "XDG_RUNTIME_DIR="+foreignHome, "XDG_CONFIG_HOME="+foreignHome, "XDG_CACHE_HOME="+foreignHome, "XDG_STATE_HOME="+foreignHome, "XDG_DATA_HOME="+foreignHome, "XDG_CONFIG_DIRS="+foreignHome, "XDG_DATA_DIRS="+foreignHome, "LISTEN_FDS=2", "NOTIFY_SOCKET="+foreignHome, "SSH_AUTH_SOCK="+foreignHome)
 			out, err := cmd.CombinedOutput()
 			success := mode == "symlink" || mode == "dangling" || mode == "absent" || mode == "empty" || mode == "home-dangling" || mode == "resolver-absolute" || mode == "resolver-relative-run" || mode == "resolver-dangling" || mode == "resolver-absent"
@@ -369,7 +370,31 @@ for key in LISTEN_FDS LISTEN_PID LISTEN_FDNAMES NOTIFY_SOCKET WATCHDOG_PID WATCH
 done
 [[ "$*" = *"--net=none"* && "$*" = *"--state-dir=$RKSTATE"* ]] || exit 92
 printf 'mock wrapper passed\n'`)
-	cmd := exec.Command(bash, "../../scripts/outer-launch.sh", data, "16443", "18080", "nn-0123456789ab", rkstate)
+	// Preserve the IPC sanitation fixture and satisfy the newly reviewed
+	// PID gate using synthetic kernel control files, never the host cgroup.
+	source, err := os.ReadFile("../../scripts/outer-launch.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cgroup := "/user.slice/test/nixnetes-fixture-server.service"
+	cgRoot := filepath.Join(root, "cg")
+	cgDir := filepath.Join(cgRoot, cgroup)
+	if err := os.MkdirAll(cgDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	proc := filepath.Join(root, "self-cgroup")
+	for file, body := range map[string]string{proc: "0::" + cgroup + "\n", filepath.Join(cgDir, "pids.max"): "2048\n", filepath.Join(cgDir, "cgroup.controllers"): "cpu memory pids cpuset\n"} {
+		if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := filepath.Join(root, "outer.sh")
+	body := strings.ReplaceAll(string(source), "/proc/self/cgroup", proc)
+	body = strings.ReplaceAll(body, "/sys/fs/cgroup", cgRoot)
+	if err := os.WriteFile(script, []byte(body), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bash, script, data, "16443", "18080", "nn-0123456789ab", rkstate, "2048", "128", "10")
 	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "REAL_READLINK="+realReadlink,
 		"NIXNETES_ROOTLESSKIT="+filepath.Join(bin, "rk"), "NIXNETES_INNER=/synthetic-inner", "RKSTATE="+rkstate,
 		"LISTEN_FDS=2", "LISTEN_PID=123", "LISTEN_FDNAMES=synthetic", "NOTIFY_SOCKET=/unused",

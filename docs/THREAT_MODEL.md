@@ -79,3 +79,16 @@ fixtures. A disposable independent lab must check the real active mounts,
 supervisor alias, loopback mappings, cluster DNS and absence of access to
 a controlled host socket/DNS canary, then teardown and verify unrelated
 host state. No host security policy changes are needed.
+
+## Finite PID budget gate (source and fixture acceptance only)
+
+The service has explicit finite TasksMax and exact `pids.max` readback,
+plus fixed validated kubelet node pod-count and pod-PID caps. The temporary
+preflight unit checks its own finite cap; outer launch checks the real cap
+before namespace setup. The defaults reserve 768 non-pod tasks beyond the
+maximum aggregate per-pod budgets. This is conservative admission arithmetic,
+not measured capacity or evidence of kernel enforcement. Verify actual
+per-pod cgroups and positive bounded PID rejection on both pinned versions
+before calling the profile runtime-ready. Unbounded or missing caps and
+legacy adoption fail closed; scoped down/purge remains available. No host
+config changes, no no-cpuset fallback, no hostile-workload guarantee.

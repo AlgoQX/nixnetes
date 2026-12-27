@@ -44,6 +44,22 @@ actual service limit is checked against the requested byte value before
 reporting readiness. Hosts without a working swap-limit interface fail
 closed. No host swap settings change. Existing experimental state without
 a recorded swap policy can only be stopped/purged before reuse.
+The stock-compatible PID budget is explicitly finite: `--tasks-max 2048`,
+`--pod-max-pids 128`, and `--max-pods 10` (including system pods). These
+are provisional lab-target defaults, not measured production capacity.
+`TasksMax` limits all tasks (including threads) in the owned service.
+Both K3s pins accept the kubelet `pod-max-pids` and `max-pods` flags.
+Allowed ranges are 1024–8192 total tasks, 64–512 per pod and 4–30 pods;
+`max-pods × pod-max-pids + 768 <= tasks-max` reserves non-pod tasks.
+This is a conservative budget, not a scheduler reservation. The doctor
+requires a finite 64-task test unit; launch checks the actual service's
+`pids.max` before starting RootlessKit, and the host CLI verifies the exact
+recorded cap before readiness and every live command. Missing, unlimited,
+or changed caps fail closed. Legacy state lacking a PID budget can still
+be stopped/purged via owned identity; recreate before reuse. Actual
+per-pod enforcement and service capacity must be tested on both pins.
+The stock profile still requires cpuset delegation; no no-cpuset fallback.
+
 See [systemd resource control](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html#MemorySwapMax=)
 and [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html).
 These settings cover the owned service cgroup, not host-wide swap or

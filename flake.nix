@@ -41,6 +41,10 @@
           echo "delegated memory.swap.max=0 not verified" >&2
           exit 1
         fi
+        if ! test -r "/sys/fs/cgroup$cg/pids.max" || ! test "$(${pkgs.coreutils}/bin/cat "/sys/fs/cgroup$cg/pids.max")" = 64; then
+          echo "delegated pids.max=64 not verified" >&2
+          exit 1
+        fi
       '';
       mkProfile = runtime: let
         inner = pkgs.writeShellScript "nixnetes-inner" ''

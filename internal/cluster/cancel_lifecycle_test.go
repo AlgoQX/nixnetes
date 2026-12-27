@@ -33,7 +33,8 @@ func fixtureState(t *testing.T, name string) *State {
 		ln.Close()
 	}
 	z := 0
-	s := &State{Schema: schema, Name: name, Runtime: "1.36.6+k3s1", Client: "/nix/store/example/bin/kubectl", Launcher: "/nix/store/example/bin/launcher", Backend: "outer-stock-experimental", Token: "0123456789abcdef0123456789abcdef", ServerInvocation: "abcdef0123456789abcdef0123456789", APIPort: ports[0], DemoPort: ports[1], Memory: 2048, SwapMiB: &z, Cores: 2}
+	pidBudget := defaultPIDLimits
+	s := &State{Schema: schema, Name: name, Runtime: "1.36.6+k3s1", Client: "/nix/store/example/bin/kubectl", Launcher: "/nix/store/example/bin/launcher", Backend: "outer-stock-experimental", Token: "0123456789abcdef0123456789abcdef", ServerInvocation: "abcdef0123456789abcdef0123456789", APIPort: ports[0], DemoPort: ports[1], Memory: 2048, SwapMiB: &z, Cores: 2, PIDLimits: &pidBudget}
 	s.ServerCGroup = "/user.slice/nixnetes-fixture/" + s.serverUnit()
 	return s
 }

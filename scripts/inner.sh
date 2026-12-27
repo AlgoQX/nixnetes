@@ -1,13 +1,15 @@
 # Runs as namespace root only after independently establishing isolation.
 set -euo pipefail
 fail(){ printf 'nixnetes inner: %s\n' "$*" >&2; exit 1; }
-[ "$#" -eq 6 ] || fail 'invalid inner arguments'
-data=$1; node=$2; hostnet=$3; hostmnt=$4; hostuser=$5; hostpid=$6
+[ "$#" -eq 9 ] || fail 'invalid inner arguments'
+data=$1; node=$2; hostnet=$3; hostmnt=$4; hostuser=$5; hostpid=$6; tasks=$7; podpids=$8; maxpods=$9
 [[ "$data" = /* && "$(readlink -f -- "$data")" = "$data" && -d "$data" && ! -L "$data" ]] || fail 'noncanonical managed data'
 [[ "$data" != /run && "$data" != /run/* ]] || fail 'managed data must be outside the isolated runtime mount'
 [[ "$(stat -c '%a:%u' -- "$data")" = 700:0 ]] || fail 'managed data must be namespace-root-owned mode 0700'
 [[ "$node" =~ ^nn-[0-9a-f]{12}$ ]] || fail 'invalid node name'
 [[ "$hostnet" =~ ^net:\[[0-9]+\]$ && "$hostmnt" =~ ^mnt:\[[0-9]+\]$ && "$hostuser" =~ ^user:\[[0-9]+\]$ && "$hostpid" =~ ^pid:\[[0-9]+\]$ ]] || fail 'invalid parent identifiers'
+[[ "$tasks" =~ ^[1-9][0-9]{0,3}$ && "$podpids" =~ ^[1-9][0-9]{0,2}$ && "$maxpods" =~ ^[1-9][0-9]?$ ]] || fail 'invalid finite PID budget'
+(( tasks >= 1024 && tasks <= 8192 && podpids >= 64 && podpids <= 512 && maxpods >= 4 && maxpods <= 30 && podpids*maxpods+768 <= tasks )) || fail 'PID budget outside allowed bounds'
 uid="$(id -u)" || fail 'unable to identify child user'
 [[ "$uid" = 0 ]] || fail 'not namespace root'
 childnet="$(readlink /proc/self/ns/net)" || fail 'net namespace unreadable'
@@ -210,5 +212,6 @@ exec "$NIXNETES_K3S" server --config "$data/config.yaml" --data-dir "$data/k3s" 
   --disable traefik,servicelb,metrics-server,local-storage --disable-network-policy --disable-helm-controller \
   --node-name "$node" --node-ip 10.0.2.100 --flannel-iface dummy0 --flannel-backend host-gw \
   --snapshotter overlayfs --tls-san 127.0.0.1 \
+  --kubelet-arg=cgroups-per-qos=true --kubelet-arg="pod-max-pids=$podpids" --kubelet-arg="max-pods=$maxpods" \
   --kubelet-arg=feature-gates=KubeletInUserNamespace=true --kube-proxy-arg=conntrack-max-per-core=0 \
   --kube-proxy-arg=masquerade-all=true

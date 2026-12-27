@@ -122,7 +122,7 @@ func (m manager) ensureBus() error {
 	if _, e := m.call(5*time.Second, m.ctl, "--user", "show", "--property=Version"); e != nil {
 		return errors.New("systemd user manager inaccessible; no global changes made")
 	}
-	if out, e := m.call(10*time.Second, m.run, "--user", "--collect", "--wait", "--pipe", "--quiet", "--property=Type=exec", "--property=Delegate=yes", "--property=MemoryMax=64M", "--property=MemorySwapMax=0", "--property=CPUQuota=25%", "--", m.probe); e != nil {
+	if out, e := m.call(10*time.Second, m.run, "--user", "--collect", "--wait", "--pipe", "--quiet", "--property=Type=exec", "--property=Delegate=yes", "--property=MemoryMax=64M", "--property=MemorySwapMax=0", "--property=CPUQuota=25%", "--property=TasksMax=64", "--", m.probe); e != nil {
 		// The controlled probe emits which controller is unavailable; no host setup requested.
 		msg := strings.TrimSpace(out)
 		if len(msg) > 512 {
@@ -144,6 +144,12 @@ func (m manager) launch(l *location, s *State, argv []string, hostPath string) (
 	if u.running() {
 		return "", errors.New("unit became active before launch; refuse adoption")
 	}
+	if s.PIDLimits == nil {
+		return "", errors.New("missing finite PID budget; choose a new cluster")
+	}
+	if e = s.PIDLimits.validate(); e != nil {
+		return "", e
+	}
 	// Random, persisted unit name; never attach a workload to an existing unrelated unit.
 	log := l.path("server.log")
 	// Create private regular log before passing to the user-systemd manager.
@@ -161,7 +167,7 @@ func (m manager) launch(l *location, s *State, argv []string, hostPath string) (
 	args := []string{"--user", "--quiet", "--collect", "--unit=" + name, "--description=" + s.description(),
 		"--property=Type=exec", "--property=KillMode=control-group", "--property=TimeoutStopSec=45s", "--property=Restart=no",
 		"--property=UMask=0077", "--property=StandardOutput=append:" + log, "--property=StandardError=append:" + log,
-		"--property=MemoryMax=" + strconv.Itoa(memory) + "M", "--property=MemorySwapMax=" + swap, "--property=CPUQuota=" + strconv.Itoa(quota) + "%",
+		"--property=MemoryMax=" + strconv.Itoa(memory) + "M", "--property=MemorySwapMax=" + swap, "--property=CPUQuota=" + strconv.Itoa(quota) + "%", "--property=TasksMax=" + strconv.Itoa(s.PIDLimits.TasksMax),
 		"--setenv=PATH=" + hostPath, "--setenv=KUBECONFIG=/dev/null", "--property=Delegate=yes"}
 	args = append(args, "--")
 	args = append(args, argv...)

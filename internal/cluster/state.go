@@ -18,23 +18,24 @@ const schema = 4
 var validName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
 
 type State struct {
-	Schema           int    `json:"schema"`
-	Name             string `json:"name"`
-	Runtime          string `json:"runtime"`
-	Client           string `json:"client"`
-	Launcher         string `json:"launcher"`
-	Backend          string `json:"backend"`
-	APIPort          int    `json:"api_port"`
-	DemoPort         int    `json:"demo_port"`
-	Memory           int    `json:"memory_mib"`
-	SwapMiB          *int   `json:"swap_mib,omitempty"`
-	Cores            int    `json:"cores"`
-	Token            string `json:"token"`
-	ServerInvocation string `json:"server_invocation"`
-	ServerCGroup     string `json:"server_cgroup"`
-	DataDev          uint64 `json:"data_dev"`
-	DataInode        uint64 `json:"data_inode"`
-	MappingDigest    string `json:"mapping_digest"`
+	Schema           int        `json:"schema"`
+	Name             string     `json:"name"`
+	Runtime          string     `json:"runtime"`
+	Client           string     `json:"client"`
+	Launcher         string     `json:"launcher"`
+	Backend          string     `json:"backend"`
+	APIPort          int        `json:"api_port"`
+	DemoPort         int        `json:"demo_port"`
+	Memory           int        `json:"memory_mib"`
+	SwapMiB          *int       `json:"swap_mib,omitempty"`
+	Cores            int        `json:"cores"`
+	PIDLimits        *pidLimits `json:"pid_limits,omitempty"`
+	Token            string     `json:"token"`
+	ServerInvocation string     `json:"server_invocation"`
+	ServerCGroup     string     `json:"server_cgroup"`
+	DataDev          uint64     `json:"data_dev"`
+	DataInode        uint64     `json:"data_inode"`
+	MappingDigest    string     `json:"mapping_digest"`
 }
 
 var validToken = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -203,6 +204,13 @@ func (l *location) read() (*State, error) {
 	}
 	if s.Schema != schema || s.Name != l.name || s.Backend != "outer-stock-experimental" || s.Runtime == "" || !validToken.MatchString(s.Token) || (s.ServerInvocation != "" && !validToken.MatchString(s.ServerInvocation)) || !validPort(s.APIPort) || !validPort(s.DemoPort) || s.APIPort == s.DemoPort || s.Memory < 1024 || s.Memory > 16384 || s.Cores < 2 || s.Cores > 16 || (s.SwapMiB != nil && (*s.SwapMiB < 0 || *s.SwapMiB > 4096)) {
 		return nil, errors.New("invalid Nixnetes state")
+	}
+	// Legacy state with no explicit PID budget remains readable only so
+	// down/purge can clean the exact owned unit. Up and live reads fail closed.
+	if s.PIDLimits != nil {
+		if e := s.PIDLimits.validate(); e != nil {
+			return nil, errors.New("invalid stored PID budget")
+		}
 	}
 	return &s, nil
 }

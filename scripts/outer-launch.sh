@@ -1,8 +1,8 @@
 # Sourced into a Nix-pinned shell executable; invoked only by owned user unit.
 set -euo pipefail
 fail(){ printf 'nixnetes outer: %s\n' "$*" >&2; exit 1; }
-[ "$#" -eq 5 ] || fail 'invalid launcher arguments'
-data=$1; api=$2; demo=$3; node=$4; rkstate=$5
+[ "$#" -eq 8 ] || fail 'invalid launcher arguments'
+data=$1; api=$2; demo=$3; node=$4; rkstate=$5; tasks=$6; podpids=$7; maxpods=$8
 [[ "$data" = /* && "$(readlink -f -- "$data")" = "$data" && -d "$data" && ! -L "$data" ]] || fail 'noncanonical managed data'
 [[ "$data" != /run && "$data" != /run/* ]] || fail 'managed data must be outside the isolated runtime mount'
 [[ "$rkstate" = "$data"/rk-* && "$(readlink -f -- "$rkstate")" = "$rkstate" && -d "$rkstate" && ! -L "$rkstate" ]] || fail 'invalid private RootlessKit state'
@@ -10,6 +10,17 @@ uid="$(id -u)" || fail 'unable to identify host user'
 [[ "$uid" =~ ^[0-9]+$ && "$uid" != 0 ]] || fail 'outer launcher refuses host root'
 [[ "$api" =~ ^[0-9]+$ && "$demo" =~ ^[0-9]+$ && "$node" =~ ^nn-[0-9a-f]{12}$ ]] || fail 'invalid profile arguments'
 (( api >= 1024 && api <= 65535 && demo >= 1024 && demo <= 65535 && api != demo )) || fail 'invalid ports'
+[[ "$tasks" =~ ^[1-9][0-9]{0,3}$ && "$podpids" =~ ^[1-9][0-9]{0,2}$ && "$maxpods" =~ ^[1-9][0-9]?$ ]] || fail 'invalid finite PID budget'
+(( tasks >= 1024 && tasks <= 8192 && podpids >= 64 && podpids <= 512 && maxpods >= 4 && maxpods <= 30 && podpids*maxpods+768 <= tasks )) || fail 'PID budget outside allowed bounds'
+# Check the unit cap before creating the inner namespace or running K3s.
+# The host CLI verifies the same exact recorded owned cgroup after launch.
+IFS=: read -r hierarchy controllers cg < /proc/self/cgroup
+[[ "$hierarchy" = 0 && -z "$controllers" && "$cg" = /user.slice/*/nixnetes-*-server.service ]] || fail 'unexpected service cgroup'
+[[ "$(cat -- "/sys/fs/cgroup$cg/pids.max")" = "$tasks" ]] || fail 'finite service PID limit not enforced'
+actual_controllers="$(cat -- "/sys/fs/cgroup$cg/cgroup.controllers")" || fail 'service controllers unreadable'
+for controller in cpu memory pids cpuset; do
+  [[ " $actual_controllers " = *" $controller "* ]] || fail "missing service controller: $controller"
+done
 hostnet="$(readlink /proc/self/ns/net)"
 hostmnt="$(readlink /proc/self/ns/mnt)"
 hostuser="$(readlink /proc/self/ns/user)"
@@ -27,4 +38,4 @@ exec "$NIXNETES_ROOTLESSKIT" --state-dir="$rkstate" --net=none --port-driver=bui
   -p "127.0.0.1:$api:6443/tcp" -p "127.0.0.1:$demo:30080/tcp" \
   --copy-up=/etc --copy-up=/run --copy-up=/var/lib --copy-up=/var/log \
   --pidns --cgroupns --utsns --ipcns --evacuate-cgroup2=evac \
-  -- "$NIXNETES_INNER" "$data" "$node" "$hostnet" "$hostmnt" "$hostuser" "$hostpid"
+  -- "$NIXNETES_INNER" "$data" "$node" "$hostnet" "$hostmnt" "$hostuser" "$hostpid" "$tasks" "$podpids" "$maxpods"

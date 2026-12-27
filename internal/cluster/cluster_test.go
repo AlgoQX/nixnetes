@@ -206,9 +206,9 @@ func TestUnitIdentity(t *testing.T) {
 }
 func TestServerArguments(t *testing.T) {
 	l := &location{dir: "/tmp/private-state"}
-	s := State{Token: "0123456789abcdef0123456789abcdef", Launcher: "/nix/store/launcher", APIPort: 16443, DemoPort: 18080}
+	s := State{Token: "0123456789abcdef0123456789abcdef", Launcher: "/nix/store/launcher", APIPort: 16443, DemoPort: 18080, PIDLimits: &defaultPIDLimits}
 	got := strings.Join(serverArgs(l, &s, "/tmp/private-state/data/rk-run"), "|")
-	want := "/nix/store/launcher|/tmp/private-state/data|16443|18080|nn-0123456789ab|/tmp/private-state/data/rk-run"
+	want := "/nix/store/launcher|/tmp/private-state/data|16443|18080|nn-0123456789ab|/tmp/private-state/data/rk-run|2048|128|10"
 	if got != want {
 		t.Fatalf("unexpected launcher args %q", got)
 	}
@@ -259,7 +259,7 @@ printf 'ip mutation' > "$SENTINEL"; exit 99`)
 			for _, name := range []string{"mount", "mkdir", "rm"} {
 				put(name, `printf 'mutation' > "$SENTINEL"; exit 99`)
 			}
-			cmd := exec.Command(bash, script, data, "nn-0123456789ab", "net:[1]", "mnt:[2]", "user:[3]", "pid:[4]")
+			cmd := exec.Command(bash, script, data, "nn-0123456789ab", "net:[1]", "mnt:[2]", "user:[3]", "pid:[4]", "2048", "128", "10")
 			cmd.Env = append(os.Environ(), "PATH="+mock+":"+os.Getenv("PATH"), "MOCK_MODE="+mode, "SENTINEL="+sentinel)
 			out, e := cmd.CombinedOutput()
 			if e == nil {
@@ -690,7 +690,7 @@ func TestPostLaunchFailureScopedRecovery(t *testing.T) {
 	if e != nil {
 		t.Skip("bash unavailable")
 	}
-	for _, mode := range []string{"show-failure", "save-failure", "unrelated", "unknown-invocation"} {
+	for _, mode := range []string{"show-failure", "save-failure", "pid-cap-failure", "unrelated", "unknown-invocation"} {
 		t.Run(mode, func(t *testing.T) {
 			root := filepath.Join(t.TempDir(), "state")
 			l, e := openLocation(root, "trial", true)
@@ -699,7 +699,7 @@ func TestPostLaunchFailureScopedRecovery(t *testing.T) {
 			}
 			defer l.close()
 			zero := 0
-			s := &State{Token: "0123456789abcdef0123456789abcdef", ServerInvocation: "abcdef0123456789abcdef0123456789", SwapMiB: &zero}
+			s := &State{Token: "0123456789abcdef0123456789abcdef", ServerInvocation: "abcdef0123456789abcdef0123456789", SwapMiB: &zero, PIDLimits: &defaultPIDLimits}
 			// Force save failure by making the target an existing directory,
 			// not by modifying the real filesystem outside this fixture.
 			if mode == "save-failure" {
@@ -717,6 +717,13 @@ func TestPostLaunchFailureScopedRecovery(t *testing.T) {
 				t.Fatal(e)
 			}
 			if e = os.WriteFile(filepath.Join(cgroupRoot, cg, "memory.swap.max"), []byte("0\n"), 0600); e != nil {
+				t.Fatal(e)
+			}
+			pids := "2048\n"
+			if mode == "pid-cap-failure" {
+				pids = "max\n"
+			}
+			if e = os.WriteFile(filepath.Join(cgroupRoot, cg, "pids.max"), []byte(pids), 0600); e != nil {
 				t.Fatal(e)
 			}
 			script := "#!" + bash + "\n" + fmt.Sprintf("MODE=%q\nOBSERVED=%q\nSTOPPED=%q\nDESC=%q\nINVOCATION=%q\nCGROUP=%q\n", mode, observed, stopped, s.description(), s.ServerInvocation, cg) + `set -eu

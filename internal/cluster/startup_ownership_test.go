@@ -64,7 +64,10 @@ func TestExistingUpLocalFailureDoesNotStop(t *testing.T) {
 	if e = os.WriteFile(filepath.Join(cg, "memory.swap.max"), []byte("0\n"), 0600); e != nil {
 		t.Fatal(e)
 	}
-	o := options{name: s.Name, api: s.APIPort, demo: s.DemoPort, memory: s.Memory, cores: s.Cores, swapMiB: *s.SwapMiB, timeout: 2 * time.Second}
+	if e = os.WriteFile(filepath.Join(cg, "pids.max"), []byte("2048\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	o := options{name: s.Name, api: s.APIPort, demo: s.DemoPort, memory: s.Memory, cores: s.Cores, swapMiB: *s.SwapMiB, pidLimits: *s.PIDLimits, timeout: 2 * time.Second}
 	r := runtimeConfig{version: s.Runtime, client: s.Client, launcher: s.Launcher}
 	before, e := os.ReadFile(l.path("state.json"))
 	if e != nil {
@@ -353,6 +356,9 @@ printf yes > "$ACTIVE"
 		t.Fatal(e)
 	}
 	if e = os.WriteFile(filepath.Join(cg, "memory.swap.max"), []byte("0\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(filepath.Join(cg, "pids.max"), []byte("2048\n"), 0600); e != nil {
 		t.Fatal(e)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
