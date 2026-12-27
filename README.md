@@ -118,6 +118,9 @@ lock. It does not bypass that lock or signal the CLI. Generation changes
 refusal rather than stopping a replacement; retry explicitly. The down
 timeout covers socket, lock wait, stop and purge under one monotonic budget.
 A cancellation acknowledgement is not an assertion the cluster stopped.
+If cancellation wins during an identity/probe failure, the terminal
+cancellation remains reported; mismatched identity forbids stopping, and
+uncertain cleanup stays explicitly unconfirmed with private state retained.
 Up may still need its separate bounded scoped-stop cleanup allowance.
 A timed-out cleanup reports uncertainty and preserves metadata; short
 local filesystem operations are not hard-real-time bounded.

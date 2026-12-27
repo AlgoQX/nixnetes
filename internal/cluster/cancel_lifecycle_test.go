@@ -5,6 +5,7 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -291,5 +292,63 @@ func TestDownDeadlineRetainsMetadata(t *testing.T) {
 	after, e := os.ReadFile(l.path("state.json"))
 	if e != nil || !bytes.Equal(before, after) {
 		t.Fatal("metadata erased after expired stop", e)
+	}
+}
+
+func TestCanceledFailureRetainsTerminalOutcome(t *testing.T) {
+	for _, mode := range []string{"owned-probe-error", "identity-mismatch", "cleanup-unconfirmed", "uncanceled-error"} {
+		t.Run(mode, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "state")
+			l, e := openLocation(root, "trial", true)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer l.close()
+			s := fixtureState(t, "trial")
+			if e = l.save(s); e != nil {
+				t.Fatal(e)
+			}
+			m, stop := fakeBusyManager(t, s)
+			if mode == "cleanup-unconfirmed" {
+				m.ctl = "/not-a-real-fake-manager"
+			}
+			gate, _ := newReadinessGate(context.Background(), time.Second)
+			defer gate.cancel()
+			if mode != "uncanceled-error" && gate.requestCancel() != ackCanceled {
+				t.Fatal("cancel fixture failed")
+			}
+			before, e := os.ReadFile(l.path("state.json"))
+			if e != nil {
+				t.Fatal(e)
+			}
+			closed := false
+			cause := errors.New("synthetic concurrent probe failure")
+			e = finishReadinessFailure(m, l, s, gate, func() { closed = true }, cause, mode != "identity-mismatch")
+			if !closed || e == nil || !errors.Is(e, cause) {
+				t.Fatal("gate not closed or cause lost", e)
+			}
+			if mode != "uncanceled-error" && !strings.Contains(e.Error(), "startup canceled") {
+				t.Fatal("terminal cancellation lost", e)
+			}
+			if mode == "identity-mismatch" || mode == "cleanup-unconfirmed" {
+				if !strings.Contains(e.Error(), "cleanup unconfirmed") {
+					t.Fatal("cleanup uncertainty lost", e)
+				}
+				if _, err := os.Stat(stop); !os.IsNotExist(err) {
+					t.Fatal("unverified stop attempted")
+				}
+			} else {
+				if _, err := os.Stat(stop); err != nil || !strings.Contains(e.Error(), "exact owned unit stopped") {
+					t.Fatal("verified scoped stop missing", e, err)
+				}
+			}
+			after, err := os.ReadFile(l.path("state.json"))
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatal("failure discarded state")
+			}
+			if gate.requestCancel() == ackCanceled {
+				t.Fatal("late cancellation acknowledged")
+			}
+		})
 	}
 }

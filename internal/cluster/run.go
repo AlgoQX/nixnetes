@@ -595,6 +595,30 @@ func recordLaunched(m manager, l *location, s *State) error {
 	}
 	return nil
 }
+
+// All readiness failure exits close/join the controller before any
+// scoped cleanup. If cancellation already won, preserve that terminal
+// outcome without weakening identity checks or claiming cleanup success.
+func finishReadinessFailure(m manager, l *location, s *State, gate *readinessGate, closeEndpoint func(), cause error, allowStop bool) error {
+	terminal := gate.finishFailure()
+	closeEndpoint()
+	if !allowStop {
+		if terminal == canceled {
+			return fmt.Errorf("startup canceled; cleanup unconfirmed because exact unit identity could not be verified; private state retained: %w", cause)
+		}
+		return fmt.Errorf("readiness failed; cleanup unconfirmed because exact unit identity could not be verified; private state retained: %w", cause)
+	}
+	if stopErr := m.stopped(s, false, 60*time.Second); stopErr != nil {
+		if terminal == canceled {
+			return fmt.Errorf("startup canceled; scoped cleanup unconfirmed: %v; private state retained: %w", stopErr, cause)
+		}
+		return fmt.Errorf("readiness failed; scoped cleanup unconfirmed: %v; private state retained: %w", stopErr, cause)
+	}
+	if terminal == canceled {
+		return fmt.Errorf("startup canceled; exact owned unit stopped; private state retained: %w", cause)
+	}
+	return fmt.Errorf("readiness failed; exact owned unit stopped; state/log retained; see %s: %w", l.path("server.log"), cause)
+}
 func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out io.Writer) error {
 	s, e := l.read()
 	if errors.Is(e, os.ErrNotExist) {
@@ -685,35 +709,24 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 			if contextExpired(ctx) {
 				break
 			}
-			closeController()
-			if stopErr := m.stopped(s, false, 60*time.Second); stopErr != nil {
-				return fmt.Errorf("cannot inspect owned unit and cleanup unconfirmed: %v; %w", stopErr, e)
-			}
-			return e
+			return finishReadinessFailure(m, l, s, gate, endpoint.close, e, true)
 		}
 		if e = verifyOwned(u, s.description(), s.ServerInvocation); e != nil {
-			return e
+			return finishReadinessFailure(m, l, s, gate, endpoint.close, e, false)
+		}
+		if u.running() && u.CGroup != s.ServerCGroup {
+			return finishReadinessFailure(m, l, s, gate, endpoint.close, errors.New("owned unit cgroup identity changed"), false)
 		}
 		if !u.running() {
-			return fmt.Errorf("rootless server exited; see %s", l.path("server.log"))
+			return finishReadinessFailure(m, l, s, gate, endpoint.close, errors.New("rootless server exited"), true)
 		}
 		apiLoop, err := loopbackState(s.APIPort)
 		if err != nil {
-			closeController()
-			stopErr := m.stopped(s, false, 60*time.Second)
-			if stopErr != nil {
-				return fmt.Errorf("unsafe API listener; scoped stop failed: %v: %w", stopErr, err)
-			}
-			return fmt.Errorf("unsafe API listener; scoped unit stopped: %w", err)
+			return finishReadinessFailure(m, l, s, gate, endpoint.close, fmt.Errorf("unsafe API listener: %w", err), true)
 		}
 		demoLoop, err := loopbackState(s.DemoPort)
 		if err != nil {
-			closeController()
-			stopErr := m.stopped(s, false, 60*time.Second)
-			if stopErr != nil {
-				return fmt.Errorf("unsafe demo listener; scoped stop failed: %v: %w", stopErr, err)
-			}
-			return fmt.Errorf("unsafe demo listener; scoped unit stopped: %w", err)
+			return finishReadinessFailure(m, l, s, gate, endpoint.close, fmt.Errorf("unsafe demo listener: %w", err), true)
 		}
 		if apiLoop && demoLoop && apiReady(ctx, l, s) && demoOK(ctx, s.DemoPort) && gate.commitReady() {
 			endpoint.close()
@@ -725,19 +738,11 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 		case <-time.After(time.Second):
 		}
 	}
-	terminal := gate.result()
-	gate.cancel()
-	endpoint.close()
-	if e = m.stopped(s, false, 60*time.Second); e != nil {
-		if terminal == canceled {
-			return fmt.Errorf("startup canceled and cleanup unconfirmed: %w; private state retained", e)
-		}
-		return fmt.Errorf("readiness timed out and cleanup unconfirmed: %w; see %s", e, l.path("server.log"))
+	cause := errors.New("readiness timed out")
+	if gate.result() == canceled {
+		cause = errors.New("readiness context canceled")
 	}
-	if terminal == canceled {
-		return errors.New("startup canceled; exact owned unit stopped, private state retained")
-	}
-	return fmt.Errorf("readiness timed out; owned unit stopped, state/log retained; see %s", l.path("server.log"))
+	return finishReadinessFailure(m, l, s, gate, endpoint.close, cause, true)
 }
 
 // Treat cache data as private, generated state, not user-provided executable

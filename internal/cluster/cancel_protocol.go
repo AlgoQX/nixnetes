@@ -78,6 +78,20 @@ func (g *readinessGate) commitReady() bool {
 	g.state = readyCommitted
 	return true
 }
+
+// Close the waiting state atomically before an early error path.
+// An accepted cancel remains the terminal result even when a concurrent
+// probe reports an unrelated error; don't allow another cancel ACK.
+func (g *readinessGate) finishFailure() readinessState {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.expireLocked()
+	if g.state == waiting {
+		g.state = timedOut
+	}
+	g.cancel()
+	return g.state
+}
 func (g *readinessGate) result() readinessState {
 	g.mu.Lock()
 	defer g.mu.Unlock()
