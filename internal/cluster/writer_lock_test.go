@@ -200,6 +200,11 @@ func TestActualPinnedWriterLockLifetime(t *testing.T) {
 			// Inherit neither API data nor owner credentials in output.
 			cmd.Stdout = io.Discard
 			cmd.Stderr = io.Discard
+			// The production client uses a 5s request timeout. Start the
+			// parent-death evidence clock BEFORE the helper can start
+			// kubectl, with a full second of margin. A slow setup must
+			// fail the test, never pass on ordinary request expiry.
+			proofDeadline := time.Now().Add(4 * time.Second)
 			if e = cmd.Start(); e != nil {
 				t.Fatal(e)
 			}
@@ -267,6 +272,9 @@ func TestActualPinnedWriterLockLifetime(t *testing.T) {
 				// Kill/reap only our own test helper. The direct pinned
 				// child should die via Pdeathsig while its synthetic
 				// TLS request remains blocked; no guessed PID signal.
+				if !time.Now().Before(proofDeadline) {
+					t.Fatal("setup exhausted pre-request-timeout evidence budget")
+				}
 				if e = cmd.Process.Kill(); e != nil {
 					t.Fatal(e)
 				}
@@ -297,13 +305,20 @@ func TestActualPinnedWriterLockLifetime(t *testing.T) {
 			// lock release BEFORE releasing the synthetic HTTP request;
 			// no guessed PID kill, force-unlock or request timeout.
 			lockCtx, lockCancel := context.WithTimeout(ctx, 3*time.Second)
+			if killParent {
+				lockCancel()
+				lockCtx, lockCancel = context.WithDeadline(ctx, proofDeadline)
+			}
 			defer lockCancel()
 			for !contextExpired(lockCtx) {
 				next, e := openLocation(root, "trial", false)
 				if e == nil {
 					next.close()
 					if killParent {
-						t.Log("parent death released lock while synthetic TLS response remained blocked")
+						if !time.Now().Before(proofDeadline) {
+							t.Fatal("lock release not established before request-timeout evidence deadline")
+						}
+						t.Log("parent death released lock before request could time out, with synthetic TLS response withheld")
 					}
 					return
 				}
