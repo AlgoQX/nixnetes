@@ -30,23 +30,50 @@ const (
 )
 
 type readinessGate struct {
-	mu     sync.Mutex
-	state  readinessState
-	ctx    context.Context
-	cancel context.CancelFunc
-	now    func() time.Time
+	mu        sync.Mutex
+	state     readinessState
+	ctx       context.Context
+	interrupt context.Context
+	cancel    context.CancelFunc
+	now       func() time.Time
 }
 
 func newReadinessGate(parent context.Context, timeout time.Duration) (*readinessGate, context.Context) {
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	return &readinessGate{ctx: ctx, cancel: cancel, now: time.Now}, ctx
 }
+
+// Interrupt is separate from the timeout context: it wins the same
+// waiting->canceled transition as a socket cancellation. Checking its
+// state under the gate mutex prevents a delivered signal from becoming
+// a false Ready while the wake callback has not yet run.
+func newInterruptibleReadinessGate(interrupt context.Context, timeout time.Duration) (*readinessGate, context.Context, func()) {
+	g, ctx := newReadinessGate(context.Background(), timeout)
+	g.interrupt = interrupt
+	done := make(chan struct{})
+	stop := context.AfterFunc(interrupt, func() {
+		defer close(done)
+		g.requestCancel()
+	})
+	join := func() {
+		if !stop() {
+			<-done
+		}
+	}
+	return g, ctx, join
+}
 func (g *readinessGate) expireLocked() {
 	if g.state != waiting {
 		return
 	}
 	deadline, ok := g.ctx.Deadline()
-	if g.ctx.Err() != nil || (ok && !g.now().Before(deadline)) {
+	if ok && !g.now().Before(deadline) {
+		g.state = timedOut
+		g.cancel()
+	} else if g.interrupt != nil && g.interrupt.Err() != nil {
+		g.state = canceled
+		g.cancel()
+	} else if g.ctx.Err() != nil {
 		g.state = timedOut
 		g.cancel()
 	}

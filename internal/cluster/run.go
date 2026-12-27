@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"slices"
@@ -373,6 +374,14 @@ func checkFreePorts(a, b int) error {
 	}
 	return nil
 }
+
+// Keep interrupt delivery active until startup returns, including the
+// bounded exact-identity cleanup path. Repeated SIGINT/SIGTERM cannot
+// release the lifecycle lock before cleanup finishes.
+func startupInterruptContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+}
+
 func Run(args []string, out, errout io.Writer) error {
 	syscall.Umask(0077)
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
@@ -406,6 +415,10 @@ func Run(args []string, out, errout io.Writer) error {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, o.timeout)
 		defer cancel()
+	} else if cmd == "up" {
+		var stop context.CancelFunc
+		ctx, stop = startupInterruptContext()
+		defer stop()
 	}
 	m, e := managerFromEnv()
 	if e != nil {
@@ -426,11 +439,15 @@ func Run(args []string, out, errout io.Writer) error {
 	var r runtimeConfig
 	var hostPath string
 	if cmd == "up" {
+		m.separateTerminalGroup = true
 		r, e = pinned()
 		if e != nil {
 			return e
 		}
 		hostPath, e = preflight(m, o.memory)
+		if ctx.Err() != nil {
+			return errors.New("startup canceled before cluster state creation")
+		}
 		if e != nil {
 			return e
 		}
@@ -439,6 +456,9 @@ func Run(args []string, out, errout io.Writer) error {
 				return e
 			}
 		}
+	}
+	if cmd == "up" && ctx.Err() != nil {
+		return errors.New("startup canceled before cluster state creation")
 	}
 	l, e := openLocationMaybeAbsent(o.root, o.name, cmd == "up", cmd == "down")
 	if errors.Is(e, errLifecycleBusy) {
@@ -460,7 +480,7 @@ func Run(args []string, out, errout io.Writer) error {
 	}
 	defer l.close()
 	if cmd == "up" {
-		return up(m, l, o, r, hostPath, out)
+		return up(ctx, m, l, o, r, hostPath, out)
 	}
 	s, e := l.read()
 	if errors.Is(e, os.ErrNotExist) && cmd == "down" {
@@ -708,7 +728,11 @@ func finishReadinessFailure(m manager, l *location, s *State, gate *readinessGat
 	}
 	return fmt.Errorf("readiness failed; exact owned unit stopped; state/log retained; see %s: %w", l.path("server.log"), cause)
 }
-func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out io.Writer) error {
+func up(interrupt context.Context, m manager, l *location, o options, r runtimeConfig, hostPath string, out io.Writer) error {
+	m.separateTerminalGroup = true
+	if interrupt.Err() != nil {
+		return errors.New("startup canceled before launch; existing cluster not stopped by this command")
+	}
 	s, e := l.read()
 	if errors.Is(e, os.ErrNotExist) {
 		entries, e := os.ReadDir(l.dir)
@@ -752,6 +776,9 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 	}
 	launchedHere := false
 	if !u.running() {
+		if interrupt.Err() != nil {
+			return errors.New("startup canceled before launch; no new unit created")
+		}
 		if e = m.stopped(s, false, 60*time.Second); e != nil {
 			return e
 		}
@@ -763,6 +790,9 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 		if e = l.save(s); e != nil {
 			return e
 		}
+		if interrupt.Err() != nil {
+			return errors.New("startup canceled before preparation; no new unit created")
+		}
 		rkstate, e := prepare(l, s, r)
 		if e != nil {
 			return e
@@ -770,19 +800,34 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 		if e = l.removeCredentials(s, false); e != nil {
 			return e
 		}
+		if interrupt.Err() != nil {
+			return errors.New("startup canceled before launch; private state retained")
+		}
+		// A systemd-run already in flight stays bounded but is not
+		// interrupted mid-launch by the terminal process-group signal.
+		// Observe/persist exact invocation before scoped cleanup instead.
 		s.ServerInvocation, e = m.launch(l, s, serverArgs(l, s, rkstate), hostPath)
 		if e != nil {
 			if stopErr := m.stopped(s, false, 60*time.Second); stopErr != nil {
+				if interrupt.Err() != nil {
+					return fmt.Errorf("startup canceled during launch; cleanup unconfirmed; private state retained: %w", stopErr)
+				}
 				return fmt.Errorf("launch failed and cleanup unconfirmed: %v; %w", stopErr, e)
+			}
+			if interrupt.Err() != nil {
+				return errors.New("startup canceled during failed launch; no active owned unit observed, private state retained")
 			}
 			return e
 		}
 		if e = recordLaunched(m, l, s); e != nil {
+			if interrupt.Err() != nil {
+				return fmt.Errorf("startup canceled during launch observation; %w", e)
+			}
 			return e
 		}
 		launchedHere = true
 	}
-	return waitReadiness(m, l, s, o, out, launchedHere)
+	return waitReadiness(interrupt, m, l, s, o, out, launchedHere)
 }
 
 // An invocation observed running before this up call is never stopped
@@ -799,8 +844,12 @@ func finishCheckFailure(m manager, l *location, s *State, gate *readinessGate, c
 	}
 	return fmt.Errorf("health check failed; existing cluster not stopped by this command; inspect status/logs or use explicit down: %w", cause)
 }
-func waitReadiness(m manager, l *location, s *State, o options, out io.Writer, launchedHere bool) error {
-	gate, ctx := newReadinessGate(context.Background(), o.timeout)
+func waitReadiness(interrupt context.Context, m manager, l *location, s *State, o options, out io.Writer, launchedHere bool) error {
+	gate, ctx, joinInterrupt := newInterruptibleReadinessGate(interrupt, o.timeout)
+	defer joinInterrupt()
+	if gate.result() == canceled {
+		return finishCheckFailure(m, l, s, gate, func() {}, errors.New("interrupt received before readiness"), true, launchedHere)
+	}
 	endpoint, e := startCancelEndpoint(generationOf(l.root, l.name, s), gate, peerUID)
 	if e != nil {
 		return finishCheckFailure(m, l, s, gate, func() {}, errors.New("cancel endpoint unavailable"), true, launchedHere)

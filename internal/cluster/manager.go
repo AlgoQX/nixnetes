@@ -48,7 +48,10 @@ func verifyOwned(u unitInfo, description, expected string) error {
 	return nil
 }
 
-type manager struct{ ctl, run, probe, cgroupRoot string }
+type manager struct {
+	ctl, run, probe, cgroupRoot string
+	separateTerminalGroup       bool
+}
 
 func managerFromEnv() (manager, error) {
 	m := manager{ctl: os.Getenv("NIXNETES_SYSTEMCTL"), run: os.Getenv("NIXNETES_SYSTEMD_RUN"), probe: os.Getenv("NIXNETES_DELEGATION_PROBE"), cgroupRoot: "/sys/fs/cgroup"}
@@ -79,6 +82,12 @@ func (m manager) callContext(parent context.Context, timeout time.Duration, p st
 		return "", context.DeadlineExceeded
 	}
 	cmd := exec.CommandContext(ctx, p, args...)
+	if m.separateTerminalGroup {
+		// Noninteractive helpers during up must survive the terminal
+		// signal to the CLI long enough to observe launch identity;
+		// the existing CommandContext bounds each direct child.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
 	cmd.Env = systemdEnv()
 	b, e := cmd.CombinedOutput()
 	if contextExpired(ctx) {

@@ -5,11 +5,15 @@ package cluster
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -67,7 +71,7 @@ func TestExistingUpLocalFailureDoesNotStop(t *testing.T) {
 		t.Fatal(e)
 	}
 	start := time.Now()
-	e = up(m, l, o, r, "", io.Discard)
+	e = up(context.Background(), m, l, o, r, "", io.Discard)
 	var local *localReadinessFailure
 	if !errors.As(e, &local) || !strings.Contains(e.Error(), "existing cluster not stopped") || time.Since(start) > time.Second {
 		t.Fatalf("existing health check did not promptly refuse safely: %v", e)
@@ -136,5 +140,287 @@ func TestLaunchRefusesNewlyObservedActiveUnit(t *testing.T) {
 	}
 	if _, e = os.Stat(stop); !os.IsNotExist(e) {
 		t.Fatal("unexpected stop")
+	}
+}
+
+// Subprocess helper receives real signals from the parent test only. It
+// uses the same signal context and readiness controller as up, with a
+// private fake manager and no live Kubernetes service.
+func TestStartupInterruptProcessHelper(t *testing.T) {
+	if os.Getenv("NIXNETES_TEST_INTERRUPT_HELPER") != "1" {
+		return
+	}
+	ctx, stop := startupInterruptContext()
+	defer stop()
+	l, e := openLocation(os.Getenv("NIXNETES_TEST_ROOT"), "trial", false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.close()
+	s, e := l.read()
+	if e != nil {
+		t.Fatal(e)
+	}
+	m := manager{ctl: os.Getenv("NIXNETES_TEST_FAKE_CTL"), separateTerminalGroup: true}
+	if e = os.WriteFile(os.Getenv("NIXNETES_TEST_INTERRUPT_READY"), []byte("ready"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	e = waitReadiness(ctx, m, l, s, options{timeout: 10 * time.Second}, io.Discard, os.Getenv("NIXNETES_TEST_NEW") == "1")
+	if e == nil || !strings.Contains(e.Error(), "canceled") {
+		t.Fatalf("expected signal cancellation: %v", e)
+	}
+	if os.Getenv("NIXNETES_TEST_NEW") == "1" {
+		if !strings.Contains(e.Error(), "exact owned unit stopped") {
+			t.Fatal("new startup cleanup not verified", e)
+		}
+	} else if !strings.Contains(e.Error(), "existing cluster not stopped") {
+		t.Fatal("existing cluster protection lost", e)
+	}
+}
+
+func TestActualStartupSignals(t *testing.T) {
+	exe, e := os.Executable()
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+		for _, newlyLaunched := range []bool{false, true} {
+			name := sig.String() + "-existing"
+			if newlyLaunched {
+				name = sig.String() + "-new"
+			}
+			t.Run(name, func(t *testing.T) {
+				root := filepath.Join(t.TempDir(), "state")
+				l, e := openLocation(root, "trial", true)
+				if e != nil {
+					t.Fatal(e)
+				}
+				s := fixtureState(t, "trial")
+				if e = l.save(s); e != nil {
+					l.close()
+					t.Fatal(e)
+				}
+				l.close()
+				m, stop := fakeBusyManager(t, s)
+				ready := filepath.Join(t.TempDir(), "ready")
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, exe, "-test.run=^TestStartupInterruptProcessHelper$", "-test.v")
+				cmd.Env = append(os.Environ(), "NIXNETES_TEST_INTERRUPT_HELPER=1", "NIXNETES_TEST_ROOT="+root, "NIXNETES_TEST_FAKE_CTL="+m.ctl, "NIXNETES_TEST_INTERRUPT_READY="+ready)
+				if newlyLaunched {
+					cmd.Env = append(cmd.Env, "NIXNETES_TEST_NEW=1")
+				} else {
+					cmd.Env = append(cmd.Env, "NIXNETES_TEST_NEW=0")
+				}
+				var output strings.Builder
+				cmd.Stdout = &output
+				cmd.Stderr = &output
+				if e = cmd.Start(); e != nil {
+					t.Fatal(e)
+				}
+				done := make(chan error, 1)
+				go func() { done <- cmd.Wait() }()
+				deadline := time.Now().Add(3 * time.Second)
+				for {
+					if _, e = os.Stat(ready); e == nil {
+						break
+					}
+					if time.Now().After(deadline) {
+						cancel()
+						<-done
+						t.Fatal("signal helper was not ready")
+					}
+					select {
+					case err := <-done:
+						t.Fatal("signal helper exited early", err, output.String())
+					case <-time.After(10 * time.Millisecond):
+					}
+				}
+				// Only signal our owned child process, never the test/host
+				// process group. The marker precedes readiness entry so
+				// delivery may occur before or during gate setup.
+				if e = cmd.Process.Signal(sig); e != nil {
+					cancel()
+					<-done
+					t.Fatal(e)
+				}
+				select {
+				case e = <-done:
+					if e != nil {
+						t.Fatal("signal helper failed", e, output.String())
+					}
+				case <-ctx.Done():
+					<-done
+					t.Fatal("signal cleanup timeout")
+				}
+				_, err := os.Stat(stop)
+				if newlyLaunched && err != nil || !newlyLaunched && !os.IsNotExist(err) {
+					t.Fatal("incorrect signal stop scope", err)
+				}
+				reopened, err := openLocation(root, "trial", false)
+				if err != nil {
+					t.Fatal("lock not released after terminal cleanup", err)
+				}
+				reopened.close()
+			})
+		}
+	}
+}
+
+// In-flight launch fixture: the runner and unit observer are harmless shell
+// scripts. No systemd command is executed and no actual cgroup is created.
+func TestSignalLaunchProcessHelper(t *testing.T) {
+	if os.Getenv("NIXNETES_TEST_LAUNCH_HELPER") != "1" {
+		return
+	}
+	ctx, stop := startupInterruptContext()
+	defer stop()
+	l, e := openLocation(os.Getenv("NIXNETES_TEST_ROOT"), "trial", false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.close()
+	s, e := l.read()
+	if e != nil {
+		t.Fatal(e)
+	}
+	m := manager{ctl: os.Getenv("NIXNETES_TEST_FAKE_CTL"), run: os.Getenv("NIXNETES_TEST_FAKE_RUN"), cgroupRoot: os.Getenv("NIXNETES_TEST_FAKE_CGROUP"), separateTerminalGroup: true}
+	s.ServerInvocation, e = m.launch(l, s, nil, "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("interrupt did not reach parent during launch")
+	}
+	if e = recordLaunched(m, l, s); e != nil {
+		t.Fatal(e)
+	}
+	e = waitReadiness(ctx, m, l, s, options{timeout: time.Second}, io.Discard, true)
+	if e == nil || !strings.Contains(e.Error(), "startup canceled") || !strings.Contains(e.Error(), "exact owned unit stopped") {
+		t.Fatal("known launch cleanup failed", e)
+	}
+}
+func TestSignalDuringLaunchObservesExactInvocation(t *testing.T) {
+	bash, e := exec.LookPath("bash")
+	if e != nil {
+		t.Skip("bash unavailable")
+	}
+	sleep, e := exec.LookPath("sleep")
+	if e != nil {
+		t.Skip("sleep unavailable")
+	}
+	exe, e := os.Executable()
+	if e != nil {
+		t.Fatal(e)
+	}
+	dir := t.TempDir()
+	root := filepath.Join(dir, "state")
+	l, e := openLocation(root, "trial", true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	s := fixtureState(t, "trial")
+	knownInvocation, knownGroup := s.ServerInvocation, s.ServerCGroup
+	s.ServerInvocation = ""
+	s.ServerCGroup = ""
+	if e = l.save(s); e != nil {
+		l.close()
+		t.Fatal(e)
+	}
+	l.close()
+	ctl, runner := filepath.Join(dir, "systemctl"), filepath.Join(dir, "systemd-run")
+	active, stop, ready, release := filepath.Join(dir, "active"), filepath.Join(dir, "stop"), filepath.Join(dir, "ready"), filepath.Join(dir, "release")
+	body := "#!" + bash + "\n" + fmt.Sprintf("ACTIVE=%q\nSTOP=%q\nDESC=%q\nINV=%q\nCG=%q\n", active, stop, s.description(), knownInvocation, knownGroup) + `set -eu
+if [[ "$2" == stop ]];then printf 'yes' > "$STOP";exit;fi
+[[ "$2" == show ]] || exit 90
+if [[ ! -e "$ACTIVE" || -e "$STOP" ]];then printf 'LoadState=not-found\nActiveState=inactive\n';exit;fi
+printf 'LoadState=loaded\nActiveState=active\nDescription=%s\nInvocationID=%s\nControlGroup=%s\n' "$DESC" "$INV" "$CG"
+`
+	if e = os.WriteFile(ctl, []byte(body), 0700); e != nil {
+		t.Fatal(e)
+	}
+	body = "#!" + bash + "\n" + fmt.Sprintf("ACTIVE=%q\nREADY=%q\nRELEASE=%q\nSLEEP=%q\n", active, ready, release, sleep) + `set -eu
+printf '%s' "$$" > "$READY"
+while [[ ! -e "$RELEASE" ]]; do "$SLEEP" 0.05; done
+printf yes > "$ACTIVE"
+`
+	if e = os.WriteFile(runner, []byte(body), 0700); e != nil {
+		t.Fatal(e)
+	}
+	cgroot := filepath.Join(dir, "cgroups")
+	cg := filepath.Join(cgroot, knownGroup)
+	if e = os.MkdirAll(cg, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(filepath.Join(cg, "memory.swap.max"), []byte("0\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestSignalLaunchProcessHelper$", "-test.v")
+	cmd.Env = append(os.Environ(), "NIXNETES_TEST_LAUNCH_HELPER=1", "NIXNETES_TEST_ROOT="+root, "NIXNETES_TEST_FAKE_CTL="+ctl, "NIXNETES_TEST_FAKE_RUN="+runner, "NIXNETES_TEST_FAKE_CGROUP="+cgroot)
+	var output strings.Builder
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if e = cmd.Start(); e != nil {
+		t.Fatal(e)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	// Always release the harmless runner if this test fails early.
+	defer os.WriteFile(release, []byte("release"), 0600)
+	deadline := time.Now().Add(3 * time.Second)
+	var runnerPID int
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(ready)
+		if err == nil {
+			runnerPID, _ = strconv.Atoi(string(raw))
+			if runnerPID != 0 {
+				break
+			}
+		}
+		select {
+		case err := <-done:
+			t.Fatal("launch helper exited early", err, output.String())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if runnerPID == 0 {
+		t.Fatal("fake launch helper did not start")
+	}
+	grp, e := syscall.Getpgid(runnerPID)
+	pgrp, err := syscall.Getpgid(cmd.Process.Pid)
+	if e != nil || err != nil || grp != runnerPID || grp == pgrp {
+		t.Fatal("launch helper not isolated from terminal process group", e, err)
+	}
+	if e = cmd.Process.Signal(os.Interrupt); e != nil {
+		t.Fatal(e)
+	}
+	// Give the Go signal context a chance to receive the interrupt
+	// before the fake systemd-run reports a successful launch.
+	time.Sleep(50 * time.Millisecond)
+	if e = os.WriteFile(release, []byte("release"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	select {
+	case e = <-done:
+		if e != nil {
+			t.Fatal("launch helper failed", e, output.String())
+		}
+	case <-ctx.Done():
+		<-done
+		t.Fatal("launch helper timed out")
+	}
+	if _, e = os.Stat(stop); e != nil {
+		t.Fatal("exact known fake unit was not stopped", e)
+	}
+	l, e = openLocation(root, "trial", false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.close()
+	got, e := l.read()
+	if e != nil || got.ServerInvocation != knownInvocation || got.ServerCGroup != knownGroup {
+		t.Fatal("recorded launch identity not retained", e)
 	}
 }
