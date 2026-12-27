@@ -27,10 +27,25 @@ hostuser="$(readlink /proc/self/ns/user)"
 hostpid="$(readlink /proc/self/ns/pid)"
 [[ "$hostnet" =~ ^net:\[[0-9]+\]$ && "$hostmnt" =~ ^mnt:\[[0-9]+\]$ && "$hostuser" =~ ^user:\[[0-9]+\]$ && "$hostpid" =~ ^pid:\[[0-9]+\]$ ]] || fail 'unable to identify parent namespaces'
 # Do not inherit unrelated cluster credentials/config or proxy variables
-# from the user's systemd manager.
-while IFS= read -r var; do
-  case "$var" in K3S_*|CONTAINERD_*|ROOTLESSKIT_*|_ROOTLESSKIT_*|KUBECONFIG|LISTEN_FDS|LISTEN_PID|LISTEN_FDNAMES|NOTIFY_SOCKET|WATCHDOG_PID|WATCHDOG_USEC|SSH_AUTH_SOCK|GPG_AGENT_INFO|DBUS_SESSION_BUS_ADDRESS|DBUS_SYSTEM_BUS_ADDRESS|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy) unset -- "$var";; esac
-done < <(compgen -e)
+# from the user's systemd manager. Nix's noninteractive Bash may omit
+# compgen; shell prefix expansion works without that optional builtin.
+for var in "${!K3S_@}" "${!CONTAINERD_@}" "${!ROOTLESSKIT_@}" "${!_ROOTLESSKIT_@}" \
+  KUBECONFIG LISTEN_FDS LISTEN_PID LISTEN_FDNAMES NOTIFY_SOCKET WATCHDOG_PID WATCHDOG_USEC \
+  SSH_AUTH_SOCK GPG_AGENT_INFO DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS \
+  HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do
+  unset -v -- "$var" || fail 'cannot clear inherited cluster or proxy variable'
+done
+# Verify the actual exported environment without printing its values.
+# Shell prefix expansion cannot see non-identifier names that Bash may
+# pass through unchanged. Refuse them (and any enumeration failure); never
+# let an incomplete scrub fall through into RootlessKit.
+if ! command env -0 | while IFS= read -r -d '' entry; do
+  case "${entry%%=*}" in
+    K3S_*|CONTAINERD_*|ROOTLESSKIT_*|_ROOTLESSKIT_*|KUBECONFIG|LISTEN_FDS|LISTEN_PID|LISTEN_FDNAMES|NOTIFY_SOCKET|WATCHDOG_PID|WATCHDOG_USEC|SSH_AUTH_SOCK|GPG_AGENT_INFO|DBUS_SESSION_BUS_ADDRESS|DBUS_SYSTEM_BUS_ADDRESS|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy) exit 1;;
+  esac
+done; then
+  fail 'inherited cluster or proxy environment not cleared'
+fi
 # RootlessKit owns networking only inside its user/service namespaces. No
 # external veth/TAP or SLiRP route; builtin localhost port mappings.
 exec "$NIXNETES_ROOTLESSKIT" --state-dir="$rkstate" --net=none --port-driver=builtin \
