@@ -1,0 +1,83 @@
+//go:build linux
+
+package cluster
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+func sampleGeneration() generation {
+	s := &State{Token: "0123456789abcdef0123456789abcdef", ServerInvocation: "abcdef0123456789abcdef0123456789"}
+	s.ServerCGroup = "/user.slice/lab/" + s.serverUnit()
+	return generationOf("/tmp/review", "trial", s)
+}
+func TestReadinessLinearization(t *testing.T) {
+	for _, order := range []string{"cancel-first", "ready-first", "expired", "concurrent"} {
+		t.Run(order, func(t *testing.T) {
+			parent, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			g, _ := newReadinessGate(parent, time.Second)
+			defer g.cancel()
+			switch order {
+			case "cancel-first":
+				if g.requestCancel() != ackCanceled || g.commitReady() || g.requestCancel() != alreadyCanceled {
+					t.Fatal("cancel lost")
+				}
+			case "ready-first":
+				if !g.commitReady() || g.requestCancel() != alreadyReady {
+					t.Fatal("ready lost")
+				}
+			case "expired":
+				cancel()
+				if g.requestCancel() != ackTimedOut || g.commitReady() {
+					t.Fatal("expired gate accepted")
+				}
+			case "concurrent":
+				start := make(chan struct{})
+				ready := make(chan bool, 1)
+				reply := make(chan byte, 1)
+				go func() { <-start; ready <- g.commitReady() }()
+				go func() { <-start; reply <- g.requestCancel() }()
+				close(start)
+				r, a := <-ready, <-reply
+				if r && a != alreadyReady || !r && a != ackCanceled {
+					t.Fatal("multiple terminal winners", r, a)
+				}
+			}
+		})
+	}
+}
+func TestGenerationLatch(t *testing.T) {
+	g := sampleGeneration()
+	abs := generationOf(g.root, g.name, nil)
+	blank := g
+	blank.invocation = ""
+	blank.cgroup = ""
+	next := g
+	next.invocation = "00112233445566778899aabbccddeeff"
+	for _, test := range []struct {
+		a, b generation
+		want bool
+	}{{abs, abs, true}, {abs, g, false}, {blank, blank, true}, {blank, g, false}, {g, g, true}, {g, next, false}, {g, blank, false}, {g, abs, false}} {
+		if test.a.matches(test.b) != test.want {
+			t.Fatal("wrong generation comparison")
+		}
+	}
+	if abs.known() || blank.known() || !g.known() {
+		t.Fatal("known state misclassified")
+	}
+	a, e := g.address()
+	if e != nil || len(a) != 84 {
+		t.Fatal("bad abstract name", e)
+	}
+	b, e := next.address()
+	if e != nil || a == b {
+		t.Fatal("same endpoint for different invocation")
+	}
+	frame, e := g.frame()
+	if e != nil || len(frame) != 38 || validResponse(response(99)) {
+		t.Fatal("bad wire protocol")
+	}
+}
