@@ -76,10 +76,20 @@ Nix's store optimizer can legitimately hardlink identical finished store files:
 an independent realized kit reported `bin/k3s` link count 3. The optional
 `verify-embedded-runtime.py --verify-finished` mode (same version/runtime/cni/
 shim/output arguments) accepts link count >=1 only on the canonical read-only
-store output and exact asset path. It re-verifies the pinned upstream outer,
+store output and exact asset path. Finished trust requires the actual
+root-owned daemon store (UID 0), protected root-owned parent directories,
+every asset entry including symlinks and provenance owned by root, and
+canonical root-owned immutable dependency directories/files. The standard
+root-owned sticky store directory mode 1775 is allowed (sticky prevents
+ordinary group members replacing root-owned children); other group/other-
+writable parents are rejected. Non-root-owned single-user stores and
+unproven UID-remapped tool namespaces (e.g. 65534) are unsupported for this
+finished-store trust scope. Ownership means actual UID 0, not "different
+from the caller." Finished verification never executes the wrapper.
+It re-verifies the pinned upstream outer,
 CNI and shim binaries, exact manifest, entire asset inventory, immutable modes,
 sizes, bytes and link targets. The fresh build path never enables that exception.
-No source or store writes are performed by finished verification. Its hash/path
+No source or store writes are performed by finished verification. Its ownership, hash/path
 and mode constraints do not make arbitrary writable trees trusted or prove
 Nix registration; supply the actual independently realized derivation output.
 

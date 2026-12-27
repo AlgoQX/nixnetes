@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from contextlib import ExitStack
+from types import SimpleNamespace
 
 spec = importlib.util.spec_from_file_location("embedded", Path(__file__).with_name("verify-embedded-runtime.py"))
 mod = importlib.util.module_from_spec(spec)
@@ -147,6 +148,17 @@ class EmbeddedTests(unittest.TestCase):
         store = self.base / "fixture-store"
         store.mkdir()
         stack.enter_context(patch.object(mod, "STORE_ROOT", store))
+        stack.enter_context(patch.object(mod, "TRUSTED_UID", os.getuid()))
+        # Synthetic ancestor ownership/mode only: our temp directory can be
+        # under a sticky /tmp and tool UID mapping differs from a daemon host.
+        # Real production checks root-owned /, /nix and /nix/store.
+        unpatched_lstat = Path.lstat
+        def fixture_lstat(path, *args, **kwargs):
+            info = unpatched_lstat(path, *args, **kwargs)
+            if path in self.base.parents:
+                return SimpleNamespace(st_uid=os.getuid(), st_mode=stat.S_IFDIR | 0o755)
+            return info
+        stack.enter_context(patch.object(Path, "lstat", fixture_lstat))
         version = "1.35.10+k3s1"
         stack.enter_context(patch.dict(mod.PINS, {version: dict(mod.PINS[version], asset=self.tree.name)}))
         stack.enter_context(patch.object(mod, "inventory", return_value=(self.dirs, self.files, self.links)))
@@ -165,7 +177,7 @@ class EmbeddedTests(unittest.TestCase):
             os.link(self.output / "provenance.json", self.base / "deduplicated-provenance")
             self.assertEqual((out_tree / "bin/k3s").stat().st_nlink, 2)
             mod.verify_finished(*args)
-            pinned.assert_called_once_with(*args[:4])
+            pinned.assert_called_once_with(*args[:4], finished=True)
             # Even immutable-but-not-finished output must reject dedup.
             with self.assertRaises(ValueError):
                 mod.verify_tree(out_tree, self.dirs, self.files, self.links, immutable=True)
@@ -224,6 +236,104 @@ class EmbeddedTests(unittest.TestCase):
                 mod.verify_finished(*args[:-1], alias)
             with self.assertRaises(ValueError):
                 mod.verify_finished("1.36.6+k3s1", *args[1:])
+
+    def test_finished_store_owner_gate_and_sticky_parent(self):
+        with ExitStack() as stack:
+            args, _, out_tree = self.finished_fixture(stack)
+            store = self.output.parent
+            store.chmod(0o1775)
+            mod.verify_finished(*args)
+            store.chmod(0o775)
+            with self.assertRaisesRegex(ValueError, "group/other-writable"):
+                mod.verify_finished(*args)
+            store.chmod(0o1775)
+            # Non-root-owned 0555 looks immutable but owner can chmod.
+            original = mod.entries
+            def other_owned_entry(root):
+                found = original(root)
+                file = found["bin/k3s"]
+                found["bin/k3s"] = SimpleNamespace(st_uid=mod.TRUSTED_UID + 1,
+                                                  st_mode=file.st_mode, st_nlink=file.st_nlink)
+                return found
+            with patch.object(mod, "entries", side_effect=other_owned_entry):
+                with self.assertRaisesRegex(ValueError, "non-root-owned"):
+                    mod.verify_finished(*args)
+            old_lstat = Path.lstat
+            def other_owned_output(path, *args, **kwargs):
+                info = old_lstat(path, *args, **kwargs)
+                if path == self.output:
+                    return SimpleNamespace(st_uid=mod.TRUSTED_UID + 1, st_mode=info.st_mode)
+                return info
+            with patch.object(Path, "lstat", other_owned_output):
+                with self.assertRaisesRegex(ValueError, "root-owned"):
+                    mod.verify_finished(*args)
+            # Non-root store owner and group-writable /nix-equivalent parent.
+            def other_store_owner(path, *args, **kwargs):
+                info = old_lstat(path, *args, **kwargs)
+                if path == store:
+                    return SimpleNamespace(st_uid=mod.TRUSTED_UID + 1, st_mode=info.st_mode)
+                return info
+            with patch.object(Path, "lstat", other_store_owner):
+                with self.assertRaisesRegex(ValueError, "root-owned"):
+                    mod.verify_finished(*args)
+            self.base.chmod(0o775)
+            with self.assertRaisesRegex(ValueError, "group/other-writable"):
+                mod.verify_finished(*args)
+            self.base.chmod(0o700)
+            store.chmod(0o755)
+
+    def test_finished_store_target_requires_root_owned_immutable_ancestors(self):
+        with ExitStack() as stack:
+            args, _, _ = self.finished_fixture(stack)
+            store = self.output.parent
+            package = store / "dependency"
+            bin_dir = package / "bin"
+            bin_dir.mkdir(parents=True)
+            target = bin_dir / "tool"
+            target.write_bytes(b"synthetic")
+            target.chmod(0o555)
+            bin_dir.chmod(0o555)
+            package.chmod(0o555)
+            try:
+                mod.require_finished_target(target)
+                bin_dir.chmod(0o755)
+                with self.assertRaisesRegex(ValueError, "exact immutable"):
+                    mod.require_finished_target(target)
+                bin_dir.chmod(0o555)
+                old_lstat = Path.lstat
+                def other_owned_target(path, *args, **kwargs):
+                    info = old_lstat(path, *args, **kwargs)
+                    if path == target:
+                        return SimpleNamespace(st_uid=mod.TRUSTED_UID + 1, st_mode=info.st_mode)
+                    return info
+                with patch.object(Path, "lstat", other_owned_target):
+                    with self.assertRaisesRegex(ValueError, "not trusted"):
+                        mod.require_finished_target(target)
+            finally:
+                package.chmod(0o755)
+                bin_dir.chmod(0o755)
+
+    def test_finished_store_provenance_and_alias_owner_gate(self):
+        with ExitStack() as stack:
+            args, _, out_tree = self.finished_fixture(stack)
+            old_lstat = Path.lstat
+            def forged_manifest_owner(path, *args, **kwargs):
+                info = old_lstat(path, *args, **kwargs)
+                if path == self.output / "provenance.json":
+                    return SimpleNamespace(st_uid=mod.TRUSTED_UID + 1, st_mode=info.st_mode, st_nlink=info.st_nlink)
+                return info
+            with patch.object(Path, "lstat", forged_manifest_owner):
+                with self.assertRaisesRegex(ValueError, "provenance mode/type"):
+                    mod.verify_finished(*args)
+            original = mod.entries
+            def forged_alias_owner(root):
+                found = original(root)
+                info = found["bin/cni"]
+                found["bin/cni"] = SimpleNamespace(st_uid=mod.TRUSTED_UID + 1, st_mode=info.st_mode)
+                return found
+            with patch.object(mod, "entries", side_effect=forged_alias_owner):
+                with self.assertRaisesRegex(ValueError, "non-root-owned"):
+                    mod.verify_finished(*args)
 
     def test_report_pins_have_expected_shape(self):
         self.assertEqual(set(mod.PINS), {"1.35.10+k3s1", "1.36.6+k3s1"})

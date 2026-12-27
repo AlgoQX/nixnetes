@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 
 STORE_ROOT = Path("/nix/store")
+TRUSTED_UID = 0
 
 CNI_ALIASES = ("bandwidth", "bridge", "firewall", "flannel", "host-local", "loopback", "portmap")
 K3S_ALIASES = ("containerd", "crictl", "ctr", "k3s-agent", "k3s-certificate", "k3s-completion",
@@ -49,14 +50,16 @@ def fail(reason: str) -> None:
     raise ValueError(reason)
 
 
-def digest(path: Path, expected_size: int | None = None, *, singleton: bool = False) -> str:
+def digest(path: Path, expected_size: int | None = None, *, singleton: bool = False, finished_mode: int | None = None) -> str:
     # Only regular files. No symlink traversal at the leaf; filesystem is
     # owned by the isolated builder, not an arbitrary writable source tree.
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or (singleton and info.st_nlink != 1):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink < 1 or (singleton and info.st_nlink != 1):
             fail("nonregular or hard-linked file")
+        if finished_mode is not None and (info.st_uid != TRUSTED_UID or stat.S_IMODE(info.st_mode) != finished_mode):
+            fail("finished store file is not trusted immutable ownership/mode")
         if not 0 < info.st_size <= 512 * 1024**2 or (expected_size is not None and info.st_size != expected_size):
             fail("unexpected file size")
         h = hashlib.sha256()
@@ -70,16 +73,19 @@ def digest(path: Path, expected_size: int | None = None, *, singleton: bool = Fa
         if count != info.st_size or (after.st_size, after.st_mtime_ns, after.st_ino, after.st_dev) != (
                 info.st_size, info.st_mtime_ns, info.st_ino, info.st_dev):
             fail("file changed during verification")
+        if finished_mode is not None and (after.st_uid != TRUSTED_UID or stat.S_IMODE(after.st_mode) != finished_mode
+                                          or after.st_nlink < 1):
+            fail("finished store file ownership/mode changed")
         return h.hexdigest()
 
 
-def store_regular(path: Path, expected_hash: str | None = None) -> None:
+def store_regular(path: Path, expected_hash: str | None = None, *, finished: bool = False) -> None:
     if not path.is_absolute() or not str(path).startswith("/nix/store/") or path.resolve(strict=True) != path:
         fail("noncanonical pinned store executable")
     st = path.lstat()
     if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o555:
         fail("pinned store executable is not regular and immutable")
-    if expected_hash is not None and digest(path) != expected_hash:
+    if expected_hash is not None and digest(path, finished_mode=0o555 if finished else None) != expected_hash:
         fail("pinned store executable digest mismatch")
 
 
@@ -126,11 +132,14 @@ def verify_tree(root: Path, dirs: dict, files: dict, links: dict, *, immutable: 
         if not immutable or version is None:
             fail("finished store verification requires a known immutable asset")
         require_finished_root(root.parent, version)
-        if root.resolve(strict=True) != root or stat.S_IMODE(root.lstat().st_mode) != 0o555:
-            fail("noncanonical or writable finished store asset root")
+        if root.resolve(strict=True) != root:
+            fail("noncanonical finished store asset root")
+        require_root_dir(root, exact=0o555)
     found = entries(root)
     if set(found) != set(dirs) | set(files) | set(links):
         fail("asset entry set mismatch")
+    if finished_store and any(info.st_uid != TRUSTED_UID for info in found.values()):
+        fail("finished store contains non-root-owned entries")
     for name, mode in dirs.items():
         info = found[name]
         if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != (mode & ~0o222 if immutable else mode):
@@ -139,7 +148,8 @@ def verify_tree(root: Path, dirs: dict, files: dict, links: dict, *, immutable: 
         info = found[name]
         if not stat.S_ISREG(info.st_mode) or (info.st_nlink < 1 if finished_store else info.st_nlink != 1) or stat.S_IMODE(info.st_mode) != (mode & ~0o222 if immutable else mode):
             fail("asset regular file mode/type/link mismatch: " + name)
-        if digest(root / name, size, singleton=not finished_store) != sha:
+        if digest(root / name, size, singleton=not finished_store,
+                  finished_mode=(mode & ~0o222) if finished_store else None) != sha:
             fail("asset regular file digest mismatch: " + name)
     for name, expected in links.items():
         if not stat.S_ISLNK(found[name].st_mode) or os.readlink(root / name) != expected:
@@ -202,21 +212,61 @@ def store_output_path(output: Path, version: str) -> bool:
         r"[0-9a-z]{32}-nixnetes-embedded-runtime-research-" + re.escape(version), output.name) is not None
 
 
+def require_root_dir(path: Path, *, exact: int | None = None, store_parent: bool = False) -> None:
+    info = path.lstat()
+    mode = stat.S_IMODE(info.st_mode)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != TRUSTED_UID:
+        fail("finished store requires root-owned directories")
+    if exact is not None:
+        if mode != exact:
+            fail("finished store directory must have exact immutable mode")
+    elif store_parent and mode == 0o1775:
+        # Standard daemon store root:nixbld + sticky. Sticky prevents
+        # an ordinary group member removing/renaming root-owned children.
+        pass
+    elif mode & 0o022:
+        fail("finished store parent is group/other-writable")
+
+
+def require_daemon_store() -> None:
+    if STORE_ROOT.resolve(strict=True) != STORE_ROOT:
+        fail("finished store root must be canonical")
+    for parent in reversed(STORE_ROOT.parents):
+        require_root_dir(parent)
+    require_root_dir(STORE_ROOT, store_parent=True)
+
+
 def require_finished_root(output: Path, version: str) -> None:
+    require_daemon_store()
     if not store_output_path(output, version) or output.resolve(strict=True) != output:
         fail("finished verification requires a canonical pinned store research output")
-    info = output.lstat()
-    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o555:
-        fail("finished store output root must be immutable")
+    require_root_dir(output, exact=0o555)
 
 
-def verify_pinned_runtime(version: str, runtime: Path, cni: Path, shim: Path) -> Path:
+def require_finished_target(path: Path) -> None:
+    if not path.is_absolute() or STORE_ROOT not in path.parents or path.resolve(strict=True) != path:
+        fail("finished store dependency is noncanonical")
+    for parent in reversed(path.parents):
+        if STORE_ROOT in parent.parents:
+            require_root_dir(parent, exact=0o555)
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != TRUSTED_UID or stat.S_IMODE(info.st_mode) != 0o555:
+        fail("finished store dependency is not trusted and immutable")
+
+
+def verify_pinned_runtime(version: str, runtime: Path, cni: Path, shim: Path, *, finished: bool = False) -> Path:
     pin = PINS[version]
     executable = runtime / "bin/k3s"
-    store_regular(executable)
-    store_regular(runtime / "bin/.k3s-wrapped", pin["outer"])
-    store_regular(cni, CNI)
-    store_regular(shim, pin["shim"])
+    outer = runtime / "bin/.k3s-wrapped"
+    if finished:
+        for path in (executable, outer, cni, shim):
+            require_finished_target(path)
+    # Wrapper is never executed in finished verification. The underlying
+    # pinned binaries are checked through their trusted FDs.
+    store_regular(executable, finished=finished)
+    store_regular(outer, pin["outer"], finished=finished)
+    store_regular(cni, CNI, finished=finished)
+    store_regular(shim, pin["shim"], finished=finished)
     return executable
 
 
@@ -233,7 +283,7 @@ def expected_metadata(version: str, runtime: Path, cni: Path, shim: Path,
 def verify_finished(version: str, runtime: Path, cni: Path, shim: Path, output: Path) -> None:
     require_finished_root(output, version)
     pin = PINS[version]
-    verify_pinned_runtime(version, runtime, cni, shim)
+    verify_pinned_runtime(version, runtime, cni, shim, finished=True)
     if {p.name for p in output.iterdir()} != {pin["asset"], "provenance.json"}:
         fail("unexpected completed store output inventory")
     dirs, files, links = inventory(pin, cni, shim)
@@ -241,9 +291,9 @@ def verify_finished(version: str, runtime: Path, cni: Path, shim: Path, output: 
     raw = (json.dumps(metadata, sort_keys=True, indent=2) + "\n").encode("utf-8")
     manifest = output / "provenance.json"
     info = manifest.lstat()
-    if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o444 or info.st_nlink < 1:
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != TRUSTED_UID or stat.S_IMODE(info.st_mode) != 0o444 or info.st_nlink < 1:
         fail("unexpected completed provenance mode/type")
-    if digest(manifest, len(raw)) != hashlib.sha256(raw).hexdigest():
+    if digest(manifest, len(raw), finished_mode=0o444) != hashlib.sha256(raw).hexdigest():
         fail("completed provenance mismatch")
     verify_tree(output / pin["asset"], dirs, files, links, immutable=True, finished_store=True)
 
