@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -168,6 +169,15 @@ func TestStartupInterruptProcessHelper(t *testing.T) {
 	if e = os.WriteFile(os.Getenv("NIXNETES_TEST_INTERRUPT_READY"), []byte("ready"), 0600); e != nil {
 		t.Fatal(e)
 	}
+	if os.Getenv("NIXNETES_TEST_CANCEL_BEFORE_ENDPOINT") == "1" {
+		// Deterministic early-cancellation case: do not depend on a
+		// host/sandbox permitting abstract Unix cancel endpoints.
+		select {
+		case <-ctx.Done():
+		case <-time.After(3 * time.Second):
+			t.Fatal("signal did not cancel startup before endpoint")
+		}
+	}
 	e = waitReadiness(ctx, m, l, s, options{timeout: 10 * time.Second}, io.Discard, os.Getenv("NIXNETES_TEST_NEW") == "1")
 	if e == nil || !strings.Contains(e.Error(), "canceled") {
 		t.Fatalf("expected signal cancellation: %v", e)
@@ -176,18 +186,40 @@ func TestStartupInterruptProcessHelper(t *testing.T) {
 		if !strings.Contains(e.Error(), "exact owned unit stopped") {
 			t.Fatal("new startup cleanup not verified", e)
 		}
+		if s.Learner && !strings.Contains(e.Error(), "no managed learner or admin credential exports remain") {
+			t.Fatal("fresh learner cleanup unconfirmed", e)
+		}
 	} else if !strings.Contains(e.Error(), "existing cluster not stopped") {
 		t.Fatal("existing cluster protection lost", e)
 	}
 }
 
 func TestActualStartupSignals(t *testing.T) {
+	testActualStartupSignals(t, false, false)
+}
+
+func TestActualStartupSignalsBeforeEndpoint(t *testing.T) {
+	testActualStartupSignals(t, true, false)
+}
+
+func TestActualLearnerHangupBeforeEndpoint(t *testing.T) {
+	testActualStartupSignals(t, true, true)
+}
+
+func testActualStartupSignals(t *testing.T, beforeEndpoint, learner bool) {
+	t.Helper()
 	exe, e := os.Executable()
 	if e != nil {
 		t.Fatal(e)
 	}
-	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
-		for _, newlyLaunched := range []bool{false, true} {
+	signals := []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}
+	launches := []bool{false, true}
+	if learner {
+		signals = []os.Signal{syscall.SIGHUP}
+		launches = []bool{true}
+	}
+	for _, sig := range signals {
+		for _, newlyLaunched := range launches {
 			name := sig.String() + "-existing"
 			if newlyLaunched {
 				name = sig.String() + "-new"
@@ -199,6 +231,19 @@ func TestActualStartupSignals(t *testing.T) {
 					t.Fatal(e)
 				}
 				s := fixtureState(t, "trial")
+				if learner {
+					s.Learner, s.Schema = true, learnerSchema
+					if e = recordData(l, s, "fixture-mapping"); e != nil {
+						l.close()
+						t.Fatal(e)
+					}
+					for _, p := range []string{"data/kubeconfig", learnerCredentialName, "kubeconfig.json", "server.log", "data/pki"} {
+						if e = writePrivate(l.path(p), []byte("synthetic")); e != nil {
+							l.close()
+							t.Fatal(e)
+						}
+					}
+				}
 				if e = l.save(s); e != nil {
 					l.close()
 					t.Fatal(e)
@@ -210,6 +255,9 @@ func TestActualStartupSignals(t *testing.T) {
 				defer cancel()
 				cmd := exec.CommandContext(ctx, exe, "-test.run=^TestStartupInterruptProcessHelper$", "-test.v")
 				cmd.Env = append(os.Environ(), "NIXNETES_TEST_INTERRUPT_HELPER=1", "NIXNETES_TEST_ROOT="+root, "NIXNETES_TEST_FAKE_CTL="+m.ctl, "NIXNETES_TEST_INTERRUPT_READY="+ready)
+				if beforeEndpoint {
+					cmd.Env = append(cmd.Env, "NIXNETES_TEST_CANCEL_BEFORE_ENDPOINT=1")
+				}
 				if newlyLaunched {
 					cmd.Env = append(cmd.Env, "NIXNETES_TEST_NEW=1")
 				} else {
@@ -264,7 +312,23 @@ func TestActualStartupSignals(t *testing.T) {
 				if err != nil {
 					t.Fatal("lock not released after terminal cleanup", err)
 				}
-				reopened.close()
+				defer reopened.close()
+				if learner {
+					for _, p := range []string{"data/kubeconfig", learnerCredentialName, "kubeconfig.json"} {
+						if _, err := os.Lstat(reopened.path(p)); !os.IsNotExist(err) {
+							t.Fatal("synthetic learner export retained", p, err)
+						}
+					}
+					for _, p := range []string{"server.log", "data/pki"} {
+						if got, err := os.ReadFile(reopened.path(p)); err != nil || string(got) != "synthetic" {
+							t.Fatal("private diagnostic/PKI fixture changed", p, err)
+						}
+					}
+					got, err := reopened.read()
+					if err != nil || got.ServerInvocation != s.ServerInvocation || got.ServerCGroup != s.ServerCGroup {
+						t.Fatal("recorded identity not retained", err)
+					}
+				}
 			})
 		}
 	}
@@ -304,6 +368,15 @@ func TestSignalLaunchProcessHelper(t *testing.T) {
 	}
 }
 func TestSignalDuringLaunchObservesExactInvocation(t *testing.T) {
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGHUP} {
+		t.Run(sig.String(), func(t *testing.T) {
+			signalDuringLaunchObservesExactInvocation(t, sig)
+		})
+	}
+}
+
+func signalDuringLaunchObservesExactInvocation(t *testing.T, sig os.Signal) {
+	t.Helper()
 	bash, e := exec.LookPath("bash")
 	if e != nil {
 		t.Skip("bash unavailable")
@@ -399,7 +472,7 @@ printf yes > "$ACTIVE"
 	if e != nil || err != nil || grp != runnerPID || grp == pgrp {
 		t.Fatal("launch helper not isolated from terminal process group", e, err)
 	}
-	if e = cmd.Process.Signal(os.Interrupt); e != nil {
+	if e = cmd.Process.Signal(sig); e != nil {
 		t.Fatal(e)
 	}
 	// Give the Go signal context a chance to receive the interrupt
@@ -428,5 +501,99 @@ printf yes > "$ACTIVE"
 	got, e := l.read()
 	if e != nil || got.ServerInvocation != knownInvocation || got.ServerCGroup != knownGroup {
 		t.Fatal("recorded launch identity not retained", e)
+	}
+}
+
+// The child inherits SIG_IGN from an explicit shell trap; startup must not
+// turn a deliberate detached invocation back into a foreground hangup.
+func TestInheritedIgnoredHangupHelper(t *testing.T) {
+	if os.Getenv("NIXNETES_TEST_IGNORED_HUP") != "1" {
+		return
+	}
+	if !signal.Ignored(syscall.SIGHUP) {
+		t.Fatal("fixture did not inherit ignored hangup")
+	}
+	ctx, stop := startupInterruptContext()
+	defer stop()
+	if !signal.Ignored(syscall.SIGHUP) {
+		t.Fatal("startup overrode inherited ignored hangup")
+	}
+	if e := os.WriteFile(os.Getenv("NIXNETES_TEST_HUP_READY"), []byte("ready"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if ctx.Err() != nil {
+			t.Fatal("ignored hangup canceled detached startup")
+		}
+		if _, e := os.Stat(os.Getenv("NIXNETES_TEST_HUP_RELEASE")); e == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("parent did not release fixture")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestStartupPreservesInheritedIgnoredHangup(t *testing.T) {
+	bash, e := exec.LookPath("bash")
+	if e != nil {
+		t.Skip("bash unavailable")
+	}
+	exe, e := os.Executable()
+	if e != nil {
+		t.Fatal(e)
+	}
+	dir := t.TempDir()
+	ready, release := filepath.Join(dir, "ready"), filepath.Join(dir, "release")
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bash, "--noprofile", "--norc", "-c", `trap '' HUP; exec "$@"`, "fixture", exe, "-test.run=^TestInheritedIgnoredHangupHelper$", "-test.v")
+	cmd.Env = append(os.Environ(), "NIXNETES_TEST_IGNORED_HUP=1", "NIXNETES_TEST_HUP_READY="+ready, "NIXNETES_TEST_HUP_RELEASE="+release)
+	var output strings.Builder
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if e = cmd.Start(); e != nil {
+		t.Fatal(e)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, e = os.Stat(ready); e == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			<-done
+			t.Fatal("ignored HUP fixture not ready")
+		}
+		select {
+		case e := <-done:
+			t.Fatal("fixture exited early", e, output.String())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	// Only the owned child is signaled. SIG_IGN is independently checked
+	// inside the actual Go subprocess before readiness.
+	if e = cmd.Process.Signal(syscall.SIGHUP); e != nil {
+		cancel()
+		<-done
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(release, []byte("release"), 0600); e != nil {
+		cancel()
+		<-done
+		t.Fatal(e)
+	}
+	select {
+	case e = <-done:
+		if e != nil {
+			t.Fatal("ignored HUP fixture failed", e, output.String())
+		}
+	case <-ctx.Done():
+		<-done
+		t.Fatal("ignored HUP fixture timed out")
 	}
 }

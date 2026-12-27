@@ -298,9 +298,12 @@ While another lifecycle command holds the root-wide lock, status reports a
 read-only identity snapshot and exits nonzero (readiness not verified) rather than asserting Ready.
 A repeated up only checks health of an existing running generation; local
 probe refusal, cancellation or timeout never stops that existing unit.
-During up, SIGINT/SIGTERM cancel through the same readiness gate and
-bounded scoped-stop cleanup only for the newly launched, exactly recorded
-invocation. Noninteractive systemd startup/observation helpers are in a
+During foreground up, SIGINT/SIGTERM and a delivered SIGHUP cancel through
+the same readiness gate and bounded scoped-stop cleanup only for the newly
+launched, exactly recorded invocation. Explicitly inherited ignored SIGHUP
+(for example nohup) remains ignored. A completed up intentionally leaves its
+owned service running after the CLI exits; later terminal closure is not a
+request to stop it. Use explicit down for that. Noninteractive systemd startup/observation helpers are in a
 separate process group so terminal interruption cannot kill launch
 observation mid-flight merely by signaling the CLI group; individual
 helper calls retain their own time limits. An interrupt observed before

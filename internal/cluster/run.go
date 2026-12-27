@@ -442,10 +442,15 @@ func checkFreePorts(a, b int) error {
 }
 
 // Keep interrupt delivery active until startup returns, including the
-// bounded exact-identity cleanup path. Repeated SIGINT/SIGTERM cannot
-// release the lifecycle lock before cleanup finishes.
+// bounded exact-identity cleanup path. A delivered terminal hangup during
+// foreground startup is cancellation too. Do not override an inherited
+// ignored SIGHUP (for example, an explicit nohup invocation).
 func startupInterruptContext() (context.Context, context.CancelFunc) {
-	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) {
+		signals = append(signals, syscall.SIGHUP)
+	}
+	return signal.NotifyContext(context.Background(), signals...)
 }
 
 func Run(args []string, out, errout io.Writer) (result error) {
