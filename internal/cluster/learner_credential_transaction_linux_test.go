@@ -99,6 +99,10 @@ func TestLearnerCredentialTransaction(t *testing.T) {
 				if e != nil || !strings.Contains(string(b), "fake.test.token") || strings.Contains(string(b), "client-key-data") {
 					t.Fatal("invalid learner publication", e)
 				}
+				cutoff, ce := learnerLocalCutoffFromValidated(b)
+				if ce != nil || !cutoff.Equal(expiry) {
+					t.Fatal("wrong nominal cutoff", ce)
+				}
 				if _, e = readPublishedLearner(dir, 16443, g, expiry); e == nil {
 					t.Fatal("expired credential accepted")
 				}

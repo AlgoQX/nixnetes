@@ -1,10 +1,15 @@
 # Runs as namespace root only after independently establishing isolation.
 set -euo pipefail
 fail(){ printf 'nixnetes inner: %s\n' "$*" >&2; exit 1; }
-[[ "$#" -eq 9 || ( "$#" -eq 10 && "${10}" = learner ) || ( "$#" -eq 13 && "${10}" = persistent ) ]] || fail 'invalid inner arguments'
+[[ "$#" -eq 9 || ( "$#" -eq 11 && "${10}" = learner ) || ( "$#" -eq 13 && "${10}" = persistent ) ]] || fail 'invalid inner arguments'
 learner_args=()
 learner_layout=false
-[[ "$#" -ne 10 ]] || learner_layout=true
+[[ "$#" -ne 11 ]] || learner_layout=true
+if "$learner_layout"; then
+  [[ "${11}" =~ ^[1-9][0-9]{3,4}$ ]] || fail 'invalid learner memory budget'
+  (( ${11} >= 1024 && ${11} <= 16384 )) || fail 'learner memory budget outside allowed bounds'
+  learner_memory_mib=${11}
+fi
 persistent_layout=false
 [[ "$#" -ne 13 ]] || persistent_layout=true
 data=$1; node=$2; hostnet=$3; hostmnt=$4; hostuser=$5; hostpid=$6; tasks=$7; podpids=$8; maxpods=$9
@@ -61,7 +66,6 @@ active_mount(){
       mid="$value"
     fi
   done < "/proc/self/fdinfo/$fd"
-  exec {fd}<&-
   [[ -n "$mid" ]] || fail "missing mount ID for $target"
   row="$(findmnt -rn -o TARGET,FSTYPE,PROPAGATION,ID,OPTIONS --id "$mid" --target "$path")" || fail "active mount unavailable for $target"
   [[ -n "$row" && "$row" != *$'\n'* ]] || fail "ambiguous active mount for $target"
@@ -69,13 +73,23 @@ active_mount(){
   [[ "$mt" = "$target" && "$prop" = private && "$id" = "$mid" && -n "$options" && -z "$extra" ]] || fail "unexpected active mount for $target"
   [[ -z "$fs" || "$typ" = "$fs" ]] || fail "unexpected filesystem for $target"
   if [[ "$fs" = tmpfs && "${4:-}" = fresh ]]; then
-    if "$learner_layout" && [[ "$target" != /run ]]; then
+    if "$learner_layout"; then
       [[ ",$options," = *",rw,"* && ",$options," != *",ro,"* ]] || fail "new learner mount not writable"
     fi
     for opt in nosuid nodev noexec; do
       [[ ",$options," = *",$opt,"* ]] || fail "new private mount missing $opt"
     done
+    if "$learner_layout"; then
+      # statfs on the same open mount descriptor, not a second path lookup.
+      # Restrict number lengths before arithmetic; sizes are MiB aligned.
+      local capacity block_size block_count inode_count
+      capacity="$(stat -fLc '%S:%b:%c' -- "/proc/self/fd/$fd")" || fail "learner tmpfs capacity unreadable $target"
+      [[ "$capacity" =~ ^([1-9][0-9]{0,5}):([1-9][0-9]{0,7}):([1-9][0-9]{0,6})$ ]] || fail "learner tmpfs capacity invalid $target"
+      block_size=${BASH_REMATCH[1]}; block_count=${BASH_REMATCH[2]}; inode_count=${BASH_REMATCH[3]}
+      (( block_size * block_count == $5 * 1048576 && inode_count == $6 )) || fail "learner tmpfs capacity or inode limit mismatch $target"
+    fi
   fi
+  exec {fd}<&-
   active_mount_id="$mid"
 }
 # mountinfo includes mounts hidden by later overmounts. Resolve visibility
@@ -206,13 +220,28 @@ runtime_preflight(){
   runtime_aliases "$old_runtime"
   resolver_preflight
 }
+# A new learner tmpfs is limited by its fraction of the owned service's
+# advertised memory cap, with an absolute ceiling and finite inode count.
+# This is a filesystem limit, not a reserved memory or an OOM guarantee.
+learner_tmpfs_limits(){
+  local divisor="$1" ceiling="$2"
+  tmpfs_mib=$(( learner_memory_mib / divisor ))
+  if (( tmpfs_mib > ceiling )); then tmpfs_mib=$ceiling; fi
+  tmpfs_inodes=$(( tmpfs_mib * 128 ))
+}
 fresh_runtime(){
   local new_runtime entries
   # Only after preflight, inside the already private child mount namespace.
   # RootlessKit state and port-driver sockets live in managed data, not
   # here. Never recreate the copy-up links to the old /run.
-  mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs /run
-  active_mount /run /run tmpfs fresh
+  if "$learner_layout"; then
+    learner_tmpfs_limits 16 128
+    mount -t tmpfs -o "rw,mode=0755,nosuid,nodev,noexec,size=${tmpfs_mib}m,nr_inodes=$tmpfs_inodes" tmpfs /run || fail 'learner private runtime mount refused'
+    active_mount /run /run tmpfs fresh "$tmpfs_mib" "$tmpfs_inodes"
+  else
+    mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs /run
+    active_mount /run /run tmpfs fresh
+  fi
   runtime_no_child_mounts /run "$active_mount_id" /proc/self/mountinfo
   new_runtime="$(stat -Lc '%d:%i' -- /run)" || fail 'new runtime identity unreadable'
   [[ "$new_runtime" =~ ^[0-9]+:[0-9]+$ && "$new_runtime" != "$old_runtime" ]] || fail 'runtime mount not replaced'
@@ -234,12 +263,13 @@ learner_supervisor_identity(){
   [[ "$(stat -Lc '%d:%i' -- "/proc/1/root$target")" = "$inode" ]] || fail "learner supervisor mount mismatch $target"
 }
 learner_fresh_mask(){
-  local target="$1" mode="$2" old="$3" inode entries
+  local target="$1" mode="$2" old="$3" divisor="$4" ceiling="$5" inode entries
+  learner_tmpfs_limits "$divisor" "$ceiling"
   learner_mask_preflight "$target"
   [[ "$(stat -Lc '%d:%i' -- "$target")" = "$old" ]] || fail "learner mountpoint changed before masking"
   learner_supervisor_identity "$target" "$old"
-  mount -t tmpfs -o "rw,mode=$mode,nosuid,nodev,noexec" tmpfs "$target"
-  active_mount "$target" "$target" tmpfs fresh
+  mount -t tmpfs -o "rw,mode=$mode,nosuid,nodev,noexec,size=${tmpfs_mib}m,nr_inodes=$tmpfs_inodes" tmpfs "$target" || fail "learner private mount refused $target"
+  active_mount "$target" "$target" tmpfs fresh "$tmpfs_mib" "$tmpfs_inodes"
   runtime_no_child_mounts "$target" "$active_mount_id" /proc/self/mountinfo
   inode="$(stat -Lc '%d:%i' -- "$target")" || fail "learner mount identity unreadable"
   [[ "$inode" =~ ^[0-9]+:[0-9]+$ && "$inode" != "$old" ]] || fail "learner mount was not replaced"
@@ -253,8 +283,8 @@ learner_private_layout(){
   original_data="$(stat -Lc '%d:%i' -- "$data")" || fail 'managed data identity unreadable'
   # Remove any inherited cwd reference to a hidden mount before masking.
   cd /
-  learner_fresh_mask /var 0755 "$learner_old_var"
-  learner_fresh_mask /tmp 1777 "$learner_old_tmp"
+  learner_fresh_mask /var 0755 "$learner_old_var" 64 32
+  learner_fresh_mask /tmp 1777 "$learner_old_tmp" 16 256
   # Rebuild only required ephemeral layout. /var/lib/kubelet and pod logs
   # are subsequently bound from the exact existing managed data sources.
   for target in /var/lib /var/log /var/tmp; do
@@ -263,7 +293,12 @@ learner_private_layout(){
     [[ "$target" != /var/tmp ]] || mode=1777
     mkdir -m "$mode" -- "$target"
     old="$(stat -Lc '%d:%i' -- "$target")" || fail "learner mountpoint identity unreadable"
-    learner_fresh_mask "$target" "$mode" "$old"
+    case "$target" in
+      /var/lib) learner_fresh_mask "$target" "$mode" "$old" 32 128;;
+      /var/log) learner_fresh_mask "$target" "$mode" "$old" 64 64;;
+      /var/tmp) learner_fresh_mask "$target" "$mode" "$old" 32 128;;
+      *) fail 'unexpected learner mount target';;
+    esac
   done
   [[ ! -e /var/run && ! -L /var/run ]] || fail 'unexpected learner runtime alias'
   ln -s /run /var/run
@@ -342,7 +377,7 @@ fi
 # child instead of inheriting the CLI/service's restrictive umask.
 # API credentials remain explicitly 0600 below.
 umask 022
-if [[ "$#" -eq 10 ]]; then
+if "$learner_layout"; then
   policy="$data/learner-admission.json"
   [[ -f "$policy" && ! -L "$policy" && "$(readlink -f -- "$policy")" = "$policy" && "$(stat -c '%a:%u:%h' -- "$policy")" = 600:0:1 ]] || fail 'invalid learner admission file'
   learner_args=("--kube-apiserver-arg=admission-control-config-file=$policy")

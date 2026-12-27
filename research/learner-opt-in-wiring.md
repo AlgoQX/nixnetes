@@ -10,8 +10,12 @@ Stock schema 4 remains unchanged. Experimental learner state uses schema
 than silently exposing its admin kubeconfig. Use the exact candidate for
 status/down/purge. Initial-only; no restart, adoption, renewal or profile
 switch of retained learner state. Once its short-lived token expires, the
-normal learner command refuses and instructs explicit down --purge;
-trusted-admin remains explicit. No silent admin fallback.
+normal learner command refuses at its local cutoff; workload and retained
+state stay intact. Renewal/restart remain unsupported, so use a separate
+fresh name if needed. Purge explicitly deletes data; it is not expiry
+recovery. Trusted-admin remains explicit; no silent admin fallback. The
+server-reported nominal timestamp is not a guaranteed bearer cutoff. See
+[learner expiry and renewal research](learner-expiry-renewal.md).
 
 Proposed lab invocation (only after independent review):
 `nix run .#v1-35 -- up --experimental-learner --name learner`

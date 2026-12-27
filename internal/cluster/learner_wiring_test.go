@@ -52,7 +52,7 @@ func TestLearnerWiringFlagsSchemaAndClientPaths(t *testing.T) {
 	s.Schema = learnerSchema
 	s.Learner = true
 	learner := serverArgs(l, s, "/private/rk")
-	if len(stock) != 9 || len(learner) != 10 || learner[9] != "learner" || strings.Join(stock, " ") != strings.Join(learner[:9], " ") {
+	if len(stock) != 9 || len(learner) != 11 || learner[9] != "learner" || learner[10] != "2048" || strings.Join(stock, " ") != strings.Join(learner[:9], " ") {
 		t.Fatal("stock launch arguments changed")
 	}
 	oldArg := strings.Join(l.clientArgs(s, "get", "pods"), " ")

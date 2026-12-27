@@ -33,7 +33,7 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 	if err != nil {
 		t.Skip("head unavailable")
 	}
-	for _, mode := range []string{"symlink", "dangling", "absent", "empty", "file", "nonempty", "mounted", "nested-mount", "bad-parent", "mixed-mount", "unowned", "home-nonempty", "home-dangling", "bad-proc", "bad-supervisor", "bad-var-run", "bad-supervisor-root", "ambiguous-mount", "reuse-runtime", "fresh-alias-mismatch", "fresh-options", "resolver-mismatch", "resolver-absolute", "resolver-relative-run", "resolver-dangling", "resolver-absent", "resolver-real-file", "resolver-directory", "resolver-mounted", "resolver-submount", "runtime-hidden", "runtime-visible", "runtime-visible-fresh", "runtime-stacked-fresh", "runtime-escaped-hidden", "runtime-escaped-visible", "runtime-bad-escape", "runtime-cycle", "runtime-missing-parent", "runtime-duplicate", "runtime-missing-active", "runtime-root-mismatch", "runtime-type-mismatch", "runtime-self-root", "runtime-bad-separator", "runtime-inconsistent-path", "runtime-self-cycle", "runtime-nsfs-root", "runtime-root-bad-escape", "runtime-old-copyup", "runtime-opaque-roots", "runtime-ambiguous-attachment", "runtime-no-final-newline", "runtime-read-error", "runtime-overlimit", "learner-policy", "learner-missing", "learner-symlink", "learner-bad-mode", "learner-mask-reused", "learner-mask-visible", "learner-mask-wrong-mode", "learner-mask-missing-flag", "learner-mask-supervisor", "learner-mask-symlink", "learner-mask-propagation", "learner-mask-state-conflict"} {
+	for _, mode := range []string{"symlink", "dangling", "absent", "empty", "file", "nonempty", "mounted", "nested-mount", "bad-parent", "mixed-mount", "unowned", "home-nonempty", "home-dangling", "bad-proc", "bad-supervisor", "bad-var-run", "bad-supervisor-root", "ambiguous-mount", "reuse-runtime", "fresh-alias-mismatch", "fresh-options", "resolver-mismatch", "resolver-absolute", "resolver-relative-run", "resolver-dangling", "resolver-absent", "resolver-real-file", "resolver-directory", "resolver-mounted", "resolver-submount", "runtime-hidden", "runtime-visible", "runtime-visible-fresh", "runtime-stacked-fresh", "runtime-escaped-hidden", "runtime-escaped-visible", "runtime-bad-escape", "runtime-cycle", "runtime-missing-parent", "runtime-duplicate", "runtime-missing-active", "runtime-root-mismatch", "runtime-type-mismatch", "runtime-self-root", "runtime-bad-separator", "runtime-inconsistent-path", "runtime-self-cycle", "runtime-nsfs-root", "runtime-root-bad-escape", "runtime-old-copyup", "runtime-opaque-roots", "runtime-ambiguous-attachment", "runtime-no-final-newline", "runtime-read-error", "runtime-overlimit", "learner-policy", "learner-policy-low", "learner-policy-high", "learner-mask-capacity", "learner-mask-inodes", "learner-mask-statfs-error", "learner-mask-statfs-malformed", "learner-mask-mount-error", "learner-invalid-memory", "learner-missing", "learner-symlink", "learner-bad-mode", "learner-mask-reused", "learner-mask-visible", "learner-mask-wrong-mode", "learner-mask-missing-flag", "learner-mask-supervisor", "learner-mask-symlink", "learner-mask-propagation", "learner-mask-state-conflict"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			root, err := filepath.EvalSymlinks(root)
@@ -187,6 +187,19 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 *) exec "$REAL_READLINK" "$@";;
 esac`)
 			mock("stat", `case "$2" in
+%S:%b:%c)
+ target="$("$REAL_READLINK" -f -- "${@: -1}")"
+ key="${target#"$SAFE"}"; key="${key//\//_}"
+ read -r mib inodes < "$CAPACITY_DIR/$key" || exit 13
+ if [[ "$target" = "$SAFE/tmp" ]]; then
+  case "$MOCK_MODE" in
+   learner-mask-capacity) mib=$((mib+1));;
+   learner-mask-inodes) inodes=$((inodes+1));;
+   learner-mask-statfs-error) exit 14;;
+   learner-mask-statfs-malformed) echo '999999999999999:1:1'; exit;;
+  esac
+ fi
+ printf '4096:%s:%s\n' "$((mib*256))" "$inodes";;
 %a:%u) path="${@: -1}"
  if [[ "$path" = "$SAFE/run" ]]; then echo 755:0
  elif [[ "$MOCK_MODE" = learner-* && ( "$path" = "$SAFE/var" || "$path" = "$SAFE/tmp" || "$path" = "$SAFE/var/lib" || "$path" = "$SAFE/var/log" || "$path" = "$SAFE/var/tmp" ) ]]; then
@@ -323,6 +336,23 @@ if [[ "$*" = "-4 route show default" || "$*" = "-6 route show default" ]]; then 
 printf 'ip mutation\n' >> "$MUTATION"`)
 			mock("mount", `set -eu
 printf 'mount mutation\n' >> "$MUTATION"
+if [[ "$1" = -t && "$MOCK_MODE" = learner-* ]]; then
+ target="${@: -1}"
+ case "$target" in
+  "$SAFE/run") case "$MOCK_MEMORY" in 1024) mib=64;; 2048|16384) mib=128;; esac;;
+  "$SAFE/tmp") case "$MOCK_MEMORY" in 1024) mib=64;; 2048) mib=128;; 16384) mib=256;; esac;;
+  "$SAFE/var/tmp"|"$SAFE/var/lib") case "$MOCK_MEMORY" in 1024) mib=32;; 2048) mib=64;; 16384) mib=128;; esac;;
+  "$SAFE/var") case "$MOCK_MEMORY" in 1024) mib=16;; 2048|16384) mib=32;; esac;;
+  "$SAFE/var/log") case "$MOCK_MEMORY" in 1024) mib=16;; 2048) mib=32;; 16384) mib=64;; esac;;
+  *) exit 15;;
+ esac
+ mode=0755; [[ "$target" != "$SAFE/tmp" && "$target" != "$SAFE/var/tmp" ]] || mode=1777
+ inodes=$((mib*128))
+ [[ "$4" = "rw,mode=$mode,nosuid,nodev,noexec,size=${mib}m,nr_inodes=$inodes" ]] || exit 16
+ key="${target#"$SAFE"}"; key="${key//\//_}"
+ printf '%s %s\n' "$mib" "$inodes" > "$CAPACITY_DIR/$key"
+ if [[ "$MOCK_MODE" = learner-mask-mount-error && "$target" = "$SAFE/tmp" ]]; then exit 17; fi
+fi
 if [[ "$1" = -t && "${@: -1}" = "$SAFE/run" ]]; then
  if [[ "$MOCK_MODE" = reuse-runtime ]]; then exit; fi
  mv "$SAFE/run" "$SAFE/run-old"
@@ -339,7 +369,7 @@ fi`)
 			// The stand-in confirms the child server inherits no host home/cache
 			// lookup, and that the host fallback is absent at its normal path.
 			mock("k3s", `set -eu
-if [[ "$MOCK_MODE" = learner-policy ]]; then [[ " $* " = *" --kube-apiserver-arg=admission-control-config-file=$DATA/learner-admission.json "* ]]
+if [[ "$MOCK_MODE" = learner-policy* ]]; then [[ " $* " = *" --kube-apiserver-arg=admission-control-config-file=$DATA/learner-admission.json "* ]]
 [[ ! -e "$SAFE/tmp/sentinel" && -f "$SAFE/tmp-old/sentinel" && ! -e "$SAFE/var/sentinel" && -f "$SAFE/var-old/sentinel" && -f "$SAFE/var-old/tmp/sentinel" ]]
 [[ "$(readlink -f "$SAFE/var/run")" = "$SAFE/run" && "$TMPDIR" = "$SAFE/tmp" && "$TMP" = "$SAFE/tmp" && "$TEMP" = "$SAFE/tmp" ]]
 else [[ " $* " != *"admission-control-config-file="* ]]; fi
@@ -370,13 +400,26 @@ printf 'server invoked\n' > "$EXECUTED"`)
 			testScript := filepath.Join(root, "inner.sh")
 			put(testScript, script, 0700)
 			args := []string{testScript, data, "nn-0123456789ab", "net:[1]", "mnt:[2]", "user:[3]", "pid:[4]", "2048", "128", "10"}
+			memory := "2048"
+			switch mode {
+			case "learner-policy-low":
+				memory = "1024"
+			case "learner-policy-high":
+				memory = "16384"
+			case "learner-invalid-memory":
+				memory = "99999"
+			}
 			if strings.HasPrefix(mode, "learner-") {
-				args = append(args, "learner")
+				args = append(args, "learner", memory)
+			}
+			capacityDir := filepath.Join(root, "capacities")
+			if err := os.Mkdir(capacityDir, 0700); err != nil {
+				t.Fatal(err)
 			}
 			cmd := exec.Command(bash, args...)
-			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "REAL_READLINK="+readlink, "REAL_STAT="+realStat, "REAL_HEAD="+realHead, "MOCK_MODE="+mode, "LEAF="+leaf, "SAFE="+safe, "DATA="+data, "MUTATION="+mutation, "MOUNTINFO="+filepath.Join(root, "mountinfo"), "EXECUTED="+executed, "NIXNETES_K3S="+filepath.Join(bin, "k3s"), "HOME="+foreignHome, "XDG_RUNTIME_DIR="+foreignHome, "XDG_CONFIG_HOME="+foreignHome, "XDG_CACHE_HOME="+foreignHome, "XDG_STATE_HOME="+foreignHome, "XDG_DATA_HOME="+foreignHome, "XDG_CONFIG_DIRS="+foreignHome, "XDG_DATA_DIRS="+foreignHome, "LISTEN_FDS=2", "NOTIFY_SOCKET="+foreignHome, "SSH_AUTH_SOCK="+foreignHome)
+			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "REAL_READLINK="+readlink, "REAL_STAT="+realStat, "REAL_HEAD="+realHead, "MOCK_MODE="+mode, "MOCK_MEMORY="+memory, "CAPACITY_DIR="+capacityDir, "LEAF="+leaf, "SAFE="+safe, "DATA="+data, "MUTATION="+mutation, "MOUNTINFO="+filepath.Join(root, "mountinfo"), "EXECUTED="+executed, "NIXNETES_K3S="+filepath.Join(bin, "k3s"), "HOME="+foreignHome, "XDG_RUNTIME_DIR="+foreignHome, "XDG_CONFIG_HOME="+foreignHome, "XDG_CACHE_HOME="+foreignHome, "XDG_STATE_HOME="+foreignHome, "XDG_DATA_HOME="+foreignHome, "XDG_CONFIG_DIRS="+foreignHome, "XDG_DATA_DIRS="+foreignHome, "LISTEN_FDS=2", "NOTIFY_SOCKET="+foreignHome, "SSH_AUTH_SOCK="+foreignHome)
 			out, err := cmd.CombinedOutput()
-			success := mode == "symlink" || mode == "dangling" || mode == "absent" || mode == "empty" || mode == "home-dangling" || mode == "resolver-absolute" || mode == "resolver-relative-run" || mode == "resolver-dangling" || mode == "resolver-absent" || mode == "runtime-hidden" || mode == "runtime-escaped-hidden" || mode == "runtime-self-root" || mode == "runtime-nsfs-root" || mode == "runtime-old-copyup" || mode == "runtime-opaque-roots" || mode == "home-nonempty" || mode == "learner-policy"
+			success := mode == "symlink" || mode == "dangling" || mode == "absent" || mode == "empty" || mode == "home-dangling" || mode == "resolver-absolute" || mode == "resolver-relative-run" || mode == "resolver-dangling" || mode == "resolver-absent" || mode == "runtime-hidden" || mode == "runtime-escaped-hidden" || mode == "runtime-self-root" || mode == "runtime-nsfs-root" || mode == "runtime-old-copyup" || mode == "runtime-opaque-roots" || mode == "home-nonempty" || strings.HasPrefix(mode, "learner-policy")
 			if success {
 				if err != nil {
 					t.Fatalf("private replacement failed: %v %s", err, out)
@@ -399,7 +442,11 @@ printf 'server invoked\n' > "$EXECUTED"`)
 				if err == nil || !strings.Contains(string(out), "nixnetes inner:") {
 					t.Fatalf("unexpected guard result: %v %s", err, out)
 				}
-				postMask := mode == "learner-mask-reused" || mode == "learner-mask-visible" || mode == "learner-mask-wrong-mode" || mode == "learner-mask-missing-flag" || mode == "learner-mask-supervisor"
+				diagnostics := map[string]string{"learner-mask-capacity": "capacity or inode limit mismatch", "learner-mask-inodes": "capacity or inode limit mismatch", "learner-mask-statfs-error": "capacity unreadable", "learner-mask-statfs-malformed": "capacity invalid", "learner-mask-mount-error": "private mount refused", "learner-invalid-memory": "memory budget outside allowed bounds"}
+				if want := diagnostics[mode]; want != "" && !strings.Contains(string(out), want) {
+					t.Fatalf("incorrect capacity failure diagnostic: %s", out)
+				}
+				postMask := mode == "learner-mask-capacity" || mode == "learner-mask-inodes" || mode == "learner-mask-statfs-error" || mode == "learner-mask-statfs-malformed" || mode == "learner-mask-mount-error" || mode == "learner-mask-reused" || mode == "learner-mask-visible" || mode == "learner-mask-wrong-mode" || mode == "learner-mask-missing-flag" || mode == "learner-mask-supervisor"
 				postMutation := postMask || mode == "reuse-runtime" || mode == "fresh-alias-mismatch" || mode == "fresh-options" || mode == "resolver-mismatch" || strings.HasPrefix(mode, "runtime-")
 				paths := []string{executed}
 				if !postMutation {

@@ -1,9 +1,13 @@
 # Sourced into a Nix-pinned shell executable; invoked only by owned user unit.
 set -euo pipefail
 fail(){ printf 'nixnetes outer: %s\n' "$*" >&2; exit 1; }
-[[ "$#" -eq 8 || ( "$#" -eq 9 && "${9}" = learner ) || ( "$#" -eq 12 && "${9}" = persistent ) ]] || fail 'invalid launcher arguments'
+[[ "$#" -eq 8 || ( "$#" -eq 10 && "${9}" = learner ) || ( "$#" -eq 12 && "${9}" = persistent ) ]] || fail 'invalid launcher arguments'
 mode_args=()
-if [[ "$#" -eq 9 ]]; then mode_args=(learner); fi
+if [[ "$#" -eq 10 ]]; then
+  [[ "${10}" =~ ^[1-9][0-9]{3,4}$ ]] || fail 'invalid learner memory budget'
+  (( ${10} >= 1024 && ${10} <= 16384 )) || fail 'learner memory budget outside allowed bounds'
+  mode_args=(learner "${10}")
+fi
 if [[ "$#" -eq 12 ]]; then
   [[ "${10}" =~ ^[0-9]+$ && "${11}" =~ ^[1-9][0-9]*$ && "${12}" =~ ^[0-9a-f]{64}$ ]] || fail 'invalid persistent volume identity'
   mode_args=(persistent "${10}" "${11}" "${12}")
@@ -14,7 +18,7 @@ data=$1; api=$2; demo=$3; node=$4; rkstate=$5; tasks=$6; podpids=$7; maxpods=$8
 if [[ "$#" -eq 12 ]]; then
   case "$data" in /etc|/etc/*|/var/lib|/var/lib/*|/var/log|/var/log/*|/tmp|/tmp/*|/var/tmp|/var/tmp/*|/dev/shm|/dev/shm/*) fail 'managed data must be outside private or temporary mount paths';; esac
 fi
-if [[ "$#" -eq 9 ]]; then
+if [[ "$#" -eq 10 ]]; then
   case "$data" in /tmp|/tmp/*|/var|/var/*) fail 'managed data must be outside learner private tmp/var mounts';; esac
 fi
 [[ "$rkstate" = "$data"/rk-* && "$(readlink -f -- "$rkstate")" = "$rkstate" && -d "$rkstate" && ! -L "$rkstate" ]] || fail 'invalid private RootlessKit state'
@@ -29,6 +33,10 @@ uid="$(id -u)" || fail 'unable to identify host user'
 IFS=: read -r hierarchy controllers cg < /proc/self/cgroup
 [[ "$hierarchy" = 0 && -z "$controllers" && "$cg" = /user.slice/*/nixnetes-*-server.service ]] || fail 'unexpected service cgroup'
 [[ "$(cat -- "/sys/fs/cgroup$cg/pids.max")" = "$tasks" ]] || fail 'finite service PID limit not enforced'
+if [[ "$#" -eq 10 ]]; then
+  # Use the finite, exact owned service memory cap rather than host RAM.
+  [[ "$(cat -- "/sys/fs/cgroup$cg/memory.max")" = "$(( ${10} * 1048576 ))" ]] || fail 'finite learner service memory limit not enforced'
+fi
 actual_controllers="$(cat -- "/sys/fs/cgroup$cg/cgroup.controllers")" || fail 'service controllers unreadable'
 for controller in cpu memory pids cpuset; do
   [[ " $actual_controllers " = *" $controller "* ]] || fail "missing service controller: $controller"

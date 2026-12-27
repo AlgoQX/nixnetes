@@ -44,8 +44,46 @@ path mask, not an allowlisted filesystem/root pivot or hostile admin
 boundary. A host-owned accessible file elsewhere remains outside scope.
 If K3s/RootlessKit requires an omitted directory, fail closed and add
 only an independently justified private replacement; never re-expose
-the host tree. No cold performance claim. Cgroup memory limits bound
-tmpfs usage; capacity/pressure must be measured on real lab separately.
+the host tree. No cold performance claim.
+
+### Explicit learner-only tmpfs bounds (candidate)
+
+The CLI passes the configured finite service memory MiB (1024–16384,
+with low-memory experiment gating unchanged); outer checks exact
+`memory.max` bytes before launching RootlessKit. Inner validates the
+integer and computes `floor(memory_mib/divisor)` clamped to ceiling:
+
+| Fresh target | Divisor | Ceiling MiB | At 2048 MiB |
+|---|---:|---:|---:|
+| /tmp | 16 | 256 | 128 |
+| /var/tmp | 32 | 128 | 64 |
+| /run | 16 | 128 | 128 |
+| /var | 64 | 32 | 32 |
+| /var/lib | 32 | 128 | 64 |
+| /var/log | 64 | 64 | 32 |
+
+Each mount requests `nr_inodes=128*size_mib`, retaining writable,
+mode, noexec/nodev/nosuid and private propagation guards. The aggregate
+requested data ceilings are at most 14/64 (21.875%) of configured
+memory before clipping; at 2 GiB the sum is 448 MiB. Metadata, kernel
+allocations and other memory use are not included. Verification reads
+`statfs` total block size/count and total inodes on the same opened
+mount descriptor whose ID was verified. Missing/malformed, oversized or
+undersized effective limits refuse before K3s/network mutation; mount
+errors report a fixed target and failure. No host remount or settings
+change; stock/persistent mount behavior unchanged.
+
+This limits space on fresh named masks only, not hidden copy-up trees,
+`/etc`, `/dev/shm`, bind-mounted managed data or all allocations. It does
+not make an arbitrary namespace admin safe, enforce a per-pod quota,
+reserve memory, prevent all ENOSPC/OOM cases or guarantee K3s readiness.
+Even valid workloads may require more scratch space, so these conservative
+initial defaults require native acceptance on both pins at supported sizes.
+Bounded mock tests verify flags, arithmetic, valid low/default/high caps
+and mount/statfs mismatch refusals; no actual mount or pressure simulation.
+Native lab must use a bounded harmless write capped at test limits,
+validate ENOSPC without host pressure or data loss and verify health before
+and after cleanup. Do not fill real user/system tmpfs or force host changes.
 
 Synthetic fixtures run the production script with kernel-facing paths
 redirected and mount/network/K3s commands replaced with stand-ins.

@@ -156,9 +156,10 @@ func TestOuterPIDCapGateBeforeRootlessKit(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name, cap, requested string
-		good                 bool
-	}{{"valid", "2048", "2048", true}, {"wrong", "2049", "2048", false}, {"unlimited", "max", "2048", false}, {"missing", "", "2048", false}, {"arithmetic", "2047", "2047", false}, {"missing-cpuset", "2048", "2048", false}} {
+		name, cap, requested          string
+		good                          bool
+		memoryRequested, memoryActual string
+	}{{"valid", "2048", "2048", true, "", ""}, {"wrong", "2049", "2048", false, "", ""}, {"unlimited", "max", "2048", false, "", ""}, {"missing", "", "2048", false, "", ""}, {"arithmetic", "2047", "2047", false, "", ""}, {"missing-cpuset", "2048", "2048", false, "", ""}, {"learner-low", "2048", "2048", true, "1024", "1073741824"}, {"learner-standard", "2048", "2048", true, "2048", "2147483648"}, {"learner-high", "2048", "2048", true, "16384", "17179869184"}, {"learner-memory-mismatch", "2048", "2048", false, "2048", "1073741824"}, {"learner-memory-unlimited", "2048", "2048", false, "2048", "max"}, {"learner-memory-missing", "2048", "2048", false, "2048", ""}, {"learner-memory-invalid", "2048", "2048", false, "99999", "2147483648"}} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			data := filepath.Join(root, "data")
@@ -191,6 +192,11 @@ func TestOuterPIDCapGateBeforeRootlessKit(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if tc.memoryActual != "" {
+				if err := os.WriteFile(filepath.Join(cgdir, "memory.max"), []byte(tc.memoryActual+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			called := filepath.Join(root, "called")
 			put := func(path, body string) {
 				t.Helper()
@@ -212,12 +218,20 @@ func TestOuterPIDCapGateBeforeRootlessKit(t *testing.T) {
 			if err := os.WriteFile(script, []byte(body), 0700); err != nil {
 				t.Fatal(err)
 			}
-			cmd := exec.Command(bash, script, data, "16443", "18080", "nn-0123456789ab", rk, tc.requested, "128", "10")
+			argsForLauncher := []string{script, data, "16443", "18080", "nn-0123456789ab", rk, tc.requested, "128", "10"}
+			if tc.memoryRequested != "" {
+				argsForLauncher = append(argsForLauncher, "learner", tc.memoryRequested)
+			}
+			cmd := exec.Command(bash, argsForLauncher...)
 			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "REAL_READLINK="+rl, "NIXNETES_ROOTLESSKIT="+rkbin, "NIXNETES_INNER=/fixture/inner")
 			out, err := cmd.CombinedOutput()
 			args, readErr := os.ReadFile(called)
 			if tc.good {
-				if err != nil || readErr != nil || !strings.Contains(string(args), "\n2048\n128\n10\n") {
+				suffix := "\n2048\n128\n10\n"
+				if tc.memoryRequested != "" {
+					suffix += "learner\n" + tc.memoryRequested + "\n"
+				}
+				if err != nil || readErr != nil || !strings.HasSuffix(string(args), suffix) {
 					t.Fatalf("correct cap refused: %v %v %s", err, readErr, out)
 				}
 			} else if err == nil || !os.IsNotExist(readErr) {

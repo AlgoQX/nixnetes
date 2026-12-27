@@ -30,7 +30,7 @@ func TestOuterLauncherScrubsEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	if bytes.Count(source, []byte("< /proc/self/cgroup")) != 1 ||
-		bytes.Count(source, []byte("/sys/fs/cgroup$cg/")) != 2 {
+		bytes.Count(source, []byte("/sys/fs/cgroup$cg/")) != 3 {
 		t.Fatal("outer launcher fixture redirections no longer match")
 	}
 	script := strings.ReplaceAll(string(source), "< /proc/self/cgroup", `< "$MOCK_CGROUP_FILE"`)

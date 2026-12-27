@@ -383,17 +383,38 @@ func (g *readinessGate) commitLearnerReady(s *learnerStaged, expected generation
 	return true, nil
 }
 
-func (l *location) checkLearnerCredential(s *State) error {
+// Nominal server-reported expiry is a local CLI refusal threshold, not
+// a promise that copies of the bearer stop authenticating at that instant.
+func learnerLocalCutoffFromValidated(raw []byte) (time.Time, error) {
+	var meta struct {
+		Extensions []struct {
+			Name      string
+			Extension learnerCredentialMeta
+		}
+	}
+	if json.Unmarshal(raw, &meta) != nil || len(meta.Extensions) != 1 || meta.Extensions[0].Name != learnerExtensionName || meta.Extensions[0].Extension.Expires.IsZero() {
+		return time.Time{}, errors.New("learner local cutoff unavailable")
+	}
+	return meta.Extensions[0].Extension.Expires.UTC(), nil
+}
+func (l *location) learnerLocalCutoff(s *State) (time.Time, error) {
 	if !s.Learner || s.Schema != learnerSchema {
-		return errors.New("not the learner profile")
+		return time.Time{}, errors.New("not the learner profile")
 	}
 	cluster, data, e := l.credentialDirectories(s, false)
 	if e != nil {
-		return e
+		return time.Time{}, e
 	}
 	defer cluster.Close()
 	defer data.Close()
-	_, e = readPublishedLearner(cluster, s.APIPort, generationOf(l.root, l.name, s), time.Now())
+	raw, e := readPublishedLearner(cluster, s.APIPort, generationOf(l.root, l.name, s), time.Now())
+	if e != nil {
+		return time.Time{}, e
+	}
+	return learnerLocalCutoffFromValidated(raw)
+}
+func (l *location) checkLearnerCredential(s *State) error {
+	_, e := l.learnerLocalCutoff(s)
 	return e
 }
 func (l *location) learnerClientArgs(args ...string) []string {

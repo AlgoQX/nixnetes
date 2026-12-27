@@ -610,12 +610,17 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		}
 		cancel()
 		if ready {
+			var learnerCutoff time.Time
 			if s.Learner {
-				if e := l.checkLearnerCredential(s); e != nil {
-					return errors.New("running; learner credential unavailable or expired; renewal unsupported, use explicit down --purge")
+				learnerCutoff, e = l.learnerLocalCutoff(s)
+				if e != nil {
+					return errors.New("running; learner credential unavailable or past local cutoff; renewal unsupported; workload retained; no automatic purge")
 				}
 			}
 			fmt.Fprintf(out, "%s: ready (%s); hello http://127.0.0.1:%d/\n", s.Name, s.Runtime, s.DemoPort)
+			if s.Learner {
+				fmt.Fprintf(out, "learner CLI local cutoff: %s (server-reported expiry; not a bearer revocation guarantee)\n", learnerCutoff.Format(time.RFC3339Nano))
+			}
 			return nil
 		}
 		return fmt.Errorf("%s: running but not ready; see %s", s.Name, l.path("server.log"))
@@ -635,7 +640,7 @@ func Run(args []string, out, errout io.Writer) (result error) {
 	}
 	if learner {
 		if e = l.checkLearnerCredential(s); e != nil {
-			return errors.New("learner credential unavailable or expired; renewal unsupported; no admin fallback")
+			return errors.New("learner credential unavailable or past local cutoff; renewal unsupported; workload retained; no admin fallback or automatic purge")
 		}
 	} else {
 		if e = l.exportKubeconfig(s); e != nil {
@@ -799,7 +804,7 @@ func prepare(l *location, s *State, r runtimeConfig) (string, error) {
 func serverArgs(l *location, s *State, rkstate string) []string {
 	args := []string{s.Launcher, l.path("data"), strconv.Itoa(s.APIPort), strconv.Itoa(s.DemoPort), "nn-" + s.Token[:12], rkstate, strconv.Itoa(s.PIDLimits.TasksMax), strconv.Itoa(s.PIDLimits.PodMaxPIDs), strconv.Itoa(s.PIDLimits.MaxPods)}
 	if s.Learner {
-		args = append(args, "learner")
+		args = append(args, "learner", strconv.Itoa(s.Memory))
 	} else if s.Persistent {
 		args = append(args, "persistent", strconv.FormatUint(s.PersistentDev, 10), strconv.FormatUint(s.PersistentInode, 10), s.PersistentMapDigest)
 	}
@@ -974,7 +979,7 @@ func up(interrupt context.Context, m manager, l *location, o options, r runtimeC
 	} else if e != nil {
 		return e
 	} else if o.learner || s.Learner {
-		return errors.New("learner experiment forbids reuse or renewal; down --purge using exact profile")
+		return errors.New("learner experiment forbids reuse or renewal; retained state unchanged; use a separate fresh name or explicitly manage retained state; purge deletes workload data")
 	}
 	if e := profileReuseRefusal(s, o, r); e != nil {
 		return e

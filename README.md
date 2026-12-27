@@ -167,6 +167,16 @@ CLI cannot run this failure cleanup; stale exports may remain and require
 the same explicit stop and safe review. The original startup failure or
 cancellation is preserved; this is not certificate/key revocation,
 deletion of retained PKI, or a claim about externally copied keys.
+Retained private `data/k3s/server` can hold CA/server/client PKI, bootstrap
+and node/join tokens and the cluster datastore; those are sensitive even
+after a successful ordinary stop. Exported `data/kubeconfig`,
+`kubeconfig.json`, `learner-kubeconfig.json` and interrupted temporary
+credential stages may remain after a failed cleanup or killed CLI.
+Do not print or copy these contents into diagnostics. Keep the state root
+owner-private, inspect only identity/permissions and explicitly stop the
+exact owned generation before any separately authorized review or cleanup.
+Credential file removal is not revocation, nor deletion of cluster PKI or
+backup copies. No automatic cleanup of unknown temporary files.
 Existing state records a runtime device number and inode, not a durable
 filesystem/subvolume/file-handle receipt. A legitimate reboot/remount can
 change the device number; an unexpected replacement can look similar.
@@ -186,14 +196,31 @@ inspection; do not infer continuity from a copied marker. Reboot recovery
 across changed device numbers is currently unsupported, not a durability
 claim. See [identity recovery notes](research/reboot-identity.md).
 The learner profile rejects state under private namespace masks
-`/var`, `/tmp` and `/run`. If the real home is beneath `/var/home`,
-select an existing privately owned 0700 directory on a real unmasked path
-with `--state-dir /home/your-user/nixnetes-state` (example only if that path
-really exists without symlinks), or set an explicit absolute `XDG_STATE_HOME`
-on such a path. Use the same state directory for status, down and purge.
-Do not use a symlink alias, automatic temporary fallback, or remount the host.
+`/var`, `/tmp` and `/run`. This includes the default on systems whose
+real home is `/var/home/...`; a `/home/...` symlink to that directory is
+not a bypass, since every state path component must be a real directory.
+Select an existing privately owned 0700 directory on a real unmasked
+filesystem path, for example `--state-dir /home/your-user/nixnetes-state`
+**only if every component really exists without symlinks**; otherwise
+choose a different independently suitable actual path. Alternatively set
+an absolute `XDG_STATE_HOME` on such a path. Use the same state directory
+for status, down and purge. Do not use a symlink alias, automatic temporary
+fallback (including `/tmp`), permission weakening, or remount the host.
 If no suitable directory is available, the learner profile is unsupported.
 This correction is not independently runtime-tested yet.
+
+Experimental learner mounts now request explicit capacity and inode limits
+from the verified finite service memory budget, for fresh `/tmp`, `/var/tmp`,
+`/run`, `/var`, `/var/lib` and `/var/log` masks only. At a 2 GiB service
+cap, `/tmp` and `/run` each have 128 MiB, `/var/tmp` and `/var/lib` each
+64 MiB, and `/var` and `/var/log` each 32 MiB; each permits 128 inodes
+per MiB. The script checks reported effective capacities and safety flags
+before network or K3s launch. Stock/persistent mounts are unchanged.
+These are filesystem allocation ceilings, not memory reservation,
+workload quotas, or a guarantee against OOM or ENOSPC; other filesystem
+areas and processes share the memory budget. Both supported pins need
+native disposable-lab verification and safe bounded temp pressure testing
+before release. See [learner temporary masks](research/learner-private-tmp-var.md).
 
 Config/data/logs/
 kubelet state private; no host sysctl or global mounts adjusted. Private
