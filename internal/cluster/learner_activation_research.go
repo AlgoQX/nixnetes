@@ -147,6 +147,11 @@ func learnerAdmissionProbe(ctx context.Context, h learnerHTTP, policyVersion str
 			// request Invalid) for an actual PodSecurity refusal.
 			// Never include arbitrary server response text in errors.
 			return fmt.Errorf("admission-%s: HTTP %d PodSecurity refusal unverified", mode, status)
+		} else if mode == "privileged" && !strings.Contains(strings.TrimPrefix(result.Message, prefix), `privileged (container "probe"`) {
+			// The privileged probe also omits allowPrivilegeEscalation.
+			// Require the observed privileged rule violation, not a denial
+			// caused solely by that omission.
+			return fmt.Errorf("admission-%s: HTTP %d privileged refusal unverified", mode, status)
 		}
 	}
 	return nil

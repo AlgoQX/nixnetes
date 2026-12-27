@@ -15,7 +15,7 @@ type learnerRoundTrip func(*http.Request) (*http.Response, error)
 
 func (f learnerRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func TestLearnerActivationTransaction(t *testing.T) {
-	for _, mode := range []string{"valid", "valid-v136", "bootstrap-fail", "token-fail", "expired", "admin-identity", "unsafe-access", "missing-allowed", "evaluation-error", "renew", "cancel", "oversize", "admission-open", "admission-unavailable", "admission-invalid", "admission-rbac", "admission-warning", "admission-wrong-name", "admission-wrong-version", "admission-embedded-marker", "admission-empty-violation"} {
+	for _, mode := range []string{"valid", "valid-v136", "bootstrap-fail", "token-fail", "expired", "admin-identity", "unsafe-access", "missing-allowed", "evaluation-error", "renew", "cancel", "oversize", "admission-open", "admission-unavailable", "admission-invalid", "admission-rbac", "admission-warning", "admission-wrong-name", "admission-wrong-version", "admission-embedded-marker", "admission-empty-violation", "admission-escalation-only"} {
 		t.Run(mode, func(t *testing.T) {
 			now := time.Now().UTC()
 			runtime, policyVersion := "1.35.10+k3s1", "v1.35"
@@ -140,6 +140,7 @@ func TestLearnerActivationTransaction(t *testing.T) {
 							status = 403
 							message := fmt.Sprintf("pods %q is forbidden: violates PodSecurity %q: synthetic policy violation", "nixnetes-admission-probe", "restricted:"+policyVersion)
 							if admission == 3 {
+								message = strings.Replace(message, "synthetic policy violation", `privileged (container "probe" must not set securityContext.privileged=true), allowPrivilegeEscalation != false (container "probe" must set securityContext.allowPrivilegeEscalation=false)`, 1)
 								switch mode {
 								case "admission-wrong-name":
 									message = strings.Replace(message, "nixnetes-admission-probe", "unrelated-probe", 1)
@@ -148,7 +149,9 @@ func TestLearnerActivationTransaction(t *testing.T) {
 								case "admission-embedded-marker":
 									message = "unrelated refusal; " + message
 								case "admission-empty-violation":
-									message = strings.TrimSuffix(message, "synthetic policy violation")
+									message = message[:strings.Index(message, ": privileged")+2]
+								case "admission-escalation-only":
+									message = strings.Replace(message, `privileged (container "probe" must not set securityContext.privileged=true), `, "", 1)
 								}
 							}
 							out = fmt.Sprintf(`{"apiVersion":"v1","kind":"Status","reason":"Forbidden","code":403,"message":%q}`, message)
