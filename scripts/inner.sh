@@ -80,7 +80,18 @@ runtime_no_child_mounts(){
   local runtime="$1" active="$2" table="$3" line id parent point root attachment sep i cur steps external_roots=0
   local -a fields
   local -A parents=() points=() roots=() attachments=()
-  while IFS= read -r line || [[ -n "$line" ]]; do
+  # Read a complete bounded snapshot before parsing. The trusted proc
+  # source escapes line breaks in paths and never emits NUL bytes. One
+  # extra byte detects truncation; a sentinel retains the final newline
+  # through command substitution. A read failure must not yield a partial
+  # mount graph that happens to look structurally complete.
+  local LC_ALL=C table_text max_bytes=4194304
+  table_text="$(head -c "$((max_bytes+1))" -- "$table" && printf x)" || fail 'unable to read runtime mountinfo'
+  [[ "$table_text" = *x ]] || fail 'incomplete runtime mountinfo capture'
+  table_text="${table_text%x}"
+  (( ${#table_text} <= max_bytes )) || fail 'runtime mountinfo exceeds size limit'
+  [[ "$table_text" = *$'\n' ]] || fail 'incomplete runtime mountinfo row'
+  while IFS= read -r line; do
     read -r -a fields <<< "$line"
     (( ${#fields[@]} >= 10 )) || fail 'malformed runtime mountinfo row'
     id=${fields[0]}; parent=${fields[1]}; root=${fields[3]}; point=${fields[4]}
@@ -99,7 +110,7 @@ runtime_no_child_mounts(){
     [[ -z "${attachments[$attachment]+x}" ]] || fail 'ambiguous runtime mountinfo attachment'
     attachments[$attachment]=1
     parents[$id]=$parent; points[$id]=$point; roots[$id]=$root
-  done < "$table" || fail 'unable to read runtime mountinfo'
+  done <<< "${table_text%$'\n'}" || fail 'unable to parse runtime mountinfo'
   [[ "$active" =~ ^[1-9][0-9]*$ && -v "parents[$active]" ]] || fail 'active runtime mount missing from mountinfo'
   [[ "${points[$active]}" = "$runtime" && "${roots[$active]}" = / ]] || fail 'active runtime mountinfo root/target mismatch'
   for id in "${!parents[@]}"; do
