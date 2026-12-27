@@ -747,8 +747,10 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 
 // Treat cache data as private, generated state, not user-provided executable
 // preferences. Check all existing entries without following symlinks or
-// reading file contents. Concurrent same-user mutation is outside the model.
-func validateClientTree(home string) error {
+// reading file contents. Normalize only specifically generated kubectl
+// cache files that explicitly reset their mode to 0660. Concurrent
+// same-user mutation is outside the model.
+func validateClientTree(home string, homeDir *os.File, port int) error {
 	canonical, e := filepath.EvalSymlinks(home)
 	if e != nil || canonical != home {
 		return errors.New("noncanonical private client home")
@@ -767,9 +769,25 @@ func validateClientTree(home string) error {
 			return e
 		}
 		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || st.Uid != uint32(os.Getuid()) || info.Mode().Perm()&0022 != 0 ||
-			info.Mode()&os.ModeSymlink != 0 || (!info.IsDir() && (!info.Mode().IsRegular() || st.Nlink != 1)) {
+		if !ok || st.Uid != uint32(os.Getuid()) || info.Mode()&os.ModeSymlink != 0 ||
+			(!info.IsDir() && (!info.Mode().IsRegular() || st.Nlink != 1)) {
 			return errors.New("unsafe private client cache entry; refuse to follow links or use unowned data")
+		}
+		relative, e := filepath.Rel(home, path)
+		if e != nil {
+			return e
+		}
+		if !info.IsDir() && strings.HasPrefix(relative, "cache/") &&
+			(st.Gid != uint32(os.Getegid()) || (st.Mode&07777 != 0600 && st.Mode&07777 != 0660)) {
+			return errors.New("unexpected generated cache file mode or group")
+		}
+		if info.Mode().Perm()&0022 != 0 {
+			if info.IsDir() || st.Mode&07777 != 0660 {
+				return errors.New("unsafe private client cache entry; refuse to use writable data")
+			}
+			if e = normalizeKubectlCacheFile(homeDir, relative, port, *st); e != nil {
+				return e
+			}
 		}
 		return nil
 	})
@@ -793,7 +811,7 @@ func clientEnvironment(l *location, s *State) ([]string, error) {
 		return nil, e
 	}
 	defer homeDir.Close()
-	if e := validateClientTree(home); e != nil {
+	if e := validateClientTree(home, homeDir, s.APIPort); e != nil {
 		return nil, e
 	}
 	for _, name := range []string{"cache", "config", "state"} {
@@ -803,7 +821,7 @@ func clientEnvironment(l *location, s *State) ([]string, error) {
 		}
 		dir.Close()
 	}
-	if e := validateClientTree(home); e != nil {
+	if e := validateClientTree(home, homeDir, s.APIPort); e != nil {
 		return nil, e
 	}
 	return []string{"PATH=", "KUBECTL_KUBERC=false", "HOME=" + home, "XDG_CACHE_HOME=" + filepath.Join(home, "cache"), "XDG_CONFIG_HOME=" + filepath.Join(home, "config"), "XDG_STATE_HOME=" + filepath.Join(home, "state"), "LANG=C.UTF-8", "KUBECONFIG=/dev/null"}, nil

@@ -68,7 +68,18 @@ Unlike the embedded K3s client, it does not extract a second runtime into
 the caller's home. Client HOME, XDG directories and discovery cache are
 confined to the managed 0700 data directory. A recorded client must match
 the current immutable Nix profile exactly; client trees reject unowned
-entries, writable-for-other entries, symlinks, hardlinked regular files and special files.
+entries, writable-for-other entries, symlinks, hardlinked regular files and
+special files. Pinned kubectl 1.36.3/client-go explicitly chmods generated
+discovery/HTTP cache files to 0660 despite umask 077. Before subsequent
+client invocations, only expected loopback discovery/HTTP cache filenames
+inside the anchored owner-only 0700 cache directory may be normalized to
+0600 after UID/GID, device/inode, single-link and exact mode checks via
+no-follow file descriptors; other writable files, directories and cache
+modes remain rejected. [client-go discovery](https://github.com/kubernetes/client-go/blob/v0.36.3/discovery/cached/disk/cached_discovery.go#L173-L207)
+and [HTTP cache](https://github.com/kubernetes/client-go/blob/v0.36.3/discovery/cached/disk/round_tripper.go).
+The optional synthetic loopback API fixture uses the exact preinstalled
+client (`NIXNETES_TEST_PINNED_KUBECTL`); all readiness commands plus a
+second cycle passed locally. Real K3s boot remains independently pending.
 Credential export and teardown anchor the cluster/data directories with
 relative no-follow opens, verify the recorded data inode/device and
 ownership marker, and use descriptor-relative read, replace and unlink.
