@@ -147,6 +147,39 @@ func TestActualPinnedKubectlSyntheticReadiness(t *testing.T) {
 	if e = l.exportKubeconfig(s); e != nil {
 		t.Fatal("export", e)
 	}
+	// Recreate actual pinned source temp naming and mode before the child
+	// starts. A kill between chmod and rename can strand these files.
+	// The private cache guard must retain their bytes, normalize only mode,
+	// and allow real sequential kubectl discovery to continue.
+	if _, e = clientEnvironment(l, s); e != nil {
+		t.Fatal(e)
+	}
+	var stranded []string
+	for _, temp := range []struct{ dir, pattern string }{
+		{"cache/discovery/127.0.0.1_" + strconv.Itoa(port), "servergroups.json."},
+		{"cache/discovery/127.0.0.1_" + strconv.Itoa(port) + "/apps/v1", "serverresources.json."},
+		{"cache/http/.diskv-temp", ""},
+	} {
+		d := l.path("data/client-home/" + temp.dir)
+		if e = os.MkdirAll(d, 0700); e != nil {
+			t.Fatal(e)
+		}
+		f, err := os.CreateTemp(d, temp.pattern)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stranded = append(stranded, f.Name())
+		if _, err = f.WriteString("interrupted synthetic cache write"); err != nil {
+			t.Fatal(err)
+		}
+		if err = f.Chmod(0660); err != nil {
+			t.Fatal(err)
+		}
+		if err = f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	for _, args := range [][]string{{"get", "--raw=/readyz"}, {"wait", "--for=condition=Ready", "nodes", "--all", "--timeout=2s"}, {"rollout", "status", "deployment/nixnetes-hello", "-n", "nixnetes-demo", "--timeout=2s"}} {
 		env, e := clientEnvironment(l, s)
 		if e != nil {
@@ -196,6 +229,17 @@ func TestActualPinnedKubectlSyntheticReadiness(t *testing.T) {
 	if _, e = clientEnvironment(l, s); e != nil {
 		t.Fatal("post-readiness cache cleanup guard", e)
 	}
+	for _, path := range stranded {
+		b, err := os.ReadFile(path)
+		if err != nil || string(b) != "interrupted synthetic cache write" {
+			t.Fatal("stranded file was removed or changed", err)
+		}
+		st, err := os.Stat(path)
+		if err != nil || st.Mode().Perm() != 0600 {
+			t.Fatal("stranded cache mode not normalized", err)
+		}
+	}
+
 	fixtures := 0
 	if e = filepath.WalkDir(l.path("data/client-home/cache"), func(path string, entry os.DirEntry, err error) error {
 		if err != nil {

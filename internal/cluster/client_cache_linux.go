@@ -14,6 +14,24 @@ import (
 var httpCacheKey = regexp.MustCompile("^[0-9a-f]{64}$")
 var discoveryComponent = regexp.MustCompile("^[a-z0-9][a-z0-9.-]{0,252}$")
 
+// Go 1.26.10 os.CreateTemp (used by the pinned kubectl) formats a random
+// uint32 in base ten without leading zeroes.
+func validCacheTempSuffix(s string) bool {
+	if len(s) == 0 || len(s) > 10 {
+		return false
+	}
+	n, e := strconv.ParseUint(s, 10, 32)
+	return e == nil && strconv.FormatUint(n, 10) == s
+}
+
+func discoveryCacheLeaf(leaf, expected string) bool {
+	if leaf == expected {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(leaf, expected+".")
+	return ok && validCacheTempSuffix(suffix)
+}
+
 // Pinned client-go v0.36.3 writes discovery files with an explicit chmod
 // 0660 and its disk HTTP cache with FilePerm=0660. The CLI's umask cannot
 // prevent it. Match only those generated cache paths for this loopback API.
@@ -24,16 +42,22 @@ func expectedKubectlCacheFile(parts []string, port int) bool {
 	if len(parts) == 3 && parts[1] == "http" && httpCacheKey.MatchString(parts[2]) {
 		return true
 	}
+	// diskv v2.0.1 uses TempDir=cache/http/.diskv-temp and
+	// ioutil.TempFile with an empty prefix, then chmod and rename. A
+	// killed pinned client can leave exactly this otherwise unused file.
+	if len(parts) == 4 && parts[1] == "http" && parts[2] == ".diskv-temp" && validCacheTempSuffix(parts[3]) {
+		return true
+	}
 	if len(parts) < 4 || parts[1] != "discovery" || parts[2] != "127.0.0.1_"+strconv.Itoa(port) {
 		return false
 	}
 	if len(parts) == 4 {
-		return parts[3] == "servergroups.json"
+		return discoveryCacheLeaf(parts[3], "servergroups.json")
 	}
 	if len(parts) != 5 && len(parts) != 6 {
 		return false
 	}
-	if parts[len(parts)-1] != "serverresources.json" {
+	if !discoveryCacheLeaf(parts[len(parts)-1], "serverresources.json") {
 		return false
 	}
 	for _, component := range parts[3 : len(parts)-1] {

@@ -75,7 +75,13 @@ client invocations, only expected loopback discovery/HTTP cache filenames
 inside the anchored owner-only 0700 cache directory may be normalized to
 0600 after UID/GID, device/inode, single-link and exact mode checks via
 no-follow file descriptors; other writable files, directories and cache
-modes remain rejected. [client-go discovery](https://github.com/kubernetes/client-go/blob/v0.36.3/discovery/cached/disk/cached_discovery.go#L173-L207)
+modes remain rejected. The exact pinned Go 1.26.10 temporary names
+(discovery filename plus canonical decimal uint32 suffix, or
+`http/.diskv-temp/<uint32>` from diskv v2.0.1) are also normalized if
+stranded by a killed client. They are retained, never renamed or removed;
+other paths and names still refuse normalization. [diskv temp writer](https://github.com/peterbourgon/diskv/blob/v2.0.1/diskv.go#L117-L131),
+[Go temp naming](https://github.com/golang/go/blob/go1.26.10/src/os/tempfile.go).
+[client-go discovery](https://github.com/kubernetes/client-go/blob/v0.36.3/discovery/cached/disk/cached_discovery.go#L173-L207)
 and [HTTP cache](https://github.com/kubernetes/client-go/blob/v0.36.3/discovery/cached/disk/round_tripper.go).
 The optional synthetic loopback API fixture uses the exact preinstalled
 client (`NIXNETES_TEST_PINNED_KUBECTL`); all readiness commands plus a
