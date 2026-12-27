@@ -44,6 +44,17 @@ actual service limit is checked against the requested byte value before
 reporting readiness. Hosts without a working swap-limit interface fail
 closed. No host swap settings change. Existing experimental state without
 a recorded swap policy can only be stopped/purged before reuse.
+
+The delegated-service preflight has a 30-second client cap (not a mandatory
+wait), and the isolated namespace probe a 10-second cap. Timeout, cancellation
+or an inconclusive helper failure is not evidence of unsupported hardware;
+no cluster is created without successful probes. Only fixed failed capability
+checks are reported as unsupported, never raw systemd output. The transient
+probe has its own finite start/runtime/stop limits and failure cleanup attempts
+to stop only its verified unique user service. Manager failure or an
+unobserved late start cannot be treated as proven cleanup; no cluster starts.
+These preflight limits are separate from the existing `up --timeout` readiness
+budget and do not change any capability or cgroup requirement.
 The stock-compatible PID budget is explicitly finite: `--tasks-max 2048`,
 `--pod-max-pids 128`, and `--max-pods 10` (including system pods). These
 are provisional lab-target defaults, not measured production capacity.
@@ -295,7 +306,7 @@ Licensed [Apache-2.0](LICENSE).
 This is **opt-in, stock trusted local development only**, separate from the
 restricted learner experiment. Do not use production/valuable data. Both
 pinned runtime acceptance tests, offline image import, backup/restore and
-actual rootless mount/PVC binding are outstanding. No stable release claim.
+actual rootless mount/PVC binding are outstanding. This is storage plumbing, **not currently a supported PostgreSQL runtime**. No stable release or in-place upgrade claim.
 
 **Release blocker: legacy schema6 static storage is RWO, not single-writer.**
 Do not start valuable PostgreSQL data or run the old unguarded database
@@ -318,7 +329,12 @@ WaitForFirstConsumer, expansion disabled). No dynamic provisioner, privileged
 helper Pod, hostPath workload volume, external storage or host daemon socket
 is enabled. This is not hostile-workload isolation: stock owner remains
 trusted admin. Do not mix persistent mode with learner, change persisted
-profile identity, or run older CLI against schema6 state.
+profile identity, or run older CLI against schema6 state. The persisted
+Nix store client/launcher paths, version, and resource settings are part of
+that identity. A rebuilt flake or changed store path is a different profile
+even with an unchanged Kubernetes version string. Keep the exact original
+profile closure available; Nix garbage collection can remove unrooted
+paths. Do not edit state to force an upgrade.
 
 The only backing root is `data/persistent/postgres` beneath the verified,
 owned private data directory. The profile records its device and inode,
@@ -338,8 +354,17 @@ specification as well as existing API/Hello gates, not actual PVC binding
 or data integrity. Same-owner concurrent modification/hostile workload
 remains outside the threat model.
 
-Apply the ordinary PVC below in your disposable workload namespace; choose
-one claim, not a claim per replica. Local PV is single-node, no failover.
+The ordinary PVC below illustrates the intended binding contract, not a
+supported database deployment. Only use it in an independently approved
+disposable acceptance lab. Keep one claim in its original namespace, not
+one claim per replica. Local PV is single-node, no failover. An explicit
+volumeName pre-binds the intended PV; scheduling must satisfy the recorded
+isolated node affinity. WaitForFirstConsumer is not a promise that a
+pre-bound claim remains Pending until a Pod exists. Do not override node
+placement, run a second writer or delete/recreate the PVC to move it.
+Retain can leave a PV Released with the old claim reference; declaration
+readiness is not claim usability.
+See [upstream PV binding and reclaim](https://kubernetes.io/docs/concepts/storage/persistent-volumes/).
 
 ```yaml
 apiVersion: v1
@@ -356,8 +381,18 @@ spec:
       storage: 1Gi
 ```
 
-Use an official reviewed pre-cached PostgreSQL image whose exact immutable
-digest has been verified offline to support the PostgreSQL UID/GID 999
+For future native acceptance consider only an explicitly reviewed
+PostgreSQL **16 or newer** image, at a recorded patch version and exact
+immutable digest. Older 14/15 builds can leave multiple links to a WAL
+file after interruption; [upstream WAL rename change](https://www.postgresql.org/message-id/E1o8XBQ-001Erl-Lh%40gemulon.postgresql.org)
+documents the failure mechanism. This is a conservative test eligibility
+floor, not a statement that every older minor release is affected or that
+newer releases are universally safe. The current guard rejects every
+multiply linked regular file; a retained hardlink means refusal, not
+permission to unlink or copy around it. No link-mode pg_upgrade, in-place
+major upgrade or arbitrary existing PGDATA import is supported.
+Require an official reviewed pre-cached PostgreSQL image whose exact
+immutable digest has been verified offline to support PostgreSQL UID/GID 999
 contract (verify the image's postgres account and actual container effective
 UID/GID, not a tag or distribution assumption). A Debian variant may meet
 this contract, but a different UID/GID, including any Alpine variant that
@@ -373,7 +408,16 @@ in a Kubernetes Secret via stdin, never log it. Upstream airgap and bundled
 Hello archives are the only current guaranteed pinned inputs; supply a
 separately reviewed offline immutable image pack through a safe importer
 before this experiment. No runtime pull, egress, host socket or ad hoc
-image import bypass is authorized by this profile.
+image import bypass is authorized by this profile. An immutable digest and
+imagePullPolicy: Never identify an image, not a persistent cache pin.
+Kubelet disk-pressure eviction or image garbage collection may remove an
+unused image; a replacement Pod can then fail to start with no network
+fallback. Disk exhaustion can evict the sole DB Pod; no safe autorestart
+is implied. Keep a verified offline image archive outside cluster state,
+monitor space, and stop rather than forcing cache retention or disabling
+eviction. Safe importer, re-import/GC/eviction acceptance on both pins are
+outstanding. See [image lifecycle](https://kubernetes.io/docs/concepts/architecture/garbage-collection/)
+and [pull policies](https://kubernetes.io/docs/concepts/containers/images/).
 
 **Limits:** Kubernetes 1Gi capacity is scheduling metadata, not filesystem
 quota. The metadata-only preflight scan bounds directory depth (64) and
@@ -391,10 +435,20 @@ storage filesystem requires additional design, host prerequisites and
 independent tests. No dynamic storage, CSI, encryption, HA, automatic
 backup, snapshot or production durability guarantee.
 
-Ordinary `down` and failed startup retain all verified database files and
-cluster PKI (export cleanup is not certificate revocation). Re-run exact
-stock `up --experimental-persistent` to test persistence. Do not purge to
-recover from a failed DB startup. **`down --purge` intentionally deletes
+Ordinary down and failed startup retain all verified database files and
+cluster PKI (export cleanup is not certificate revocation). Only attempt
+exact stock persistent up in an independently approved disposable lab
+with a known-good unchanged volume and profile. If a PV or StorageClass
+has a deletion timestamp, the static spec changes, or the class becomes
+default, readiness refuses. A newly launched owned generation stops on
+local readiness refusal; an already running generation is not implicitly
+stopped. There is no general offline repair or automatic claimRef/finalizer
+clearing. A Released PV may pass declaration readback but cannot be
+assumed attachable. Stop normally using the original exact profile if
+ownership permits; retain the root, logs and backup. Do not purge to
+recover from failed DB startup. See [maintenance and recovery proposal](research/persistent-maintenance-recovery.md).
+
+**`down --purge` intentionally deletes
 verified PostgreSQL data** and the owned cluster, only after stop and
 listener/identity confirmation. Missing/mismatched volume root or uncertain
 unrecorded path refuses purge; inspect manually, never force-unlock or

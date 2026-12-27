@@ -216,7 +216,13 @@ func availableRAMMiB() int {
 	}
 	return 0
 }
-func preflight(m manager, memory int) (string, error) {
+func preflight(parent context.Context, m manager, memory int) (string, error) {
+	if contextExpired(parent) {
+		if parent.Err() != nil {
+			return "", probeFailure("host", parent.Err())
+		}
+		return "", probeFailure("host", context.DeadlineExceeded)
+	}
 	if os.Geteuid() == 0 {
 		return "", errors.New("refusing root; only rootless Linux is supported")
 	}
@@ -258,7 +264,7 @@ func preflight(m manager, memory int) (string, error) {
 	if n := availableRAMMiB(); n < memory+512 {
 		return "", fmt.Errorf("available RAM %d MiB insufficient for %d MiB cluster plus host margin", n, memory)
 	}
-	if e = m.ensureBus(); e != nil {
+	if e = m.ensureBus(parent); e != nil {
 		return "", e
 	}
 	unshare, truth := os.Getenv("NIXNETES_UNSHARE"), os.Getenv("NIXNETES_TRUE")
@@ -267,14 +273,8 @@ func preflight(m manager, memory int) (string, error) {
 			return "", errors.New("pinned namespace probe missing")
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	c := exec.CommandContext(ctx, unshare, "--user", "--map-root-user", "--map-auto", "--net", "--mount", "--pid", "--cgroup", "--uts", "--ipc", "--fork", "--", truth)
-	c.Env = []string{"PATH=" + path, "LANG=C.UTF-8"}
-	c.Stdout = io.Discard
-	c.Stderr = io.Discard
-	if e = c.Run(); e != nil {
-		return "", errors.New("unsupported host: isolated user/network/mount namespace probe failed; no cluster created")
+	if e = namespacePreflight(parent, unshare, truth, path); e != nil {
+		return "", e
 	}
 	return path, nil
 }
@@ -467,7 +467,7 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, o.timeout)
 		defer cancel()
-	} else if cmd == "up" {
+	} else if cmd == "up" || cmd == "doctor" {
 		var stop context.CancelFunc
 		ctx, stop = startupInterruptContext()
 		defer stop()
@@ -481,9 +481,15 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		if e != nil {
 			return e
 		}
-		_, e = preflight(m, 2048)
+		_, e = preflight(ctx, m, 2048)
 		if e != nil {
 			return e
+		}
+		if contextExpired(ctx) {
+			if ctx.Err() != nil {
+				return probeFailure("host", ctx.Err())
+			}
+			return probeFailure("host", context.DeadlineExceeded)
 		}
 		fmt.Fprintf(out, "rootless prerequisites present; runtime %s; full cluster boot not tested by doctor\n", r.version)
 		return nil
@@ -496,12 +502,12 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		if e != nil {
 			return e
 		}
-		hostPath, e = preflight(m, o.memory)
-		if ctx.Err() != nil {
-			return errors.New("startup canceled before cluster state creation")
-		}
+		hostPath, e = preflight(ctx, m, o.memory)
 		if e != nil {
 			return e
+		}
+		if ctx.Err() != nil {
+			return errors.New("startup canceled before cluster state creation")
 		}
 		if _, e = os.Lstat(filepath.Join(o.root, o.name, "state.json")); errors.Is(e, os.ErrNotExist) {
 			if e = checkFreePorts(o.api, o.demo); e != nil {
@@ -908,6 +914,23 @@ func finishReadinessFailure(m manager, l *location, s *State, gate *readinessGat
 	}
 	return fmt.Errorf("readiness failed; exact owned unit stopped; state/log retained; see %s: %w", l.path("server.log"), cause)
 }
+
+// Preserve the complete reuse identity predicate. Persistent refusals must
+// never suggest purge as a way to resolve a profile or launcher mismatch:
+// the recorded data may be the only copy of the database.
+func profileReuseRefusal(s *State, o options, r runtimeConfig) error {
+	if s.Persistent != o.persistent || s.Client != r.client || s.Launcher != r.launcher || s.Backend != "outer-stock-experimental" || s.Runtime != r.version || s.APIPort != o.api || s.DemoPort != o.demo || s.Memory != o.memory || s.SwapMiB == nil || *s.SwapMiB != o.swapMiB || s.Cores != o.cores || s.PIDLimits == nil || *s.PIDLimits != o.pidLimits {
+		if s.Persistent {
+			if s.Client != r.client || s.Launcher != r.launcher || s.Runtime != r.version {
+				return errors.New("persistent runtime/client/launcher identity differs; retain data; use original exact profile only if safe, or verified backup restore into a fresh state root; do not purge")
+			}
+			return errors.New("persistent profile/resources differ; retain data; use original exact profile or verified backup restore into a fresh state root; do not purge")
+		}
+		return errors.New("reuse same profile/resources or choose a new name; legacy uncapped state must be stopped and purged before reuse")
+	}
+	return nil
+}
+
 func up(interrupt context.Context, m manager, l *location, o options, r runtimeConfig, hostPath string, out io.Writer) error {
 	if o.learner {
 		if runtime.GOARCH != "amd64" {
@@ -953,8 +976,8 @@ func up(interrupt context.Context, m manager, l *location, o options, r runtimeC
 	} else if o.learner || s.Learner {
 		return errors.New("learner experiment forbids reuse or renewal; down --purge using exact profile")
 	}
-	if s.Persistent != o.persistent || s.Client != r.client || s.Launcher != r.launcher || s.Backend != "outer-stock-experimental" || s.Runtime != r.version || s.APIPort != o.api || s.DemoPort != o.demo || s.Memory != o.memory || s.SwapMiB == nil || *s.SwapMiB != o.swapMiB || s.Cores != o.cores || s.PIDLimits == nil || *s.PIDLimits != o.pidLimits {
-		return errors.New("reuse same profile/resources or choose a new name; legacy uncapped state must be stopped and purged before reuse")
+	if e := profileReuseRefusal(s, o, r); e != nil {
+		return e
 	}
 	u, e := m.show(s.serverUnit())
 	if e != nil {
@@ -1386,6 +1409,12 @@ func down(m manager, l *location, s *State, o options, out io.Writer) error {
 	return downContext(ctx, m, l, s, o, out)
 }
 func downContext(ctx context.Context, m manager, l *location, s *State, o options, out io.Writer) error {
+	return downContextWithCommit(ctx, m, l, s, o, out, persistStoppedState)
+}
+
+// The commit seam is internal only: tests can inject deterministic disk
+// errors without filling a real filesystem or touching a real service.
+func downContextWithCommit(ctx context.Context, m manager, l *location, s *State, o options, out io.Writer, commit func(*location, *State, *State) error) error {
 	if e := m.stoppedContext(ctx, s, o.force); e != nil {
 		return e
 	}
@@ -1413,6 +1442,14 @@ func downContext(ctx context.Context, m manager, l *location, s *State, o option
 			return fmt.Errorf("stopped, but purge metadata preflight refused; private state retained; credential exports may remain (not revoked): %w", e)
 		}
 	}
+	// Validate every credential target before changing ownership metadata.
+	// A linked/unrecorded entry must preserve its prior state exactly.
+	if e := l.preflightCredentialCleanup(s, true); e != nil {
+		return fmt.Errorf("stopped, but managed credential cleanup refused; private state retained; credential exports may remain (not revoked): %w", e)
+	}
+	if contextExpired(ctx) {
+		return errors.New("down budget expired after stop; state retained for retry")
+	}
 	// Persist a refusal-only intent before any credential or data mutation.
 	// It is deliberately left on every failure or interruption. Only this
 	// synchronous invocation can clear it after exact durable completion.
@@ -1425,18 +1462,25 @@ func downContext(ctx context.Context, m manager, l *location, s *State, o option
 		}
 		defer intent.close()
 	}
-	// Do not clear ownership metadata or touch nested files until the
-	// exact recorded directory and marker have been checked and anchored.
+	// Exact stop and selected-port absence have already been established.
+	// Durably commit the stopped state before any credential or data
+	// unlink. ENOSPC/EIO must not retain a running server merely because
+	// metadata cannot be persisted, nor claim success or begin cleanup.
+	stopped := *s
+	stopped.ServerInvocation = ""
+	stopped.ServerCGroup = ""
+	if e := commit(l, s, &stopped); e != nil {
+		return fmt.Errorf("server stopped, but stopped-state metadata commit unconfirmed; credential exports retained (not revoked); no purge attempted: %w", e)
+	}
+	*s = stopped
+	if contextExpired(ctx) {
+		return errors.New("server stopped; budget expired after metadata commit; credential exports retained (not revoked); no purge attempted")
+	}
 	if e := l.removeCredentials(s, true); e != nil {
-		return fmt.Errorf("stopped, but managed credential cleanup refused; private state retained; credential exports may remain (not revoked): %w", e)
+		return fmt.Errorf("stopped, but managed credential cleanup refused after metadata commit; private data retained; credential exports may remain (not revoked): %w", e)
 	}
 	if contextExpired(ctx) {
 		return errors.New("down budget expired after credential cleanup; state retained for retry")
-	}
-	s.ServerInvocation = ""
-	s.ServerCGroup = ""
-	if e := l.save(s); e != nil {
-		return e
 	}
 
 	if o.purge {

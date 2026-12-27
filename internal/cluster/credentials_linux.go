@@ -240,7 +240,30 @@ func (l *location) credentialDirectories(s *State, allowMissing bool) (*os.File,
 	return cluster, data, nil
 }
 
+// preflightCredentialCleanup checks exactly the same paths as cleanup without
+// unlinking any file. Down uses it before committing the stopped metadata.
+func (l *location) preflightCredentialCleanup(s *State, allowMissing bool) error {
+	return l.credentialCleanup(s, allowMissing, false)
+}
+
 func (l *location) removeCredentials(s *State, allowMissing bool) error {
+	return l.credentialCleanup(s, allowMissing, true)
+}
+
+func (l *location) credentialCleanup(s *State, allowMissing, remove bool) error {
+	operation := privateUnlinkAt
+	if !remove {
+		operation = func(dir *os.File, name string) error {
+			f, err := privateOpenAt(dir, name)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			return f.Close()
+		}
+	}
 	cluster, data, e := l.credentialDirectories(s, allowMissing)
 	if e != nil {
 		return e
@@ -248,12 +271,12 @@ func (l *location) removeCredentials(s *State, allowMissing bool) error {
 	defer cluster.Close()
 	if data != nil {
 		defer data.Close()
-		if e = privateUnlinkAt(data, "kubeconfig"); e != nil {
+		if e = operation(data, "kubeconfig"); e != nil {
 			return e
 		}
 	}
 	if s.Learner {
-		if e = privateUnlinkAt(cluster, learnerCredentialName); e != nil {
+		if e = operation(cluster, learnerCredentialName); e != nil {
 			return e
 		}
 		entries, e := cluster.Readdirnames(129)
@@ -266,11 +289,11 @@ func (l *location) removeCredentials(s *State, allowMissing bool) error {
 		pattern := regexp.MustCompile(`^\.learner-stage-[0-9a-f]{32}$`)
 		for _, n := range entries {
 			if pattern.MatchString(n) {
-				if e = privateUnlinkAt(cluster, n); e != nil {
+				if e = operation(cluster, n); e != nil {
 					return e
 				}
 			}
 		}
 	}
-	return privateUnlinkAt(cluster, "kubeconfig.json")
+	return operation(cluster, "kubeconfig.json")
 }

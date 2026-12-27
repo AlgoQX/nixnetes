@@ -118,20 +118,6 @@ func (m manager) showContext(parent context.Context, name string) (unitInfo, err
 	}
 	return u, nil
 }
-func (m manager) ensureBus() error {
-	if _, e := m.call(5*time.Second, m.ctl, "--user", "show", "--property=Version"); e != nil {
-		return errors.New("systemd user manager inaccessible; no global changes made")
-	}
-	if out, e := m.call(10*time.Second, m.run, "--user", "--collect", "--wait", "--pipe", "--quiet", "--property=Type=exec", "--property=Delegate=yes", "--property=MemoryMax=64M", "--property=MemorySwapMax=0", "--property=CPUQuota=25%", "--property=TasksMax=64", "--", m.probe); e != nil {
-		// The controlled probe emits which controller is unavailable; no host setup requested.
-		msg := strings.TrimSpace(out)
-		if len(msg) > 512 {
-			msg = msg[:512]
-		}
-		return fmt.Errorf("unsupported host: delegated user service probe failed; no cluster created: %s", msg)
-	}
-	return nil
-}
 func (m manager) launch(l *location, s *State, argv []string, hostPath string) (string, error) {
 	name, expected := s.serverUnit(), s.ServerInvocation
 	u, e := m.show(name)

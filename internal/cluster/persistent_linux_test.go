@@ -158,3 +158,107 @@ func TestPersistentDeclarationReadback(t *testing.T) {
 		}
 	}
 }
+
+// Fixed vocabulary must identify the blocked API object and never echo
+// values from untrusted readback (including a controller claim or timestamp).
+func TestPersistentDeclarationRecoveryDiagnostics(t *testing.T) {
+	_, s := persistentFixture(t)
+	class, pv, e := persistentManifests(s)
+	if e != nil {
+		t.Fatal(e)
+	}
+	tests := []struct {
+		name   string
+		want   []byte
+		pv     bool
+		mutate func(map[string]any)
+		reason string
+	}{
+		{"pv deletion", pv, true, func(m map[string]any) {
+			m["metadata"].(map[string]any)["deletionTimestamp"] = "private-canary"
+		}, "static PersistentVolume deletion is incomplete; retain data for inspection; no automatic repair"},
+		{"class deletion", class, false, func(m map[string]any) {
+			m["metadata"].(map[string]any)["deletionTimestamp"] = "private-canary"
+		}, "static StorageClass deletion is incomplete; retain data for inspection; no automatic repair"},
+		{"default class", class, false, func(m map[string]any) {
+			m["metadata"].(map[string]any)["annotations"] = map[string]any{"storageclass.kubernetes.io/is-default-class": "private-canary"}
+		}, "static StorageClass default annotation differs from exact nondefault profile; retain data for inspection; no automatic repair"},
+		{"legacy default class", class, false, func(m map[string]any) {
+			m["metadata"].(map[string]any)["annotations"] = map[string]any{"storageclass.beta.kubernetes.io/is-default-class": "true"}
+		}, "static StorageClass default annotation differs from exact nondefault profile; retain data for inspection; no automatic repair"},
+		{"changed class", class, false, func(m map[string]any) {
+			m["provisioner"] = "private-canary"
+		}, "static StorageClass declaration differs from exact profile; retain data for inspection"},
+		{"changed pv", pv, true, func(m map[string]any) {
+			m["spec"].(map[string]any)["local"].(map[string]any)["path"] = "private-canary"
+		}, "static PersistentVolume declaration differs from exact profile; retain data for inspection"},
+		{"controller claim not recycled", pv, true, func(m map[string]any) {
+			m["spec"].(map[string]any)["claimRef"] = map[string]any{"name": "private-canary", "namespace": "default", "uid": "prior-claim"}
+			m["status"] = map[string]any{"phase": "Released"}
+		}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var m map[string]any
+			if err := json.Unmarshal(tt.want, &m); err != nil {
+				t.Fatal(err)
+			}
+			m["metadata"].(map[string]any)["uid"] = "fixture"
+			tt.mutate(m)
+			raw, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original := append([]byte(nil), raw...)
+			msg := persistentDeclarationIssue(raw, tt.want, tt.pv)
+			if msg != tt.reason || strings.Contains(msg, "private-canary") {
+				t.Fatalf("unexpected diagnostic %q", msg)
+			}
+			if validatePersistentDeclaration(raw, tt.want, tt.pv) != (tt.reason == "") {
+				t.Fatal("readiness predicate changed")
+			}
+			if !bytes.Equal(raw, original) {
+				t.Fatal("readback bytes mutated")
+			}
+		})
+	}
+}
+
+func TestPersistentProfileReuseRefusalDiagnostics(t *testing.T) {
+	_, s := persistentFixture(t)
+	o := options{persistent: true, api: s.APIPort, demo: s.DemoPort, memory: s.Memory, cores: s.Cores, swapMiB: *s.SwapMiB, pidLimits: *s.PIDLimits}
+	r := runtimeConfig{client: s.Client, launcher: s.Launcher, version: s.Runtime}
+	if e := profileReuseRefusal(s, o, r); e != nil {
+		t.Fatalf("matching profile refused: %v", e)
+	}
+	for _, tt := range []struct {
+		name   string
+		mutate func(*options, *runtimeConfig)
+		prefix string
+	}{
+		{"launcher changed", func(_ *options, r *runtimeConfig) { r.launcher += "-private-canary" }, "persistent runtime/client/launcher identity differs"},
+		{"runtime changed", func(_ *options, r *runtimeConfig) { r.version += "-private-canary" }, "persistent runtime/client/launcher identity differs"},
+		{"client changed", func(_ *options, r *runtimeConfig) { r.client += "-private-canary" }, "persistent runtime/client/launcher identity differs"},
+		{"resource changed", func(o *options, _ *runtimeConfig) { o.memory++ }, "persistent profile/resources differ"},
+		{"mode changed", func(o *options, _ *runtimeConfig) { o.persistent = false }, "persistent profile/resources differ"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a, b := o, r
+			tt.mutate(&a, &b)
+			e := profileReuseRefusal(s, a, b)
+			if e == nil || !strings.HasPrefix(e.Error(), tt.prefix) || !strings.Contains(e.Error(), "retain data") || !strings.Contains(e.Error(), "do not purge") || strings.Contains(e.Error(), "private-canary") {
+				t.Fatalf("unsafe diagnostic %v", e)
+			}
+		})
+	}
+	// Preserve the existing non-persistent diagnostic and acceptance predicate.
+	s.Persistent = false
+	o.persistent = false
+	if e := profileReuseRefusal(s, o, r); e != nil {
+		t.Fatal(e)
+	}
+	o.memory++
+	if e := profileReuseRefusal(s, o, r); e == nil || e.Error() != "reuse same profile/resources or choose a new name; legacy uncapped state must be stopped and purged before reuse" {
+		t.Fatalf("nonpersistent behavior changed: %v", e)
+	}
+}

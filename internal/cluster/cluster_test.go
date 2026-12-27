@@ -606,7 +606,7 @@ func TestAnchoredCredentialsOutsideSentinel(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer l.close()
-	s := &State{Token: "0123456789abcdef0123456789abcdef"}
+	s := fixtureState(t, "trial")
 	ports := []int{}
 	listeners := []net.Listener{}
 	for i := 0; i < 2; i++ {

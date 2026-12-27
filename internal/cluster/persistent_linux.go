@@ -300,49 +300,73 @@ func persistentReady(ctx context.Context, l *location, s *State) (bool, error) {
 		if e != nil || status == 404 || status == 429 || status >= 500 {
 			return false, nil
 		}
-		if status != 200 || !validatePersistentDeclaration(body, x.want, x.pv) {
-			return false, &localReadinessFailure{"static volume declaration differs from exact profile; inspect retained state"}
+		if status != 200 {
+			return false, &localReadinessFailure{"static volume declaration readback refused; retain data for inspection"}
+		}
+		if issue := persistentDeclarationIssue(body, x.want, x.pv); issue != "" {
+			return false, &localReadinessFailure{issue}
 		}
 	}
 	return !contextExpired(ctx), nil
 }
 
+// validatePersistentDeclaration remains the exact-profile predicate. The
+// corresponding reason is fixed vocabulary: never print an untrusted API
+// body, object value, claim identity or credential in a diagnostic.
 func validatePersistentDeclaration(body, want []byte, pv bool) bool {
+	return persistentDeclarationIssue(body, want, pv) == ""
+}
+
+func persistentDeclarationIssue(body, want []byte, pv bool) string {
+	kind := "StorageClass"
+	if pv {
+		kind = "PersistentVolume"
+	}
+	mismatch := "static " + kind + " declaration differs from exact profile; retain data for inspection"
 	var actual, expected map[string]any
 	if json.Unmarshal(body, &actual) != nil || json.Unmarshal(want, &expected) != nil {
-		return false
+		return mismatch
 	}
 	if actual["apiVersion"] != expected["apiVersion"] || actual["kind"] != expected["kind"] {
-		return false
+		return mismatch
 	}
 	meta, ok := actual["metadata"].(map[string]any)
 	if !ok {
-		return false
+		return mismatch
 	}
-	expMeta := expected["metadata"].(map[string]any)
+	expMeta, ok := expected["metadata"].(map[string]any)
+	if !ok {
+		return mismatch
+	}
 	uid, ok := meta["uid"].(string)
-	if !ok || uid == "" || meta["name"] != expMeta["name"] || meta["deletionTimestamp"] != nil {
-		return false
+	if !ok || uid == "" || meta["name"] != expMeta["name"] {
+		return mismatch
+	}
+	if meta["deletionTimestamp"] != nil {
+		return "static " + kind + " deletion is incomplete; retain data for inspection; no automatic repair"
 	}
 	if pv {
 		spec, ok := actual["spec"].(map[string]any)
 		if !ok {
-			return false
+			return mismatch
 		}
 		// Controller adds claimRef independently; never reset an existing bound
 		// claim or recycle a released volume through this readiness probe.
 		delete(spec, "claimRef")
-		return reflect.DeepEqual(spec, expected["spec"])
+		if !reflect.DeepEqual(spec, expected["spec"]) {
+			return mismatch
+		}
+		return ""
 	}
 	annotations, _ := meta["annotations"].(map[string]any)
 	for _, key := range []string{"storageclass.kubernetes.io/is-default-class", "storageclass.beta.kubernetes.io/is-default-class"} {
 		if annotations[key] != nil && annotations[key] != "false" {
-			return false
+			return "static StorageClass default annotation differs from exact nondefault profile; retain data for inspection; no automatic repair"
 		}
 	}
 	for _, key := range []string{"provisioner", "reclaimPolicy", "volumeBindingMode", "allowVolumeExpansion"} {
 		if !reflect.DeepEqual(actual[key], expected[key]) {
-			return false
+			return mismatch
 		}
 	}
 	// No parameters, mount options or topology constraints should be
@@ -352,16 +376,16 @@ func validatePersistentDeclaration(body, want []byte, pv bool) bool {
 			switch typed := v.(type) {
 			case map[string]any:
 				if len(typed) != 0 {
-					return false
+					return mismatch
 				}
 			case []any:
 				if len(typed) != 0 {
-					return false
+					return mismatch
 				}
 			default:
-				return false
+				return mismatch
 			}
 		}
 	}
-	return true
+	return ""
 }
