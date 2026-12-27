@@ -40,6 +40,7 @@ func TestFailedLearnerCredentialCleanup(t *testing.T) {
 		listener        int
 		rejectedPath    string
 		unknownIdentity bool
+		missingCgroup   bool
 	}{
 		{name: "clear"},
 		{name: "api-listener", listener: 1},
@@ -49,6 +50,8 @@ func TestFailedLearnerCredentialCleanup(t *testing.T) {
 		{name: "symlink", rejectedPath: "symlink"},
 		{name: "hardlink", rejectedPath: "hardlink"},
 		{name: "moved-data", rejectedPath: "moved"},
+		{name: "missing-data", rejectedPath: "missing"},
+		{name: "missing-recorded-cgroup", missingCgroup: true},
 		{name: "unknown-identity", unknownIdentity: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -57,12 +60,14 @@ func TestFailedLearnerCredentialCleanup(t *testing.T) {
 			if e := os.WriteFile(foreign, []byte("foreign"), 0600); e != nil {
 				t.Fatal(e)
 			}
-			if tc.rejectedPath == "moved" {
+			if tc.rejectedPath == "moved" || tc.rejectedPath == "missing" {
 				if e := os.Rename(l.path("data"), l.path("old-data")); e != nil {
 					t.Fatal(e)
 				}
-				if e := os.Mkdir(l.path("data"), 0700); e != nil {
-					t.Fatal(e)
+				if tc.rejectedPath == "moved" {
+					if e := os.Mkdir(l.path("data"), 0700); e != nil {
+						t.Fatal(e)
+					}
 				}
 			} else if tc.rejectedPath != "" {
 				if e := os.Remove(l.path("data/kubeconfig")); e != nil {
@@ -81,6 +86,9 @@ func TestFailedLearnerCredentialCleanup(t *testing.T) {
 			if tc.unknownIdentity {
 				s.ServerInvocation = ""
 			}
+			if tc.missingCgroup {
+				s.ServerCGroup = ""
+			}
 			calls := 0
 			e := failedLearnerCredentialCleanup(l, s, func(port int) (bool, error) {
 				calls++
@@ -92,6 +100,9 @@ func TestFailedLearnerCredentialCleanup(t *testing.T) {
 				}
 				return calls == tc.listener, nil
 			})
+			if (tc.unknownIdentity || tc.missingCgroup) && calls != 0 {
+				t.Fatal("port probes ran without recorded identity")
+			}
 			success := tc.name == "clear"
 			if success != (e == nil) {
 				t.Fatalf("cleanup outcome: %v", e)
@@ -113,7 +124,7 @@ func TestFailedLearnerCredentialCleanup(t *testing.T) {
 				}
 			}
 			pki := "data/pki"
-			if tc.rejectedPath == "moved" {
+			if tc.rejectedPath == "moved" || tc.rejectedPath == "missing" {
 				pki = "old-data/pki"
 			}
 			if b, err := os.ReadFile(l.path(pki)); err != nil || string(b) != "synthetic" {
@@ -176,4 +187,109 @@ func TestFailedLearnerReadinessCleanup(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Integration paths use the same real localhost listener observation as the
+// production cleanup. Do not infer absence from an unavailable proc fixture.
+func requireCleanupFreePorts(t *testing.T, s *State) {
+	t.Helper()
+	for _, p := range []int{s.APIPort, s.DemoPort} {
+		if found, e := loopbackState(p); e != nil || found {
+			t.Skipf("test host cannot establish a free selected port: %v", e)
+		}
+	}
+}
+func requireNoManagedExports(t *testing.T, l *location) {
+	t.Helper()
+	for _, p := range []string{"data/kubeconfig", learnerCredentialName, ".learner-stage-0123456789abcdef0123456789abcdef", "kubeconfig.json"} {
+		if _, e := os.Lstat(l.path(p)); !os.IsNotExist(e) {
+			t.Fatalf("managed export still exists: %s: %v", p, e)
+		}
+	}
+	for _, p := range []string{"state.json", ".nixnetes-data-owner", "server.log", "data/pki"} {
+		if _, e := os.Stat(l.path(p)); e != nil {
+			t.Fatalf("retained state missing: %s: %v", p, e)
+		}
+	}
+}
+
+// A refusal after the first successful unlink is neither transactional nor
+// proof of revocation. Keep the original error and disclose partial removal.
+func TestFailedLearnerCleanupRefusalPreservesCause(t *testing.T) {
+	l, s := failedLearnerFixture(t)
+	requireCleanupFreePorts(t, s)
+	target := filepath.Join(t.TempDir(), "outside")
+	if e := os.WriteFile(target, []byte("external"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.Remove(l.path(learnerCredentialName)); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.Symlink(target, l.path(learnerCredentialName)); e != nil {
+		t.Fatal(e)
+	}
+	cause := errors.New("original readiness error")
+	e := learnerFailureAfterStop(l, s, "exact unit stopped", cause)
+	if !errors.Is(e, cause) || !strings.Contains(e.Error(), "cleanup unconfirmed") || !strings.Contains(e.Error(), "some managed credential files may already be gone") || !strings.Contains(e.Error(), "admin export may remain") {
+		t.Fatalf("lost failure or partial cleanup disclosure: %v", e)
+	}
+	if _, e := os.Lstat(l.path("data/kubeconfig")); !os.IsNotExist(e) {
+		t.Fatal("expected first export already absent", e)
+	}
+	if _, e := os.Lstat(l.path("kubeconfig.json")); e != nil {
+		t.Fatal("admin export unexpectedly absent", e)
+	}
+	if b, e := os.ReadFile(target); e != nil || string(b) != "external" {
+		t.Fatal("outside target changed", e)
+	}
+	for _, p := range []string{".learner-stage-0123456789abcdef0123456789abcdef", "state.json", ".nixnetes-data-owner", "server.log", "data/pki"} {
+		if _, e := os.Stat(l.path(p)); e != nil {
+			t.Fatal("lost retained state", p, e)
+		}
+	}
+}
+
+func TestFailedLearnerCleanupAlreadyAbsent(t *testing.T) {
+	l, s := failedLearnerFixture(t)
+	requireCleanupFreePorts(t, s)
+	for _, p := range []string{"data/kubeconfig", learnerCredentialName, ".learner-stage-0123456789abcdef0123456789abcdef", "kubeconfig.json"} {
+		if e := os.Remove(l.path(p)); e != nil {
+			t.Fatal(e)
+		}
+	}
+	cause := errors.New("original cancellation")
+	e := learnerFailureAfterStop(l, s, "startup canceled", cause)
+	if !errors.Is(e, cause) || !strings.Contains(e.Error(), "no managed learner or admin credential exports remain") || !strings.Contains(e.Error(), "retained PKI not revoked") || strings.Contains(e.Error(), "exports removed") {
+		t.Fatalf("incorrect absence report: %v", e)
+	}
+	requireNoManagedExports(t, l)
+}
+
+// Exercise the actual recordLaunched failure path, not just the helper.
+// A fake observed canonical unit fails its resource cap verification and
+// must be stopped and have its managed credential exports cleaned.
+func TestFailedLearnerPostLaunchCapCheckCleanup(t *testing.T) {
+	l, s := failedLearnerFixture(t)
+	requireCleanupFreePorts(t, s)
+	m, stop := fakeBusyManager(t, s)
+	m.cgroupRoot = t.TempDir()
+	cg := filepath.Join(m.cgroupRoot, s.ServerCGroup)
+	if e := os.MkdirAll(cg, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(filepath.Join(cg, "memory.swap.max"), []byte("max\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	s.ServerCGroup = "" // recordLaunched must persist the actual observed group first.
+	e := recordLaunched(m, l, s)
+	if e == nil || !strings.Contains(e.Error(), "swap cap differs") || !strings.Contains(e.Error(), "exact owned unit stopped") || !strings.Contains(e.Error(), "no managed learner or admin credential exports remain") {
+		t.Fatalf("post-launch failure not cleaned: %v", e)
+	}
+	if s.ServerCGroup == "" {
+		t.Fatal("observed group not recorded")
+	}
+	if _, e = os.Stat(stop); e != nil {
+		t.Fatal("owned fixture not stopped", e)
+	}
+	requireNoManagedExports(t, l)
 }

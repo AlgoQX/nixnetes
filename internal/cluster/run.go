@@ -813,9 +813,9 @@ func learnerFailureAfterStop(l *location, s *State, outcome string, cause error)
 		return fmt.Errorf("%s; %w", outcome, cause)
 	}
 	if e := failedLearnerCredentialCleanup(l, s, loopbackState); e != nil {
-		return fmt.Errorf("%s; learner credential cleanup unconfirmed: %v; %w", outcome, e, cause)
+		return fmt.Errorf("%s; learner credential cleanup unconfirmed: %v; some managed credential files may already be gone and an admin export may remain; %w", outcome, e, cause)
 	}
-	return fmt.Errorf("%s; managed learner and admin credential exports removed (retained PKI not revoked); %w", outcome, cause)
+	return fmt.Errorf("%s; no managed learner or admin credential exports remain (retained PKI not revoked); %w", outcome, cause)
 }
 
 // A transient unit has already been launched and its invocation was

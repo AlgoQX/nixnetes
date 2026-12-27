@@ -144,10 +144,18 @@ For a fresh experimental learner startup, after the exact observed generation
 is stopped and both selected ports are confirmed free of listeners, the CLI
 attempts anchored removal of its managed learner and admin credential exports.
 An unknown identity, uncertain stop, listener, invalid data ownership or
-unsafe linked credential causes cleanup to be reported as unconfirmed; state
-and logs are retained for inspection and explicit down/purge. The original
-startup failure or cancellation is preserved; this is not certificate/key
-revocation, deletion of retained PKI, or a claim about externally copied keys.
+unsafe linked credential causes cleanup to be reported as unconfirmed; some
+managed files may already be gone and an admin export may remain. The success
+message reports that no managed exports remain, including when there was
+nothing to remove. State and logs are retained for inspection; explicit
+`down` or `down --purge` uses the existing ownership and credential checks
+and may refuse again. Safely review the exact managed paths and stop identity
+before any manually authorized removal; never follow unexpected links,
+force-unlock the state, or blindly delete directories. An abruptly killed
+CLI cannot run this failure cleanup; stale exports may remain and require
+the same explicit stop and safe review. The original startup failure or
+cancellation is preserved; this is not certificate/key revocation,
+deletion of retained PKI, or a claim about externally copied keys.
 The learner profile rejects state under private namespace masks
 `/var`, `/tmp` and `/run`. If the real home is beneath `/var/home`,
 select an existing privately owned 0700 directory on a real unmasked path
