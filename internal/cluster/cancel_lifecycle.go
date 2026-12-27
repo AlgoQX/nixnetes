@@ -75,14 +75,14 @@ func busyStatus(ctx context.Context, m manager, o options, out io.Writer) error 
 	}
 	if g.absent {
 		fmt.Fprintln(out, "lifecycle operation active; target state not observed")
-		return nil
+		return errLifecycleBusy
 	}
 	if running {
 		fmt.Fprintln(out, "lifecycle operation active; current exact unit observed (readiness not verified)")
 	} else {
 		fmt.Fprintln(out, "lifecycle operation active; target unit observed inactive (snapshot only)")
 	}
-	return nil
+	return errLifecycleBusy
 }
 func waitBusyDown(ctx context.Context, m manager, o options, out io.Writer) error {
 	initial, active, e := snapshotTarget(ctx, m, o)
@@ -119,7 +119,7 @@ func waitLatchedDown(ctx context.Context, m manager, o options, out io.Writer, i
 		}
 		defer l.close()
 		if contextExpired(ctx) {
-			break
+			return errors.New("down budget expired after acquiring lifecycle lock; no stop attempted; retry")
 		}
 		s, e := l.read()
 		if errors.Is(e, os.ErrNotExist) {
@@ -144,5 +144,5 @@ func waitLatchedDown(ctx context.Context, m manager, o options, out io.Writer, i
 	if requested {
 		return errors.New("startup cancellation requested; down budget expired, serialized cleanup unconfirmed; retry")
 	}
-	return errors.New("down budget expired waiting for lifecycle lock; cleanup unconfirmed; retry")
+	return errors.New("down budget expired: lifecycle/command lock busy; finish the active command and retry; no concurrent stop attempted")
 }

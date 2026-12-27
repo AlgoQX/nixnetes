@@ -153,7 +153,10 @@ owned unit and retains state/logs; status reports the refusal without stopping.
 Diagnostic reasons are fixed and never include raw client stderr or credentials.
 
 While another lifecycle command holds the root-wide lock, status reports a
-read-only identity snapshot rather than asserting Ready. A down request
+read-only identity snapshot and exits nonzero (readiness not verified) rather than asserting Ready.
+A repeated up only checks health of an existing running generation; local
+probe refusal, cancellation or timeout never stops that existing unit.
+A down request
 may ask the exact starting invocation to cancel over a private local
 authenticated abstract Unix socket, then waits for the existing lifecycle
 lock. It does not bypass that lock or signal the CLI. Generation changes
@@ -165,6 +168,8 @@ If cancellation wins during an identity/probe failure, the terminal
 cancellation remains reported; mismatched identity forbids stopping, and
 uncertain cleanup stays explicitly unconfirmed with private state retained.
 Up may still need its separate bounded scoped-stop cleanup allowance.
+If another command (including kubectl) holds the lock beyond the down
+budget, down reports the busy lock and refuses concurrent stop.
 A timed-out cleanup reports uncertainty and preserves metadata; short
 local filesystem operations are not hard-real-time bounded.
 

@@ -76,7 +76,7 @@ func TestBusyStatusAndSerializedCancelDown(t *testing.T) {
 		t.Fatal(e)
 	}
 	var status bytes.Buffer
-	if e = busyStatus(context.Background(), m, o, &status); e != nil || !strings.Contains(status.String(), "readiness not verified") {
+	if e = busyStatus(context.Background(), m, o, &status); !errors.Is(e, errLifecycleBusy) || !strings.Contains(status.String(), "readiness not verified") {
 		l.close()
 		t.Fatal("busy status misreported", e)
 	}
@@ -420,5 +420,35 @@ ControlGroup=%s
 				}
 			}
 		})
+	}
+}
+
+func TestBusyDownWithoutStartupEndpointRetainsLockAndUnit(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "state")
+	l, e := openLocation(root, "trial", true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.close()
+	s := fixtureState(t, "trial")
+	if e = l.save(s); e != nil {
+		t.Fatal(e)
+	}
+	m, stop := fakeBusyManager(t, s)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	o := options{name: s.Name, root: root}
+	e = waitBusyDown(ctx, m, o, io.Discard)
+	if e == nil || !strings.Contains(e.Error(), "command lock busy") || !strings.Contains(e.Error(), "no concurrent stop attempted") {
+		t.Fatal("incorrect busy timeout", e)
+	}
+	if _, e = os.Stat(stop); !os.IsNotExist(e) {
+		t.Fatal("stop bypassed active lock")
+	}
+	if other, e := openLocation(root, "trial", false); !errors.Is(e, errLifecycleBusy) {
+		if other != nil {
+			other.close()
+		}
+		t.Fatal("lock released while command active", e)
 	}
 }
