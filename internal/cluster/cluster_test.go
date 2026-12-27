@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -390,21 +391,120 @@ printf '%s\n' "$6" >> "$HOME/calls"
 	if e != nil || string(b) != "get\nwait\nrollout\n" {
 		t.Fatalf("unexpected commands: %q %v", b, e)
 	}
-	if e = os.WriteFile(binary, []byte(fake+"exec "+sleeper+" 5\n"), 0700); e != nil {
+	// Separate cancellation of a known-started process from the absolute
+	// deadline test. Slow VM scheduling may consume the entire parent
+	// deadline before kubectl is even spawned; requiring a fourth log
+	// entry in that case is an invalid assertion.
+	const healthyCalls = "get\nwait\nrollout\n"
+	const blockedCalls = healthyCalls + "get\n"
+	pidPath := l.path("data/client-home/blocked-pid")
+	assertReaped := func(pid int) {
+		t.Helper()
+		if pid <= 1 || syscall.Kill(pid, 0) != syscall.ESRCH {
+			t.Fatal("blocked standalone client still exists after return")
+		}
+	}
+	readPID := func() (int, bool) {
+		b, err := os.ReadFile(pidPath)
+		if err != nil || !bytes.HasSuffix(b, []byte("\n")) {
+			return 0, false
+		}
+		pid, err := strconv.Atoi(strings.TrimSuffix(string(b), "\n"))
+		return pid, err == nil && pid > 1
+	}
+	// Deliberately take longer than the old 120ms deadline to even
+	// reach the log statement; the cancel test must not race startup.
+	slowLog := strings.Replace(fake, "printf '%s\\n' \"$6\" >> \"$HOME/calls\"", "exec_delay=0.35\n"+sleeper+" \"$exec_delay\"\nprintf '%s\\n' \"$6\" >> \"$HOME/calls\"", 1)
+	if slowLog == fake {
+		t.Fatal("slow client fixture log anchor changed")
+	}
+	blocked := `printf '%s\n' "$$" > "$HOME/blocked-pid"
+` + "exec " + sleeper + " 5\n"
+	if e = os.WriteFile(binary, []byte(slowLog+blocked), 0700); e != nil {
 		t.Fatal(e)
 	}
-	ctx, cancel = context.WithTimeout(context.Background(), 120*time.Millisecond)
-	started := time.Now()
-	if ready, err := apiReady(ctx, l, s); ready || err != nil {
-		t.Fatal("slow client falsely ready")
+	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+	type probeResult struct {
+		ready bool
+		err   error
+	}
+	results := make(chan probeResult, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ready, err := apiReady(ctx, l, s)
+		results <- probeResult{ready, err}
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("blocked fixture did not terminate after cleanup")
+		}
+	}()
+	wait := time.NewTimer(5 * time.Second)
+	defer wait.Stop()
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	var blockedPID int
+	for blockedPID == 0 {
+		select {
+		case <-wait.C:
+			t.Fatal("slow client never reached its blocked request")
+		case early := <-results:
+			t.Fatalf("slow client returned before requested cancellation: %+v", early)
+		case <-poll.C:
+			pid, ok := readPID()
+			if !ok {
+				continue
+			}
+			calls, err := os.ReadFile(l.path("data/client-home/calls"))
+			if err != nil || string(calls) != blockedCalls {
+				t.Fatalf("unexpected commands at cancellation handshake: %q %v", calls, err)
+			}
+			blockedPID = pid
+		}
 	}
 	cancel()
+	select {
+	case result := <-results:
+		if result.ready || result.err != nil || ctx.Err() != context.Canceled {
+			t.Fatalf("canceled client falsely ready or refused: %+v", result)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled client did not terminate promptly")
+	}
+	<-done
+	assertReaped(blockedPID)
+	b, e = os.ReadFile(l.path("data/client-home/calls"))
+	if e != nil || string(b) != blockedCalls {
+		t.Fatalf("unexpected post-cancel calls: %q %v", b, e)
+	}
+
+	// Exercise a real short absolute deadline independently, retaining
+	// the original bound. Startup may legitimately be skipped entirely.
+	if e = os.Remove(pidPath); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(binary, []byte(fake+blocked), 0700); e != nil {
+		t.Fatal(e)
+	}
+	ctx, deadlineCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer deadlineCancel()
+	started := time.Now()
+	if ready, err := apiReady(ctx, l, s); ready || err != nil || ctx.Err() != context.DeadlineExceeded {
+		t.Fatal("slow client did not respect absolute parent deadline", ready, err, ctx.Err())
+	}
 	if time.Since(started) > time.Second {
 		t.Fatal("client exceeded absolute parent deadline")
 	}
 	b, e = os.ReadFile(l.path("data/client-home/calls"))
-	if e != nil || string(b) != "get\nwait\nrollout\nget\n" {
+	if e != nil || (string(b) != blockedCalls && string(b) != blockedCalls+"get\n") {
 		t.Fatalf("unexpected post-deadline calls: %q %v", b, e)
+	}
+	if pid, ok := readPID(); ok {
+		assertReaped(pid)
 	}
 	for _, p := range []string{"data/client-home", "data/client-home/cache", "data/client-home/config", "data/client-home/state"} {
 		st, e := os.Stat(l.path(p))
