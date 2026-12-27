@@ -140,6 +140,22 @@ or metadata save attempts scoped cleanup only if the exact recorded invocation
 can be verified; unknown/mismatched active identities are not adopted or
 killed. Cleanup uncertainty is reported and the state retained for inspection. Old experimental cluster
 state must be stopped/purged with its original profile before reuse.
+For a fresh experimental learner startup, after the exact observed generation
+is stopped and both selected ports are confirmed free of listeners, the CLI
+attempts anchored removal of its managed learner and admin credential exports.
+An unknown identity, uncertain stop, listener, invalid data ownership or
+unsafe linked credential causes cleanup to be reported as unconfirmed; state
+and logs are retained for inspection and explicit down/purge. The original
+startup failure or cancellation is preserved; this is not certificate/key
+revocation, deletion of retained PKI, or a claim about externally copied keys.
+The learner profile rejects state under private namespace masks
+`/var`, `/tmp` and `/run`. If the real home is beneath `/var/home`,
+select an existing privately owned 0700 directory on a real unmasked path
+with `--state-dir /home/your-user/nixnetes-state` (example only if that path
+really exists without symlinks), or set an explicit absolute `XDG_STATE_HOME`
+on such a path. Use the same state directory for status, down and purge.
+Do not use a symlink alias, automatic temporary fallback, or remount the host.
+If no suitable directory is available, the learner profile is unsupported.
 This correction is not independently runtime-tested yet.
 
 Config/data/logs/

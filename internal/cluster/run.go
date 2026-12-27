@@ -759,6 +759,41 @@ func serverArgs(l *location, s *State, rkstate string) []string {
 	return args
 }
 
+// Called only after the identity-verifying stop has succeeded, while the
+// lifecycle lock is held. An observed generation and its recorded cgroup
+// are required even when the manager now reports a collected unit.
+// The port probe must positively establish absence on both selected ports;
+// ambiguous observations never authorize nested credential access.
+func failedLearnerCredentialCleanup(l *location, s *State, probe func(int) (bool, error)) error {
+	if !validToken.MatchString(s.ServerInvocation) || s.ServerCGroup == "" {
+		return errors.New("exact learner generation identity unconfirmed")
+	}
+	for _, p := range []int{s.APIPort, s.DemoPort} {
+		found, e := probe(p)
+		if e != nil {
+			return e
+		}
+		if found {
+			return fmt.Errorf("selected port %d still listening", p)
+		}
+	}
+	// Preparation was complete for an observed generation. Missing/moved
+	// data is therefore a refusal, not evidence that exports are absent.
+	return l.removeCredentials(s, false)
+}
+
+// Preserve the primary failure and keep the ownership record, logs and
+// managed PKI intact. Unlinking exports is not revocation of copied keys.
+func learnerFailureAfterStop(l *location, s *State, outcome string, cause error) error {
+	if !s.Learner {
+		return fmt.Errorf("%s; %w", outcome, cause)
+	}
+	if e := failedLearnerCredentialCleanup(l, s, loopbackState); e != nil {
+		return fmt.Errorf("%s; learner credential cleanup unconfirmed: %v; %w", outcome, e, cause)
+	}
+	return fmt.Errorf("%s; managed learner and admin credential exports removed (retained PKI not revoked); %w", outcome, cause)
+}
+
 // A transient unit has already been launched and its invocation was
 // observed. If a subsequent observation/persistence fails, stop only the
 // exact known unit via the normal identity-verifying cleanup path. Do not
@@ -770,6 +805,9 @@ func recordLaunched(m manager, l *location, s *State) error {
 		}
 		if stopErr := m.stopped(s, false, 60*time.Second); stopErr != nil {
 			return fmt.Errorf("post-launch failure, scoped cleanup unconfirmed: %v; private state retained: %w", stopErr, cause)
+		}
+		if s.Learner {
+			return learnerFailureAfterStop(l, s, "post-launch failure, exact owned unit stopped; private state retained", cause)
 		}
 		return fmt.Errorf("post-launch failure, exact owned unit stopped; private state retained: %w", cause)
 	}
@@ -816,6 +854,13 @@ func finishReadinessFailure(m manager, l *location, s *State, gate *readinessGat
 			return fmt.Errorf("startup canceled; scoped cleanup unconfirmed: %v; private state retained: %w", stopErr, cause)
 		}
 		return fmt.Errorf("readiness failed; scoped cleanup unconfirmed: %v; private state retained: %w", stopErr, cause)
+	}
+	if s.Learner {
+		outcome := fmt.Sprintf("readiness failed; exact owned unit stopped; state/log retained; see %s", l.path("server.log"))
+		if terminal == canceled {
+			outcome = "startup canceled; exact owned unit stopped; private state retained"
+		}
+		return learnerFailureAfterStop(l, s, outcome, cause)
 	}
 	if terminal == canceled {
 		return fmt.Errorf("startup canceled; exact owned unit stopped; private state retained: %w", cause)
