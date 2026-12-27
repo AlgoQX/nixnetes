@@ -38,6 +38,7 @@ up accepts --api-port 16443 --demo-port 18080 --memory 2048 --swap-memory 0 --co
            --tasks-max 2048 --pod-max-pids 128 --max-pods 10
            --timeout 300s; --timing emits opt-in stderr milestone JSON.
            --experimental-low-memory permits 1024–2047 MiB only for benchmarks.
+           --experimental-cold-flannel-gate requires a fresh cluster and forbids reuse.
 down accepts --timeout 60s --force (abrupt owned unit kill) --purge (delete managed data).
 `
 
@@ -48,6 +49,7 @@ type options struct {
 	lowMemory, force, purge           bool
 	pidLimits                         pidLimits
 	timingEnabled                     bool
+	coldFlannelGate                   bool
 	timing                            *phaseTiming
 }
 type runtimeConfig struct{ client, version, image, manifest, launcher, airgap string }
@@ -69,6 +71,7 @@ func parse(cmd string, args []string, errout io.Writer) (options, []string, erro
 		f.IntVar(&o.pidLimits.MaxPods, "max-pods", defaultPIDLimits.MaxPods, "maximum pods including system pods")
 		f.DurationVar(&o.timeout, "timeout", 300*time.Second, "readiness timeout")
 		f.BoolVar(&o.lowMemory, "experimental-low-memory", false, "unsupported experiments only")
+		f.BoolVar(&o.coldFlannelGate, "experimental-cold-flannel-gate", false, "cold-only scheduling gate; research, no reuse")
 		f.BoolVar(&o.timingEnabled, "timing", false, "emit redacted monotonic up milestone JSON on stderr")
 	}
 	if cmd == "down" {
@@ -516,6 +519,9 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		// created by the historical embedded-K3s profile.
 		return downContext(ctx, m, l, s, o, out)
 	}
+	if s.ColdFlannelNonce != "" && !s.ColdFlannelReleased {
+		return errors.New("experimental cold gate was not confirmed; inspect or explicitly down --purge")
+	}
 	if e = verifyPinnedClient(s.Client, os.Getenv("NIXNETES_CLIENT")); e != nil {
 		return e
 	}
@@ -692,7 +698,11 @@ func prepare(l *location, s *State, r runtimeConfig) (string, error) {
 	return os.MkdirTemp(l.path("data"), "rk-")
 }
 func serverArgs(l *location, s *State, rkstate string) []string {
-	return []string{s.Launcher, l.path("data"), strconv.Itoa(s.APIPort), strconv.Itoa(s.DemoPort), "nn-" + s.Token[:12], rkstate, strconv.Itoa(s.PIDLimits.TasksMax), strconv.Itoa(s.PIDLimits.PodMaxPIDs), strconv.Itoa(s.PIDLimits.MaxPods)}
+	args := []string{s.Launcher, l.path("data"), strconv.Itoa(s.APIPort), strconv.Itoa(s.DemoPort), "nn-" + s.Token[:12], rkstate, strconv.Itoa(s.PIDLimits.TasksMax), strconv.Itoa(s.PIDLimits.PodMaxPIDs), strconv.Itoa(s.PIDLimits.MaxPods)}
+	if s.ColdFlannelNonce != "" {
+		args = append(args, s.ColdFlannelNonce)
+	}
+	return args
 }
 
 // A transient unit has already been launched and its invocation was
@@ -780,11 +790,22 @@ func up(interrupt context.Context, m manager, l *location, o options, r runtimeC
 			return e
 		}
 		s = &State{Schema: schema, Name: o.name, Runtime: r.version, Client: r.client, Launcher: r.launcher, Backend: "outer-stock-experimental", APIPort: o.api, DemoPort: o.demo, Memory: o.memory, SwapMiB: &o.swapMiB, Cores: o.cores, PIDLimits: &o.pidLimits, Token: hex.EncodeToString(b)}
+		if o.coldFlannelGate {
+			if r.version != "1.35.10+k3s1" && r.version != "1.36.6+k3s1" {
+				return errors.New("cold flannel research gate is limited to the two reviewed K3s versions")
+			}
+			if _, e = rand.Read(b); e != nil {
+				return e
+			}
+			s.ColdFlannelNonce = hex.EncodeToString(b)
+		}
 		if e = l.save(s); e != nil {
 			return e
 		}
 	} else if e != nil {
 		return e
+	} else if o.coldFlannelGate || s.ColdFlannelNonce != "" {
+		return errors.New("cold flannel research gate forbids existing state; inspect or down --purge, then choose a fresh cluster")
 	}
 	if s.Client != r.client || s.Launcher != r.launcher || s.Backend != "outer-stock-experimental" || s.Runtime != r.version || s.APIPort != o.api || s.DemoPort != o.demo || s.Memory != o.memory || s.SwapMiB == nil || *s.SwapMiB != o.swapMiB || s.Cores != o.cores || s.PIDLimits == nil || *s.PIDLimits != o.pidLimits {
 		return errors.New("reuse same profile/resources or choose a new name; legacy uncapped state must be stopped and purged before reuse")
@@ -880,6 +901,9 @@ func finishCheckFailure(m manager, l *location, s *State, gate *readinessGate, c
 	return fmt.Errorf("health check failed; existing cluster not stopped by this command; inspect status/logs or use explicit down: %w", cause)
 }
 func waitReadiness(interrupt context.Context, m manager, l *location, s *State, o options, out io.Writer, launchedHere bool) error {
+	if o.coldFlannelGate && (!launchedHere || !validToken.MatchString(s.ColdFlannelNonce) || s.ColdFlannelReleased) {
+		return errors.New("cold gate requires a fresh owned invocation")
+	}
 	gate, ctx, joinInterrupt := newInterruptibleReadinessGate(interrupt, o.timeout)
 	defer joinInterrupt()
 	if gate.result() == canceled {
@@ -891,6 +915,7 @@ func waitReadiness(interrupt context.Context, m manager, l *location, s *State, 
 	}
 	closeController := func() { gate.cancel(); endpoint.close() }
 	defer closeController()
+	flannelReleased := !o.coldFlannelGate
 	for !contextExpired(ctx) {
 		u, e := m.showContext(ctx, s.serverUnit())
 		if e != nil {
@@ -916,8 +941,15 @@ func waitReadiness(interrupt context.Context, m manager, l *location, s *State, 
 		if err != nil {
 			return finishCheckFailure(m, l, s, gate, endpoint.close, fmt.Errorf("unsafe demo listener: %w", err), true, launchedHere)
 		}
+		if !flannelReleased && apiLoop {
+			var allowStop bool
+			flannelReleased, allowStop, e = releaseColdFlannelGate(ctx, m, l, s)
+			if e != nil {
+				return finishCheckFailure(m, l, s, gate, endpoint.close, e, allowStop, launchedHere)
+			}
+		}
 		probeReady := false
-		if apiLoop && demoLoop {
+		if flannelReleased && apiLoop && demoLoop {
 			probeReady, e = apiReadyWithTiming(ctx, l, s, o.timing)
 			if e != nil {
 				return finishCheckFailure(m, l, s, gate, endpoint.close, e, true, launchedHere)

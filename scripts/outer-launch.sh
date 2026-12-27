@@ -1,8 +1,12 @@
 # Sourced into a Nix-pinned shell executable; invoked only by owned user unit.
 set -euo pipefail
 fail(){ printf 'nixnetes outer: %s\n' "$*" >&2; exit 1; }
-[ "$#" -eq 8 ] || fail 'invalid launcher arguments'
+[[ "$#" -eq 8 || "$#" -eq 9 ]] || fail 'invalid launcher arguments'
 data=$1; api=$2; demo=$3; node=$4; rkstate=$5; tasks=$6; podpids=$7; maxpods=$8
+cold_nonce=${9:-}
+[[ "$#" -eq 8 || "$cold_nonce" =~ ^[0-9a-f]{32}$ ]] || fail 'invalid cold gate nonce'
+cold_args=()
+[[ -z "$cold_nonce" ]] || cold_args+=("$cold_nonce")
 [[ "$data" = /* && "$(readlink -f -- "$data")" = "$data" && -d "$data" && ! -L "$data" ]] || fail 'noncanonical managed data'
 [[ "$data" != /run && "$data" != /run/* ]] || fail 'managed data must be outside the isolated runtime mount'
 [[ "$rkstate" = "$data"/rk-* && "$(readlink -f -- "$rkstate")" = "$rkstate" && -d "$rkstate" && ! -L "$rkstate" ]] || fail 'invalid private RootlessKit state'
@@ -38,4 +42,4 @@ exec "$NIXNETES_ROOTLESSKIT" --state-dir="$rkstate" --net=none --port-driver=bui
   -p "127.0.0.1:$api:6443/tcp" -p "127.0.0.1:$demo:30080/tcp" \
   --copy-up=/etc --copy-up=/run --copy-up=/var/lib --copy-up=/var/log \
   --pidns --cgroupns --utsns --ipcns --evacuate-cgroup2=evac \
-  -- "$NIXNETES_INNER" "$data" "$node" "$hostnet" "$hostmnt" "$hostuser" "$hostpid" "$tasks" "$podpids" "$maxpods"
+  -- "$NIXNETES_INNER" "$data" "$node" "$hostnet" "$hostmnt" "$hostuser" "$hostpid" "$tasks" "$podpids" "$maxpods" "${cold_args[@]}"

@@ -18,24 +18,26 @@ const schema = 4
 var validName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
 
 type State struct {
-	Schema           int        `json:"schema"`
-	Name             string     `json:"name"`
-	Runtime          string     `json:"runtime"`
-	Client           string     `json:"client"`
-	Launcher         string     `json:"launcher"`
-	Backend          string     `json:"backend"`
-	APIPort          int        `json:"api_port"`
-	DemoPort         int        `json:"demo_port"`
-	Memory           int        `json:"memory_mib"`
-	SwapMiB          *int       `json:"swap_mib,omitempty"`
-	Cores            int        `json:"cores"`
-	PIDLimits        *pidLimits `json:"pid_limits,omitempty"`
-	Token            string     `json:"token"`
-	ServerInvocation string     `json:"server_invocation"`
-	ServerCGroup     string     `json:"server_cgroup"`
-	DataDev          uint64     `json:"data_dev"`
-	DataInode        uint64     `json:"data_inode"`
-	MappingDigest    string     `json:"mapping_digest"`
+	Schema              int        `json:"schema"`
+	Name                string     `json:"name"`
+	Runtime             string     `json:"runtime"`
+	Client              string     `json:"client"`
+	Launcher            string     `json:"launcher"`
+	Backend             string     `json:"backend"`
+	APIPort             int        `json:"api_port"`
+	DemoPort            int        `json:"demo_port"`
+	Memory              int        `json:"memory_mib"`
+	SwapMiB             *int       `json:"swap_mib,omitempty"`
+	Cores               int        `json:"cores"`
+	PIDLimits           *pidLimits `json:"pid_limits,omitempty"`
+	Token               string     `json:"token"`
+	ServerInvocation    string     `json:"server_invocation"`
+	ServerCGroup        string     `json:"server_cgroup"`
+	DataDev             uint64     `json:"data_dev"`
+	DataInode           uint64     `json:"data_inode"`
+	MappingDigest       string     `json:"mapping_digest"`
+	ColdFlannelReleased bool       `json:"cold_flannel_released,omitempty"`
+	ColdFlannelNonce    string     `json:"cold_flannel_nonce,omitempty"`
 }
 
 var validToken = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -207,6 +209,9 @@ func (l *location) read() (*State, error) {
 	}
 	// Legacy state with no explicit PID budget remains readable only so
 	// down/purge can clean the exact owned unit. Up and live reads fail closed.
+	if (s.ColdFlannelNonce != "" && !validToken.MatchString(s.ColdFlannelNonce)) || (s.ColdFlannelReleased && s.ColdFlannelNonce == "") {
+		return nil, errors.New("invalid experimental cold gate nonce")
+	}
 	if s.PIDLimits != nil {
 		if e := s.PIDLimits.validate(); e != nil {
 			return nil, errors.New("invalid stored PID budget")

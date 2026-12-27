@@ -1,8 +1,10 @@
 # Runs as namespace root only after independently establishing isolation.
 set -euo pipefail
 fail(){ printf 'nixnetes inner: %s\n' "$*" >&2; exit 1; }
-[ "$#" -eq 9 ] || fail 'invalid inner arguments'
+[[ "$#" -eq 9 || "$#" -eq 10 ]] || fail 'invalid inner arguments'
 data=$1; node=$2; hostnet=$3; hostmnt=$4; hostuser=$5; hostpid=$6; tasks=$7; podpids=$8; maxpods=$9
+cold_nonce=${10:-}
+[[ "$#" -eq 9 || "$cold_nonce" =~ ^[0-9a-f]{32}$ ]] || fail 'invalid cold gate nonce'
 [[ "$data" = /* && "$(readlink -f -- "$data")" = "$data" && -d "$data" && ! -L "$data" ]] || fail 'noncanonical managed data'
 [[ "$data" != /run && "$data" != /run/* ]] || fail 'managed data must be outside the isolated runtime mount'
 [[ "$(stat -c '%a:%u' -- "$data")" = 700:0 ]] || fail 'managed data must be namespace-root-owned mode 0700'
@@ -207,6 +209,59 @@ export XDG_CONFIG_DIRS="$XDG_CONFIG_HOME" XDG_DATA_DIRS="$XDG_DATA_HOME"
 install_offline_resolver
 resolver=/etc/resolv.conf
 export GODEBUG=netdns=go
+# Experimental cold-only watcher. The freshly mounted /run was proven empty
+# before trusted runtime startup; no user workload is scheduled yet. Produce
+# only a nonce-bound metadata observation, never create or source subnet.env.
+cold_args=()
+if [[ -n "$cold_nonce" ]]; then
+  subnet=/run/flannel/subnet.env
+  marker="$data/.cold-flannel-evidence"
+  [[ ! -e "$subnet" && ! -L "$subnet" && ! -e "$marker" && ! -L "$marker" ]] || fail 'cold gate requires fresh subnet and marker'
+  run_identity="$(stat -Lc '%d:%i' -- /run)" || fail 'cannot identify cold gate runtime'
+  cold_args=("--node-taint=nixnetes.io/cold-flannel=$cold_nonce:NoSchedule")
+  (
+    # The service lifetime bounds this helper too. Stop after at most
+    # 1500 iterations (300 s of sleeps) even if the file never appears.
+    watcher_pid=$BASHPID
+    for (( attempt=0; attempt<1500; attempt++ )); do
+      if [[ -L "$subnet" ]]; then fail 'linked cold gate subnet'; fi
+      if [[ -e "$subnet" ]]; then
+        [[ "$(readlink /proc/self/ns/net)" = "$childnet" && "$(readlink /proc/self/ns/mnt)" = "$childmnt" && "$(stat -Lc '%d:%i' -- /run)" = "$run_identity" ]] || fail 'cold gate namespace changed'
+        runtime_aliases "$run_identity"
+        [[ -f "$subnet" && ! -L /run/flannel && "$(readlink -f -- "$subnet")" = "$subnet" ]] || fail 'noncanonical cold gate subnet'
+        active_mount "$subnet" /run tmpfs fresh
+        exec {subfd}< "$subnet" || fail 'cannot open cold gate subnet'
+        # Compare the actual open descriptor mount ID to the active
+        # private runtime directory, not another path-based lookup.
+        exec {runfd}< /run || fail 'cannot open cold gate runtime'
+        file_mid="$(grep '^mnt_id:' "/proc/$watcher_pid/fdinfo/$subfd")" || fail 'cold gate subnet mount ID unavailable'
+        run_mid="$(grep '^mnt_id:' "/proc/$watcher_pid/fdinfo/$runfd")" || fail 'cold gate runtime mount ID unavailable'
+        exec {runfd}<&-
+        [[ "$file_mid" = "$run_mid" && "$file_mid" =~ ^mnt_id:[[:space:]]+[0-9]+$ ]] || fail 'cold gate descriptor mount mismatch'
+        [[ "$(stat -Lc '%d:%i' -- "$subnet")" = "$(stat -Lc '%d:%i' -- "/proc/$watcher_pid/fd/$subfd")" ]] || fail 'cold gate subnet inode changed'
+        meta="$(stat -Lc '%u:%a:%h:%s' -- "/proc/$watcher_pid/fd/$subfd")" || fail 'cold gate subnet metadata unreadable'
+        [[ "$meta" =~ ^0:644:1:([1-9][0-9]{0,2})$ ]] || fail 'unsafe cold gate subnet metadata'
+        mtu_line="$(ip -o link show dev dummy0)" || fail 'cold gate interface missing'
+        [[ "$mtu_line" != *$'\n'* && "$mtu_line" =~ [[:space:]]mtu[[:space:]]([0-9]+)[[:space:]] ]] || fail 'cold gate MTU unavailable'
+        mtu="${BASH_REMATCH[1]}"
+        # Store only bounded, data-only text via atomically published mode
+        # 0600 marker. The host validates all four keys and exact CIDRs.
+        tmp="$(mktemp "$data/.cold-flannel.XXXXXXXX")" || fail 'cannot create cold gate marker'
+        trap 'rm -f -- "$tmp"' EXIT
+        [[ ! -e "$marker" && ! -L "$marker" ]] || fail 'cold gate marker unexpectedly exists'
+        { printf 'nonce=%s\ninterface_mtu=%s\n' "$cold_nonce" "$mtu"; head -c 1000 <&$subfd; } > "$tmp"
+        [[ "$(stat -Lc '%d:%i' -- "$subnet")" = "$(stat -Lc '%d:%i' -- "/proc/$watcher_pid/fd/$subfd")" && "$(stat -Lc '%u:%a:%h:%s' -- "/proc/$watcher_pid/fd/$subfd")" = "$meta" ]] || fail 'cold gate subnet changed during observation'
+        exec {subfd}<&-
+        [[ "$(stat -c '%a:%u:%h' -- "$tmp")" = 600:0:1 ]] || fail 'unsafe cold gate marker'
+        mv -T -- "$tmp" "$marker"
+        printf 'nixnetes research: private flannel metadata observed\n'
+        exit 0
+      fi
+      sleep 0.2
+    done
+    fail 'cold gate subnet observation timed out'
+  ) &
+fi
 exec "$NIXNETES_K3S" server --config "$data/config.yaml" --data-dir "$data/k3s" \
   --write-kubeconfig "$data/kubeconfig" --write-kubeconfig-mode 0600 --resolv-conf "$resolver" \
   --disable traefik,servicelb,metrics-server,local-storage --disable-network-policy --disable-helm-controller \
@@ -214,4 +269,4 @@ exec "$NIXNETES_K3S" server --config "$data/config.yaml" --data-dir "$data/k3s" 
   --snapshotter overlayfs --tls-san 127.0.0.1 \
   --kubelet-arg=cgroups-per-qos=true --kubelet-arg="pod-max-pids=$podpids" --kubelet-arg="max-pods=$maxpods" \
   --kubelet-arg=feature-gates=KubeletInUserNamespace=true --kube-proxy-arg=conntrack-max-per-core=0 \
-  --kube-proxy-arg=masquerade-all=true
+  --kube-proxy-arg=masquerade-all=true "${cold_args[@]}"
