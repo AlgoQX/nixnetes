@@ -61,7 +61,7 @@ Credential export and teardown anchor the cluster/data directories with
 relative no-follow opens, verify the recorded data inode/device and
 ownership marker, and use descriptor-relative read, replace and unlink.
 A changed or linked data path retains metadata and refuses nested access.
-Attached/bundled shorthand flags are not accepted; use separate flags and values. Host
+Attached/bundled shorthand flags or underscores in long option names are not accepted; use canonical flags and separate values. Host
 plugins, external editor and kuberc preferences are disabled. The
 readiness client runs the executable directly without a shell. Its process
 deadline cancels the direct command; arbitrary descendant/plugin process
@@ -70,7 +70,10 @@ cleanup checks. Concurrent modification by another process with the same
 host UID and malicious manifests remain outside this project's threat
 model. The overall readiness
 deadline bounds subprocesses and the HTTP check; timeout performs the
-owned-unit stop and retains diagnostic state. Old experimental cluster
+owned-unit stop and retains diagnostic state. A failed post-launch observation
+or metadata save attempts scoped cleanup only if the exact recorded invocation
+can be verified; unknown/mismatched active identities are not adopted or
+killed. Cleanup uncertainty is reported and the state retained for inspection. Old experimental cluster
 state must be stopped/purged with its original profile before reuse.
 This correction is not independently runtime-tested yet.
 

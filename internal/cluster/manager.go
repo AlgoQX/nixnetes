@@ -175,6 +175,9 @@ func (m manager) stopped(s *State, force bool, timeout time.Duration) error {
 	if !u.running() {
 		return cgroupEmpty(group)
 	}
+	if !validToken.MatchString(expected) {
+		return errors.New("active unit invocation not recorded; stop refused, private state retained for inspection")
+	}
 	if force {
 		if _, e = m.call(5*time.Second, m.ctl, "--user", "kill", "--kill-whom=all", "--signal=SIGKILL", "--", name); e != nil {
 			return e

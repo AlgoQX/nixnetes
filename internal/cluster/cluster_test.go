@@ -146,12 +146,12 @@ func TestStateGuard(t *testing.T) {
 	}
 }
 func TestArgumentProtection(t *testing.T) {
-	for _, args := range [][]string{{"get", "pods", "--server=x"}, {"get", "--kubeconfig", "/home/user/config"}, {"config", "view"}, {"get", "-shttps://evil"}, {"get", "-Ashttps://evil"}, {"get", "--context=x"}, {"get", "--cache-dir=/tmp/unsafe"}, {"get", "--kuberc=/tmp/unsafe"}, {"plugin", "list"}, {"edit", "pod"}, {"kustomize", "--enable-exec"}, {"kuberc", "view"}, {"--namespace", "default", "edit", "pod"}} {
+	for _, args := range [][]string{{"get", "pods", "--server=x"}, {"get", "--kubeconfig", "/home/user/config"}, {"config", "view"}, {"get", "-shttps://evil"}, {"get", "-Ashttps://evil"}, {"get", "--context=x"}, {"get", "--cache-dir=/tmp/unsafe"}, {"get", "--cache_dir=/tmp/unsafe"}, {"get", "--client_key=/tmp/unsafe"}, {"get", "--request_timeout=1s"}, {"get", "--kuberc=/tmp/unsafe"}, {"plugin", "list"}, {"edit", "pod"}, {"kustomize", "--enable-exec"}, {"kuberc", "view"}, {"--namespace", "default", "edit", "pod"}} {
 		if validateKubectlArgs(args) == nil {
 			t.Fatalf("accepted: %v", args)
 		}
 	}
-	if validateKubectlArgs([]string{"get", "pods", "-A"}) != nil {
+	if validateKubectlArgs([]string{"get", "pods", "-A", "--selector=app=my_app"}) != nil {
 		t.Fatal("valid command rejected")
 	}
 	for _, args := range [][]string{{"--name", "../x"}, {"--api-port", "80"}, {"--api-port", "18080"}, {"--memory", "1"}, {"--cores", "0"}, {"--state-dir", "relative"}} {
@@ -676,5 +676,79 @@ func TestMissingStoppedCredentials(t *testing.T) {
 	}
 	if e = l.removeCredentials(s, true); e == nil {
 		t.Fatal("unrecorded marker accepted")
+	}
+}
+
+func TestPostLaunchFailureScopedRecovery(t *testing.T) {
+	bash, e := exec.LookPath("bash")
+	if e != nil {
+		t.Skip("bash unavailable")
+	}
+	for _, mode := range []string{"show-failure", "save-failure", "unrelated", "unknown-invocation"} {
+		t.Run(mode, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "state")
+			l, e := openLocation(root, "trial", true)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer l.close()
+			s := &State{Token: "0123456789abcdef0123456789abcdef", ServerInvocation: "abcdef0123456789abcdef0123456789"}
+			// Force save failure by making the target an existing directory,
+			// not by modifying the real filesystem outside this fixture.
+			if mode == "save-failure" {
+				if e = os.Mkdir(l.path("state.json"), 0700); e != nil {
+					t.Fatal(e)
+				}
+			}
+			testdir := t.TempDir()
+			fake := filepath.Join(testdir, "systemctl")
+			observed := filepath.Join(testdir, "observed")
+			stopped := filepath.Join(testdir, "stopped")
+			cg := "/user.slice/nixnetes-test-fixture/" + s.serverUnit()
+			script := "#!" + bash + "\n" + fmt.Sprintf("MODE=%q\nOBSERVED=%q\nSTOPPED=%q\nDESC=%q\nINVOCATION=%q\nCGROUP=%q\n", mode, observed, stopped, s.description(), s.ServerInvocation, cg) + `set -eu
+if [[ "$2" == stop ]]; then
+    printf 'stop' > "$STOPPED"
+    exit
+fi
+[[ "$2" == show ]] || exit 90
+if [[ -e "$STOPPED" ]]; then
+    printf 'LoadState=not-found
+ActiveState=inactive
+'
+    exit
+fi
+if [[ "$MODE" == show-failure && ! -e "$OBSERVED" ]]; then
+    printf 'seen' > "$OBSERVED"
+    exit 9
+fi
+if [[ "$MODE" == unrelated ]]; then INVOCATION=00000000000000000000000000000000; fi
+printf 'LoadState=loaded
+ActiveState=active
+Description=%s
+InvocationID=%s
+ControlGroup=%s
+' "$DESC" "$INVOCATION" "$CGROUP"
+`
+			if e = os.WriteFile(fake, []byte(script), 0700); e != nil {
+				t.Fatal(e)
+			}
+			if mode == "unknown-invocation" {
+				s.ServerInvocation = ""
+			}
+			e = recordLaunched(manager{ctl: fake}, l, s)
+			if e == nil {
+				t.Fatal("post-launch failure accepted")
+			}
+			_, statErr := os.Stat(stopped)
+			if mode == "unrelated" || mode == "unknown-invocation" {
+				if !os.IsNotExist(statErr) || !strings.Contains(e.Error(), "cleanup unconfirmed") {
+					t.Fatal("unrelated unit stop attempted or misreported", e)
+				}
+			} else {
+				if statErr != nil || !strings.Contains(e.Error(), "exact owned unit stopped") {
+					t.Fatal("owned recovery failed", e, statErr)
+				}
+			}
+		})
 	}
 }

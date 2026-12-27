@@ -383,6 +383,9 @@ func Run(args []string, out, errout io.Writer) error {
 	if e = verifyOwned(u, s.description(), s.ServerInvocation); e != nil {
 		return e
 	}
+	if u.running() && !validToken.MatchString(s.ServerInvocation) {
+		return errors.New("active unit invocation not recorded; refuse adoption; private state retained for inspection")
+	}
 	if cmd == "status" {
 		if !u.running() {
 			fmt.Fprintf(out, "%s: stopped (%s)\n", s.Name, s.Runtime)
@@ -523,6 +526,40 @@ func prepare(l *location, s *State, r runtimeConfig) (string, error) {
 func serverArgs(l *location, s *State, rkstate string) []string {
 	return []string{s.Launcher, l.path("data"), strconv.Itoa(s.APIPort), strconv.Itoa(s.DemoPort), "nn-" + s.Token[:12], rkstate}
 }
+
+// A transient unit has already been launched and its invocation was
+// observed. If a subsequent observation/persistence fails, stop only the
+// exact known unit via the normal identity-verifying cleanup path. Do not
+// claim cleanup or erase metadata when ownership cannot be re-established.
+func recordLaunched(m manager, l *location, s *State) error {
+	recoverFailure := func(cause error) error {
+		if !validToken.MatchString(s.ServerInvocation) {
+			return fmt.Errorf("post-launch failure, invocation unknown; cleanup unconfirmed; private state retained: %w", cause)
+		}
+		if stopErr := m.stopped(s, false, 60*time.Second); stopErr != nil {
+			return fmt.Errorf("post-launch failure, scoped cleanup unconfirmed: %v; private state retained: %w", stopErr, cause)
+		}
+		return fmt.Errorf("post-launch failure, exact owned unit stopped; private state retained: %w", cause)
+	}
+	owned, e := m.show(s.serverUnit())
+	if e != nil {
+		return recoverFailure(e)
+	}
+	if e = verifyOwned(owned, s.description(), s.ServerInvocation); e != nil {
+		return recoverFailure(e)
+	}
+	if !owned.running() {
+		return recoverFailure(errors.New("owned unit exited before identity persistence"))
+	}
+	if owned.CGroup == "" || !strings.HasPrefix(owned.CGroup, "/user.slice/") || !strings.HasSuffix(owned.CGroup, "/"+s.serverUnit()) || filepath.Clean(owned.CGroup) != owned.CGroup {
+		return recoverFailure(errors.New("owned unit returned invalid cgroup identity"))
+	}
+	s.ServerCGroup = owned.CGroup
+	if e = l.save(s); e != nil {
+		return recoverFailure(e)
+	}
+	return nil
+}
 func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out io.Writer) error {
 	s, e := l.read()
 	if errors.Is(e, os.ErrNotExist) {
@@ -554,6 +591,9 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 	if e = verifyOwned(u, s.description(), s.ServerInvocation); e != nil {
 		return e
 	}
+	if u.running() && !validToken.MatchString(s.ServerInvocation) {
+		return errors.New("active unit invocation not recorded; refuse adoption; private state retained for inspection")
+	}
 	if !u.running() {
 		if e = m.stopped(s, false, 60*time.Second); e != nil {
 			return e
@@ -580,17 +620,10 @@ func up(m manager, l *location, o options, r runtimeConfig, hostPath string, out
 			}
 			return e
 		}
-		owned, e := m.show(s.serverUnit())
-		if e != nil {
+		if e = recordLaunched(m, l, s); e != nil {
 			return e
 		}
-		if e = verifyOwned(owned, s.description(), s.ServerInvocation); e != nil {
-			return e
-		}
-		s.ServerCGroup = owned.CGroup
-		if e = l.save(s); e != nil {
-			return e
-		}
+
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), o.timeout)
 	defer cancel()
