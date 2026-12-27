@@ -23,7 +23,7 @@ import (
 // after the earlier observation, deterministically exercising the terminal
 // readiness check. No host cgroup, unit or real Kubernetes is modified.
 func TestTerminalReadinessGenerationAndCapDrift(t *testing.T) {
-	for _, mode := range []string{"stable", "pid-drift", "swap-drift", "invocation-drift", "cgroup-drift"} {
+	for _, mode := range []string{"stable", "pid-drift", "swap-drift", "invocation-drift", "cgroup-drift", "deactivating", "activating", "reloading", "load-invalid"} {
 		for _, launchedHere := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/new=%t", mode, launchedHere), func(t *testing.T) {
 				l, err := openLocation(filepath.Join(t.TempDir(), "state"), "trial", true)
@@ -75,12 +75,21 @@ func TestTerminalReadinessGenerationAndCapDrift(t *testing.T) {
 					t.Fatal(err)
 				}
 				body := string(raw)
-				injected := fmt.Sprintf("if [[ -e %q ]]; then\n", drift)
+				// Make only the fixture's final show record dynamic.
+				body = strings.Replace(body, "LoadState=loaded\\nActiveState=active\\nDescription=", "LoadState=%s\\nActiveState=%s\\nDescription=", 1)
+				body = strings.Replace(body, `"$DESC" "$INV" "$CG"`, `"$LOAD" "$ACTIVE" "$DESC" "$INV" "$CG"`, 1)
+				injected := fmt.Sprintf("LOAD=loaded\nACTIVE=active\nif [[ -e %q ]]; then\n", drift)
 				if mode == "invocation-drift" {
 					injected += "INV=11111111111111111111111111111111\n"
 				}
 				if mode == "cgroup-drift" {
 					injected += "CG=/user.slice/other/" + s.serverUnit() + "\n"
+				}
+				switch mode {
+				case "deactivating", "activating", "reloading":
+					injected += "ACTIVE=" + mode + "\n"
+				case "load-invalid":
+					injected += "LOAD=masked\n"
 				}
 				injected += ":\nfi\n"
 				body = strings.Replace(body, "set -eu\n", "set -eu\n"+injected, 1)
@@ -94,7 +103,7 @@ func TestTerminalReadinessGenerationAndCapDrift(t *testing.T) {
 						err = write(filepath.Join(cg, "pids.max"), "max\n")
 					case "swap-drift":
 						err = write(filepath.Join(cg, "memory.swap.max"), "max\n")
-					case "invocation-drift", "cgroup-drift":
+					case "invocation-drift", "cgroup-drift", "deactivating", "activating", "reloading", "load-invalid":
 						err = write(drift, "changed\n")
 					}
 					if err != nil {
@@ -129,12 +138,19 @@ func TestTerminalReadinessGenerationAndCapDrift(t *testing.T) {
 					if err == nil || strings.Contains(out.String(), "ready:") {
 						t.Fatalf("readiness accepted drift: %v %q", err, out.String())
 					}
-					want := map[string]string{"pid-drift": "PID cap differs", "swap-drift": "swap cap differs", "invocation-drift": "invocation identity", "cgroup-drift": "cgroup identity"}[mode]
+					want := map[string]string{"pid-drift": "PID cap differs", "swap-drift": "swap cap differs", "invocation-drift": "invocation identity", "cgroup-drift": "cgroup identity", "deactivating": "not loaded and active", "activating": "not loaded and active", "reloading": "not loaded and active", "load-invalid": "not loaded and active"}[mode]
 					if !strings.Contains(err.Error(), want) {
 						t.Fatalf("wrong refusal: %v", err)
 					}
 				}
-				wantStop := launchedHere && (mode == "pid-drift" || mode == "swap-drift")
+				wantStop := launchedHere && (mode == "pid-drift" || mode == "swap-drift" || mode == "deactivating" || mode == "activating" || mode == "reloading" || mode == "load-invalid")
+				// Status uses the identical terminal read-only gate. An existing
+				// drifted generation must also fail that direct check.
+				if !launchedHere && mode != "stable" {
+					if _, err := m.confirmReadyGeneration(context.Background(), s); err == nil {
+						t.Fatal("status terminal gate accepted drift")
+					}
+				}
 				_, statErr := os.Stat(stopped)
 				if (wantStop && statErr != nil) || (!wantStop && !os.IsNotExist(statErr)) {
 					t.Fatalf("incorrect stop scope: %v, want stop=%t", statErr, wantStop)

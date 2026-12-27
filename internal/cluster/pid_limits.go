@@ -98,17 +98,22 @@ func (m manager) confirmReadyGeneration(ctx context.Context, s *State) (allowSto
 	if err := verifyOwned(u, s.description(), s.ServerInvocation); err != nil {
 		return false, err
 	}
-	if !u.running() {
-		return true, errors.New("owned unit no longer running")
-	}
-	if u.CGroup == "" || u.CGroup != s.ServerCGroup {
+	if (u.CGroup != "" && u.CGroup != s.ServerCGroup) || (u.running() && u.CGroup == "") {
 		return false, errors.New("owned unit cgroup identity changed")
+	}
+	// Lifecycle cleanup deliberately treats transitional active states as
+	// running, but they must not satisfy terminal service readiness.
+	if u.Load != "loaded" || u.Active != "active" {
+		return true, errors.New("owned unit not loaded and active at readiness")
 	}
 	if err := m.verifyResourceLimits(s); err != nil {
 		return true, err
 	}
-	if ctx.Err() != nil {
-		return true, ctx.Err()
+	if contextExpired(ctx) {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		return true, context.DeadlineExceeded
 	}
 	return true, nil
 }
