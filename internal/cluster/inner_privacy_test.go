@@ -33,7 +33,7 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 	if err != nil {
 		t.Skip("head unavailable")
 	}
-	for _, mode := range []string{"symlink", "dangling", "absent", "empty", "file", "nonempty", "mounted", "nested-mount", "bad-parent", "mixed-mount", "unowned", "home-nonempty", "home-dangling", "bad-proc", "bad-supervisor", "bad-var-run", "bad-supervisor-root", "ambiguous-mount", "reuse-runtime", "fresh-alias-mismatch", "fresh-options", "resolver-mismatch", "resolver-absolute", "resolver-relative-run", "resolver-dangling", "resolver-absent", "resolver-real-file", "resolver-directory", "resolver-mounted", "resolver-submount", "runtime-hidden", "runtime-visible", "runtime-visible-fresh", "runtime-stacked-fresh", "runtime-escaped-hidden", "runtime-escaped-visible", "runtime-bad-escape", "runtime-cycle", "runtime-missing-parent", "runtime-duplicate", "runtime-missing-active", "runtime-root-mismatch", "runtime-self-root", "runtime-bad-separator", "runtime-inconsistent-path", "runtime-self-cycle", "runtime-nsfs-root", "runtime-nsfs-invalid", "runtime-non-nsfs-root", "runtime-ambiguous-attachment", "runtime-no-final-newline", "runtime-read-error", "runtime-overlimit"} {
+	for _, mode := range []string{"symlink", "dangling", "absent", "empty", "file", "nonempty", "mounted", "nested-mount", "bad-parent", "mixed-mount", "unowned", "home-nonempty", "home-dangling", "bad-proc", "bad-supervisor", "bad-var-run", "bad-supervisor-root", "ambiguous-mount", "reuse-runtime", "fresh-alias-mismatch", "fresh-options", "resolver-mismatch", "resolver-absolute", "resolver-relative-run", "resolver-dangling", "resolver-absent", "resolver-real-file", "resolver-directory", "resolver-mounted", "resolver-submount", "runtime-hidden", "runtime-visible", "runtime-visible-fresh", "runtime-stacked-fresh", "runtime-escaped-hidden", "runtime-escaped-visible", "runtime-bad-escape", "runtime-cycle", "runtime-missing-parent", "runtime-duplicate", "runtime-missing-active", "runtime-root-mismatch", "runtime-type-mismatch", "runtime-self-root", "runtime-bad-separator", "runtime-inconsistent-path", "runtime-self-cycle", "runtime-nsfs-root", "runtime-root-bad-escape", "runtime-old-copyup", "runtime-opaque-roots", "runtime-ambiguous-attachment", "runtime-no-final-newline", "runtime-read-error", "runtime-overlimit"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			root, err := filepath.EvalSymlinks(root)
@@ -205,8 +205,10 @@ TARGET,FSTYPE,PROPAGATION,ID,OPTIONS)
    printf '%s %s 0:2 / %s rw - tmpfs tmpfs rw\n' "$old" "$r" "$SAFE/run"
    active_root=/
    [[ "$MOCK_MODE" != runtime-root-mismatch ]] || active_root=/other
+   active_fs=tmpfs
+   [[ "$MOCK_MODE" != runtime-type-mismatch ]] || active_fs=ext4
    if [[ "$MOCK_MODE" != runtime-missing-active ]]; then
-    printf '%s %s 0:3 %s %s rw - tmpfs tmpfs rw\n' "$mid" "$old" "$active_root" "$SAFE/run"
+    printf '%s %s 0:3 %s %s rw - %s tmpfs rw\n' "$mid" "$old" "$active_root" "$SAFE/run" "$active_fs"
    fi
    case "$MOCK_MODE" in
     runtime-hidden|runtime-escaped-hidden)
@@ -233,8 +235,17 @@ TARGET,FSTYPE,PROPAGATION,ID,OPTIONS)
     runtime-inconsistent-path) printf '%s %s 0:4 / %s/elsewhere rw - tmpfs tmpfs rw\n' "$hidden" "$old" "$SAFE/etc";;
     runtime-self-cycle) printf '%s %s 0:4 / %s/old rw - tmpfs tmpfs rw\n' "$hidden" "$hidden" "$SAFE/run";;
     runtime-nsfs-root) printf '%s %s 0:4 net:[1234] %s/ns rw - nsfs nsfs rw\n' "$hidden" "$old" "$SAFE/run";;
-    runtime-nsfs-invalid) printf '%s %s 0:4 unknown:[1234] %s/ns rw - nsfs nsfs rw\n' "$hidden" "$old" "$SAFE/run";;
-    runtime-non-nsfs-root) printf '%s %s 0:4 net:[1234] %s/ns rw - tmpfs tmpfs rw\n' "$hidden" "$old" "$SAFE/run";;
+    runtime-root-bad-escape) printf '%s %s 0:4 /bad\\123root %s/ns rw - tmpfs tmpfs rw\n' "$hidden" "$old" "$SAFE/run";;
+    runtime-old-copyup)
+     # Before fresh mount, RootlessKit's copied old runtime is a visible
+     # descendant. After overmount it belongs to the hidden old branch.
+     attach=$mid
+     [[ ! -d "$SAFE/run-old" ]] || attach=$old
+     printf '%s %s 0:4 / %s/.ro-synthetic rw - tmpfs tmpfs rw\n' "$hidden" "$attach" "$SAFE/run"
+     printf '%s %s 0:5 / %s/.ro-synthetic/user/1000 rw - tmpfs tmpfs rw\n' "$nested" "$hidden" "$SAFE/run";;
+    runtime-opaque-roots)
+     printf '%s %s 0:4 /../../../../.. /sys/fs/cgroup rw - cgroup2 cgroup rw\n' "$hidden" "$r"
+     printf '%s %s 0:5 /srv/gone//deleted /deleted-fixture rw - ext4 fake rw\n' "$nested" "$r";;
     runtime-ambiguous-attachment) printf '%s %s 0:4 / %s rw - tmpfs tmpfs rw\n' "$hidden" "$old" "$SAFE/run";;
     runtime-duplicate) printf '%s %s 0:4 / %s/old rw - tmpfs tmpfs rw\n' "$mid" "$old" "$SAFE/run";;
     runtime-no-final-newline) printf '%s %s 0:4 / %s/old rw - tmpfs tmpfs rw' "$hidden" "$old" "$SAFE/run";;
@@ -297,13 +308,18 @@ printf 'server invoked\n' > "$EXECUTED"`)
 			cmd := exec.Command(bash, testScript, data, "nn-0123456789ab", "net:[1]", "mnt:[2]", "user:[3]", "pid:[4]", "2048", "128", "10")
 			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "REAL_READLINK="+readlink, "REAL_STAT="+realStat, "REAL_HEAD="+realHead, "MOCK_MODE="+mode, "LEAF="+leaf, "SAFE="+safe, "DATA="+data, "MUTATION="+mutation, "MOUNTINFO="+filepath.Join(root, "mountinfo"), "EXECUTED="+executed, "NIXNETES_K3S="+filepath.Join(bin, "k3s"), "HOME="+foreignHome, "XDG_RUNTIME_DIR="+foreignHome, "XDG_CONFIG_HOME="+foreignHome, "XDG_CACHE_HOME="+foreignHome, "XDG_STATE_HOME="+foreignHome, "XDG_DATA_HOME="+foreignHome, "XDG_CONFIG_DIRS="+foreignHome, "XDG_DATA_DIRS="+foreignHome, "LISTEN_FDS=2", "NOTIFY_SOCKET="+foreignHome, "SSH_AUTH_SOCK="+foreignHome)
 			out, err := cmd.CombinedOutput()
-			success := mode == "symlink" || mode == "dangling" || mode == "absent" || mode == "empty" || mode == "home-dangling" || mode == "resolver-absolute" || mode == "resolver-relative-run" || mode == "resolver-dangling" || mode == "resolver-absent" || mode == "runtime-hidden" || mode == "runtime-escaped-hidden" || mode == "runtime-self-root" || mode == "runtime-nsfs-root"
+			success := mode == "symlink" || mode == "dangling" || mode == "absent" || mode == "empty" || mode == "home-dangling" || mode == "resolver-absolute" || mode == "resolver-relative-run" || mode == "resolver-dangling" || mode == "resolver-absent" || mode == "runtime-hidden" || mode == "runtime-escaped-hidden" || mode == "runtime-self-root" || mode == "runtime-nsfs-root" || mode == "runtime-old-copyup" || mode == "runtime-opaque-roots" || mode == "home-nonempty"
 			if success {
 				if err != nil {
 					t.Fatalf("private replacement failed: %v %s", err, out)
 				}
 				if _, err := os.Stat(executed); err != nil {
 					t.Fatal(err)
+				}
+				if mode == "home-nonempty" {
+					if got, err := os.ReadFile(filepath.Join(safe, "run-old/nixnetes-home/sentinel")); err != nil || string(got) != "foreign home directory\n" {
+						t.Fatalf("masked old runtime home modified: %q %v", got, err)
+					}
 				}
 				if got, err := os.ReadFile(copyUpResolver); err != nil || string(got) != "old resolver\n" {
 					t.Fatalf("original resolver changed: %q %v", got, err)
@@ -315,7 +331,7 @@ printf 'server invoked\n' > "$EXECUTED"`)
 				if err == nil || !strings.Contains(string(out), "nixnetes inner:") {
 					t.Fatalf("unexpected guard result: %v %s", err, out)
 				}
-				postMutation := mode == "reuse-runtime" || mode == "fresh-alias-mismatch" || mode == "fresh-options" || mode == "resolver-mismatch" || mode == "runtime-visible-fresh" || mode == "runtime-stacked-fresh"
+				postMutation := mode == "reuse-runtime" || mode == "fresh-alias-mismatch" || mode == "fresh-options" || mode == "resolver-mismatch" || strings.HasPrefix(mode, "runtime-")
 				paths := []string{executed}
 				if !postMutation {
 					paths = append(paths, mutation)
@@ -343,12 +359,13 @@ printf 'server invoked\n' > "$EXECUTED"`)
 						t.Fatalf("unexpected file changed: %q %v", got, err)
 					}
 				}
-				if mode == "home-nonempty" {
-					if got, err := os.Readlink(leaf); err != nil || got != host {
-						t.Fatalf("earlier symlink modified before later preflight failure: %q %v", got, err)
+				if strings.HasPrefix(mode, "runtime-") {
+					got, readErr := os.ReadFile(mutation)
+					if readErr != nil || string(got) != "mount mutation\n" {
+						t.Fatalf("runtime mount guard failed after unrelated mutation: %q %v", got, readErr)
 					}
-					if got, err := os.ReadFile(filepath.Join(home, "sentinel")); err != nil || string(got) != "foreign home directory\n" {
-						t.Fatalf("unexpected home changed: %q %v", got, err)
+					if got, err := os.ReadFile(filepath.Join(safe, "proc/sys/net/ipv4/ip_forward")); err != nil || string(got) != "0\n" {
+						t.Fatalf("runtime guard failed after sysctl mutation: %q %v", got, err)
 					}
 				}
 				if mode == "nonempty" {

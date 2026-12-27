@@ -65,21 +65,26 @@ active_mount(){
 }
 # mountinfo includes mounts hidden by later overmounts. Resolve visibility
 # using IDs, not textual path prefixes. Never unmount a hidden branch.
-valid_mountinfo_path(){
-  local path="$1" rest
-  [[ "$path" = /* && "$path" != *//* && "$path" != */./* && "$path" != */../* && "$path" != */. && "$path" != */.. ]] || return 1
-  [[ "$path" = / || "$path" != */ ]] || return 1
+valid_mountinfo_token(){
+  local value="$1" rest
+  [[ -n "$value" && ! "$value" =~ [[:cntrl:][:space:]] ]] || return 1
   # Kernel mountinfo escapes these four characters, none a slash or dot.
-  rest="${path//\\040/}"
+  rest="${value//\\040/}"
   rest="${rest//\\011/}"
   rest="${rest//\\012/}"
   rest="${rest//\\134/}"
   [[ "$rest" != *\\* ]]
 }
+valid_mountinfo_path(){
+  local path="$1"
+  [[ "$path" = /* && "$path" != *//* && "$path" != */./* && "$path" != */../* && "$path" != */. && "$path" != */.. ]] || return 1
+  [[ "$path" = / || "$path" != */ ]] || return 1
+  valid_mountinfo_token "$path"
+}
 runtime_no_child_mounts(){
   local runtime="$1" active="$2" table="$3" line id parent point root attachment sep i cur steps external_roots=0
   local -a fields
-  local -A parents=() points=() roots=() attachments=()
+  local -A parents=() points=() roots=() types=() attachments=()
   # Read a complete bounded snapshot before parsing. The trusted proc
   # source escapes line breaks in paths and never emits NUL bytes. One
   # extra byte detects truncation; a sentinel retains the final newline
@@ -102,17 +107,18 @@ runtime_no_child_mounts(){
       if [[ "${fields[i]}" = - ]]; then sep=$i; break; fi
     done
     (( sep >= 6 && ${#fields[@]} == sep+4 )) || fail 'malformed runtime mountinfo separator'
-    # nsfs binds have a namespace descriptor as their root, not a path.
-    if ! valid_mountinfo_path "$root"; then
-      [[ "${fields[sep+1]}" = nsfs && "$root" =~ ^(net|mnt|uts|ipc|pid|user|cgroup|time):\[[0-9]+\]$ ]] || fail 'invalid runtime mountinfo root'
-    fi
+    # Unlike the mountpoint, the filesystem root is an opaque kernel
+    # field (e.g. a cgroup-relative /../.., a detached //deleted root, or
+    # an nsfs descriptor). It does not determine namespace path ancestry.
+    # Only the selected active runtime mount must have filesystem root /.
+    valid_mountinfo_token "$root" || fail 'invalid runtime mountinfo root'
     attachment="$parent:$point"
     [[ -z "${attachments[$attachment]+x}" ]] || fail 'ambiguous runtime mountinfo attachment'
     attachments[$attachment]=1
-    parents[$id]=$parent; points[$id]=$point; roots[$id]=$root
+    parents[$id]=$parent; points[$id]=$point; roots[$id]=$root; types[$id]=${fields[sep+1]}
   done <<< "${table_text%$'\n'}" || fail 'unable to parse runtime mountinfo'
   [[ "$active" =~ ^[1-9][0-9]*$ && -v "parents[$active]" ]] || fail 'active runtime mount missing from mountinfo'
-  [[ "${points[$active]}" = "$runtime" && "${roots[$active]}" = / ]] || fail 'active runtime mountinfo root/target mismatch'
+  [[ "${points[$active]}" = "$runtime" && "${roots[$active]}" = / && "${types[$active]}" = tmpfs ]] || fail 'active runtime mountinfo root/target/filesystem mismatch'
   for id in "${!parents[@]}"; do
     parent=${parents[$id]}
     if [[ "$id" = "$parent" || ! -v "parents[$parent]" ]]; then
@@ -199,8 +205,9 @@ fresh_runtime(){
   [[ "$(stat -c '%a:%u' -- /run)" = 755:0 && -z "$entries" ]] || fail 'new runtime mount not empty/owned'
   runtime_aliases "$new_runtime"
 }
-# Start private-child helpers. Preflight every leaf before any mutation,
-# including namespace-local network changes. A leaf symlink may be unlinked,
+# Start private-child helpers. Preflight non-runtime leaves before any
+# mutation, and runtime leaves only after the old tree is hidden by the
+# fresh verified mount. All leaves are checked before network changes. A leaf symlink may be unlinked,
 # but never inspect or modify the directory it points to. Read the mount table
 # by literal target rather than resolving the leaf symlink.
 private_child_preflight(){
@@ -249,7 +256,11 @@ r4="$(ip -4 route show default)" || fail 'IPv4 route probe failed'
 r6="$(ip -6 route show default)" || fail 'IPv6 route probe failed'
 [[ -z "$r4" && -z "$r6" ]] || fail 'unexpected initial default route'
 [[ -e /dev/kmsg && ! -L /dev/kmsg ]] || fail 'isolated bind target /dev/kmsg missing'
-for d in "${private_children[@]}"; do private_child_preflight "$d"; done
+# RootlessKit copy-up mounts old runtime data under /run/.ro*; the old
+# tree is deliberately masked, never traversed for leaf replacement.
+for d in "${private_children[@]}"; do
+  [[ "${d%/*}" = /run ]] || private_child_preflight "$d"
+done
 runtime_preflight
 # The host state root stays 0700. K3s extracts files used by non-root
 # pods (notably CoreDNS), so use normal permissions inside the isolated
@@ -258,6 +269,9 @@ runtime_preflight
 umask 022
 # This is the first state-changing point inside the child namespaces.
 fresh_runtime
+for d in "${private_children[@]}"; do
+  if [[ "${d%/*}" = /run ]]; then private_child_preflight "$d"; fi
+done
 ip link set lo up
 ip link add dummy0 type veth peer name dummy1
 ip link set dummy1 up
