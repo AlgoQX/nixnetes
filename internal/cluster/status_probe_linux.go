@@ -74,6 +74,13 @@ func inspectRunningStatus(ctx context.Context, api, demo int,
 	verify func(context.Context) error,
 	interval time.Duration,
 ) (statusStage, error) {
+	return inspectRunningStatusWithRetry(ctx, api, demo, listener, probe, hello, verify, func(ctx context.Context) error { return statusPause(ctx, interval) })
+}
+
+func inspectRunningStatusWithRetry(ctx context.Context, api, demo int,
+	listener func(int) (bool, error), probe func(context.Context, func(statusStage)) (bool, error),
+	hello func(context.Context, int) bool, verify func(context.Context) error, retry func(context.Context) error,
+) (statusStage, error) {
 	stage := statusDeadline
 	for attempt := 1; attempt <= statusMaxAttempts && !contextExpired(ctx); attempt++ {
 		// No retries after an exact-generation/cap refusal.
@@ -120,12 +127,11 @@ func inspectRunningStatus(ctx context.Context, api, demo int,
 		if attempt == statusMaxAttempts && !contextExpired(ctx) {
 			return statusStage(string(stage) + " (observation retry limit reached)"), nil
 		}
-		timer := time.NewTimer(interval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return stage, nil
-		case <-timer.C:
+		if err := retry(ctx); err != nil {
+			if contextExpired(ctx) && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+				return stage, nil
+			}
+			return statusGeneration, err
 		}
 	}
 	return stage, nil

@@ -72,6 +72,25 @@ func snapshotTarget(ctx context.Context, m manager, o options) (generation, bool
 	}
 	return g, false, nil
 }
+
+// Quick mode is explicitly informational, never reports Ready, never probes
+// the API or exports credentials. Nonzero exit prevents accidental use as a
+// readiness gate even if the exact unit was observed.
+func quickStatusSnapshot(ctx context.Context, m manager, o options, out io.Writer) error {
+	g, running, err := snapshotTarget(ctx, m, o)
+	if err != nil {
+		return fmt.Errorf("quick status indeterminate: %w", err)
+	}
+	if g.absent {
+		fmt.Fprintln(out, "target state not observed (snapshot only)")
+	} else if running {
+		fmt.Fprintln(out, "current exact unit observed (readiness not verified)")
+	} else {
+		fmt.Fprintln(out, "target unit observed inactive (snapshot only)")
+	}
+	return errors.New("quick status: readiness not verified; use status for full verification")
+}
+
 func busyStatus(ctx context.Context, m manager, o options, out io.Writer) error {
 	g, running, e := snapshotTarget(ctx, m, o)
 	if e != nil {

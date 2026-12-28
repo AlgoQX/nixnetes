@@ -28,7 +28,7 @@ import (
 const help = `Nixnetes — reproducible local rootless Kubernetes
 Usage: nixnetes <command> [flags]
   up          start selected rootless single-node cluster and Hello World
-  status      report Kubernetes/demo readiness
+  status      report Kubernetes/demo readiness; --quick observes identity only
   down        stop only the owned user units; retained data by default
   kubeconfig  print private cluster kubeconfig path (not contents)
   kubectl     run pinned client against this cluster
@@ -53,7 +53,7 @@ type options struct {
 	clientRequestTimeout, clientOperationTimeout time.Duration
 	lowMemory, force, purge                      bool
 	pidLimits                                    pidLimits
-	timingEnabled                                bool
+	timingEnabled, quickStatus                   bool
 	learner, trustedAdmin                        bool
 	persistent                                   bool
 	timing                                       *phaseTiming
@@ -84,6 +84,9 @@ func parse(cmd string, args []string, errout io.Writer) (options, []string, erro
 		f.BoolVar(&o.timingEnabled, "timing", false, "emit redacted monotonic up milestone JSON on stderr")
 		f.BoolVar(&o.learner, "experimental-learner", false, "fresh restricted learner experiment; no reuse or renewal")
 		f.BoolVar(&o.persistent, "experimental-persistent", false, "trusted static local volume experiment; no dynamic provisioning")
+	}
+	if cmd == "status" {
+		f.BoolVar(&o.quickStatus, "quick", false, "observe exact unit identity without readiness or lifecycle lock")
 	}
 	if cmd == "kubectl" || cmd == "kubeconfig" {
 		f.BoolVar(&o.trustedAdmin, "trusted-admin", false, "explicit trusted admin credentials")
@@ -553,6 +556,9 @@ func Run(args []string, out, errout io.Writer) (result error) {
 	if cmd == "up" && ctx.Err() != nil {
 		return errors.New("startup canceled before cluster state creation")
 	}
+	if cmd == "status" && o.quickStatus {
+		return quickStatusSnapshot(ctx, m, o, out)
+	}
 	l, e := openLocationMaybeAbsent(o.root, o.name, cmd == "up", cmd == "down")
 	if errors.Is(e, errLifecycleBusy) {
 		switch cmd {
@@ -616,16 +622,28 @@ func Run(args []string, out, errout io.Writer) (result error) {
 			fmt.Fprintf(out, "%s: stopped (%s)\n", s.Name, s.Runtime)
 			return nil
 		}
-		stage, probeErr := inspectRunningStatus(ctx, s.APIPort, s.DemoPort, loopbackState,
+		stage, probeErr := inspectRunningStatusWithRetry(ctx, s.APIPort, s.DemoPort, loopbackState,
 			func(ctx context.Context, stage func(statusStage)) (bool, error) {
 				return apiReadyWithStage(ctx, l, s, nil, stage)
 			},
 			demoOK, func(ctx context.Context) error {
+				if err := verifyLivePersistentVolume(l, s, expectedPersistentMapping); err != nil {
+					return err
+				}
 				_, err := m.confirmReadyGeneration(ctx, s)
 				return err
-			}, 250*time.Millisecond)
+			}, func(ctx context.Context) error {
+				return statusRetryYield(ctx, l, s, func(ctx context.Context) error { return statusPause(ctx, 250*time.Millisecond) })
+			})
+		// No status assertion from the prior unlocked/superseded snapshot.
+		if l.lock == nil {
+			if probeErr != nil {
+				return fmt.Errorf("%s: readiness unverified after yielding lifecycle lock: %w", s.Name, probeErr)
+			}
+			return fmt.Errorf("%s: readiness unverified after yielding lifecycle lock: %s", s.Name, statusObservationOutcome(ctx, stage))
+		}
 		if probeErr != nil {
-			return fmt.Errorf("%s: running; readiness probe refused (%s): %w", s.Name, stage, probeErr)
+			return fmt.Errorf("%s: readiness probe refused (%s): %w", s.Name, stage, probeErr)
 		}
 		if stage == statusReady && !contextExpired(ctx) {
 			return reportReadyStatus(l, s, out)

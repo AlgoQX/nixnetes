@@ -160,7 +160,9 @@ func openLocationMaybeAbsent(root, name string, create, allowAbsent bool) (*loca
 // pinned client descriptor is alive. Explicit LOCK_UN would unlock the
 // shared open file description even if a writer still holds it.
 func (l *location) close() {
-	l.lock.Close()
+	if l.lock != nil {
+		l.lock.Close()
+	}
 	if l.rootDir != nil {
 		l.rootDir.Close()
 	}

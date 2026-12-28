@@ -542,3 +542,20 @@ checksum integrity after pod and graceful cluster restart, bounded stress,
 safe backup/restore, read-only/negative isolation and exact cleanup before
 stable release. Keep metrics-server, ingress, network policy enforcement
 and learner storage unsupported rather than bypassing isolation.
+
+### Status while another command is active
+
+`nixnetes status` verifies readiness through a complete owned-generation
+observation; it keeps the lifecycle lock during any actual credential/client or
+endpoint probe. Between failed attempts it briefly releases the lock, then only
+retries if the original root, lock, cluster directory and full state still
+match and generation/resource checks pass again. If a competing operation owns
+the lock or changes identity, the observation is refused rather than resumed
+from stale readiness stages. A single slow complete observation may still hold
+the root-wide lock; this is not an instantaneous or atomic readiness snapshot.
+
+For frequent informational polling, `nixnetes status --quick` observes only the
+exact unit identity without taking the lifecycle lock or contacting Kubernetes,
+exporting credentials, creating state, or claiming readiness. Its deliberately
+nonzero exit status means readiness remains unverified. Use full `status`, not
+quick mode, for readiness checks. Both modes refuse pending persistent purge.
