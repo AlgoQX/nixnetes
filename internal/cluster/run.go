@@ -577,8 +577,7 @@ func Run(args []string, out, errout io.Writer) (result error) {
 	}
 	s, e := l.read()
 	if errors.Is(e, os.ErrNotExist) && cmd == "down" {
-		fmt.Fprintln(out, "not created")
-		return nil
+		return reportAbsentDown(l, out, "not created")
 	}
 	if e != nil {
 		return e

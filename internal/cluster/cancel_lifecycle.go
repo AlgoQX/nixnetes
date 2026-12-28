@@ -127,8 +127,7 @@ func waitLatchedDown(ctx context.Context, m manager, o options, out io.Writer, i
 		}
 		s, e := l.read()
 		if errors.Is(e, os.ErrNotExist) {
-			fmt.Fprintln(out, "target state absent; no further action")
-			return nil
+			return reportAbsentDown(l, out, "target state absent; no further action")
 		}
 		if e != nil {
 			return errors.New("target metadata unreadable after lock; refusing cleanup")

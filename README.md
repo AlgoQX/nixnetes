@@ -178,9 +178,13 @@ exact owned generation before any separately authorized review or cleanup.
 Credential file removal is not revocation, nor deletion of cluster PKI or
 backup copies. No automatic cleanup of unknown temporary files.
 A killed private writer can leave a top-level temporary entry named
-.nixnetes- followed by 32 lowercase hexadecimal characters. It may hold
-an admin kubeconfig or private state; the name does not identify its
-payload. After exact stop and selected-port absence, ordinary down and
+.nixnetes- followed by 32 lowercase hexadecimal characters or a canonical
+decimal uint32 from the legacy Go CreateTemp writer. It may hold an admin
+kubeconfig, ownership token or private state; the name does not identify
+its payload. If state.json is missing, both ordinary and serialized down
+report absence only for a verified empty or absent cluster directory; any
+remaining entries, incomplete inventory or unverified identity refuse
+cleanup and preserve metadata without reading a staged payload. After exact stop and selected-port absence, ordinary down and
 down --purge refuse cleanup if such a stage is present, or the bounded
 private-stage inventory cannot be completed. At preflight refusal, recorded
 state, credentials and data remain for inspection without a stopped-state

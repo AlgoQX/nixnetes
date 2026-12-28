@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -240,10 +241,24 @@ func (l *location) credentialDirectories(s *State, allowMissing bool) (*os.File,
 	return cluster, data, nil
 }
 
-// privateWriteAt stages several kinds of private payload using the same
-// 32-hex name. After an interrupted writer we cannot identify the payload
-// safely from its name, so retain every matching entry without opening it.
+// privateWriteAt uses a 32-hex nonce. The legacy writePrivate uses
+// os.CreateTemp(".nixnetes-"), whose supported Go implementation appends
+// a canonical decimal uint32. Both can contain private state or credentials.
+// Name recognition proves neither provenance nor safe deletion: retain
+// matching entries unopened, including unsafe links or special files.
 var interruptedPrivateStageName = regexp.MustCompile(`^\.nixnetes-[0-9a-f]{32}$`)
+
+func isInterruptedPrivateStage(name string) bool {
+	if interruptedPrivateStageName.MatchString(name) {
+		return true
+	}
+	numeric, ok := strings.CutPrefix(name, ".nixnetes-")
+	if !ok || len(numeric) == 0 || len(numeric) > 10 {
+		return false
+	}
+	n, err := strconv.ParseUint(numeric, 10, 32)
+	return err == nil && strconv.FormatUint(n, 10) == numeric
+}
 
 var errInterruptedPrivateStage = errors.New("interrupted private write stage may contain credential or state data; retained unopened; manual inspection required (not revoked)")
 var errPrivateStageInventory = errors.New("private stage inventory incomplete; credential or state stages may remain; retain for inspection (not revoked)")
@@ -256,13 +271,49 @@ func checkInterruptedPrivateStages(names []string, readErr error) error {
 		return errPrivateStageInventory
 	}
 	for _, name := range names {
-		if interruptedPrivateStageName.MatchString(name) {
+		if isInterruptedPrivateStage(name) {
 			return errInterruptedPrivateStage
 		}
 	}
 	if len(names) > 128 {
 		return errPrivateStageInventory
 	}
+	return nil
+}
+
+// A missing state.json is not evidence that an interrupted first state
+// write (or other ownership metadata) does not exist. Called only under the
+// retained lifecycle lock after l.read returned ENOENT. Never adopt an
+// unrecorded generation or open any orphaned stage payload.
+func reportAbsentDown(l *location, out io.Writer, message string) error {
+	if l.rootDir == nil || l.lock == nil {
+		return errors.New("missing state identity unverified; retain private metadata")
+	}
+	root, err := openPrivateDirectory(l.root)
+	if err != nil {
+		return errors.New("missing state root identity unverified; retain private metadata")
+	}
+	defer root.Close()
+	if err = samePrivateDirectory(l.rootDir, root); err != nil {
+		return errors.New("missing state root identity unverified; retain private metadata")
+	}
+	cluster, err := openPrivateChild(l.rootDir, l.name, false)
+	if errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintln(out, message)
+		return nil
+	}
+	if err != nil {
+		return errors.New("missing state directory identity unverified; retain private metadata")
+	}
+	defer cluster.Close()
+	names, err := cluster.Readdirnames(129)
+	if err = checkInterruptedPrivateStages(names, err); err != nil {
+		return fmt.Errorf("recorded state absent; ownership unverified; no stop or cleanup attempted: %w", err)
+	}
+	if len(names) != 0 {
+		return errors.New("recorded state absent but directory is nonempty; ownership unverified; no stop or cleanup attempted; private metadata retained")
+	}
+	fmt.Fprintln(out, message)
 	return nil
 }
 
