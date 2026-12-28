@@ -85,7 +85,7 @@ func userClientResult(e, errorContext error, cutoffLimited, started bool) error 
 // Called only after exact generation, pinned client, private environment and
 // argument guards have passed. Keep lifecycle flock inherited until direct
 // child exits/reaps. No shell, no process-group kill, no automatic retry.
-func runUserClient(parent context.Context, l *location, binary string, args, env []string, stdin io.Reader, out, errout io.Writer, wall time.Duration, cutoff time.Time) error {
+func runUserClient(parent context.Context, l *location, binary string, args, env []string, stdin io.Reader, out, errout io.Writer, wall time.Duration, cutoff time.Time) (result error) {
 	ctx, cancel, limited, e := userClientContext(parent, wall, cutoff)
 	if e != nil {
 		return userClientResult(e, e, limited, false)
@@ -101,6 +101,7 @@ func runUserClient(parent context.Context, l *location, binary string, args, env
 	// Bound inherited I/O pipe drain. Normal terminal file descriptors remain
 	// direct; this does not promise cancellation of external server requests.
 	c.WaitDelay = time.Second
+	terminal := snapshotClientTerminal(stdin)
 	if e = c.Start(); e != nil {
 		if ctx.Err() != nil {
 			return userClientResult(e, ctx.Err(), limited, false)
@@ -108,6 +109,13 @@ func runUserClient(parent context.Context, l *location, binary string, args, env
 		return errors.New("pinned kubectl could not start; inspect selected profile")
 	}
 	e = c.Wait()
+	// Wait has reaped the direct child before restoring the caller's TTY.
+	// Keep the original operation/cancellation error, even on restore refusal.
+	defer func() {
+		if err := terminal.restore(); err != nil {
+			result = errors.Join(result, err)
+		}
+	}()
 	// A completed process at the exact deadline is conservatively not claimed
 	// as successful. No raw stderr/argv is included in wrapper diagnostics.
 	if ctx.Err() != nil {

@@ -272,6 +272,16 @@ creating Go thread remains locked through Start and Wait to avoid normal
 thread retirement. The pinned Go syscall implementation records the parent
 PID and self-signals if the parent dies before installing PR_SET_PDEATHSIG.
 The child remains in the normal terminal group for interactive commands.
+The wrapper snapshots the inherited terminal's attributes when available
+and, after reaping the direct client on normal exit, failure, local cutoff,
+cancellation or timeout, restores changed attributes only if that same
+terminal remains in its own foreground process group. It does not reopen
+another terminal or signal the terminal group. A failed restoration is
+reported alongside the original operation error; a detached terminal, job
+control transfer, hung kernel, wrapper SIGKILL, or missing snapshot cannot
+be guaranteed to restore. If needed, recover from the terminal's owning
+foreground shell with `stty sane`. This is local terminal recovery only,
+not a guarantee of server-side cancellation.
 The lock remains held until real exit (kernel-stalled processes or arbitrary
 descendants can still hold it); never remove the lock file or assume a
 time-based stale owner. Interrupt or exit the original foreground command,

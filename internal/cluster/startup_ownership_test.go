@@ -206,6 +206,22 @@ func TestActualLearnerHangupBeforeEndpoint(t *testing.T) {
 	testActualStartupSignals(t, true, true)
 }
 
+// A foreground-hangup fixture must not accidentally inherit SIG_IGN from
+// the test runner (for example, nohup). GNU env can restore the disposition
+// before exec without changing this test process or production behavior.
+func foregroundSignalFixture(t *testing.T, ctx context.Context, sig os.Signal, exe string, args ...string) *exec.Cmd {
+	t.Helper()
+	if sig == syscall.SIGHUP && signal.Ignored(syscall.SIGHUP) {
+		env, err := exec.LookPath("env")
+		if err != nil {
+			t.Skip("foreground HUP fixture requires a signal-resetting env when HUP is inherited ignored")
+		}
+		t.Log("resetting inherited ignored HUP for foreground child fixture")
+		return exec.CommandContext(ctx, env, append([]string{"--default-signal=HUP", exe}, args...)...)
+	}
+	return exec.CommandContext(ctx, exe, args...)
+}
+
 func testActualStartupSignals(t *testing.T, beforeEndpoint, learner bool) {
 	t.Helper()
 	exe, e := os.Executable()
@@ -253,7 +269,7 @@ func testActualStartupSignals(t *testing.T, beforeEndpoint, learner bool) {
 				ready := filepath.Join(t.TempDir(), "ready")
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				cmd := exec.CommandContext(ctx, exe, "-test.run=^TestStartupInterruptProcessHelper$", "-test.v")
+				cmd := foregroundSignalFixture(t, ctx, sig, exe, "-test.run=^TestStartupInterruptProcessHelper$", "-test.v")
 				cmd.Env = append(os.Environ(), "NIXNETES_TEST_INTERRUPT_HELPER=1", "NIXNETES_TEST_ROOT="+root, "NIXNETES_TEST_FAKE_CTL="+m.ctl, "NIXNETES_TEST_INTERRUPT_READY="+ready)
 				if beforeEndpoint {
 					cmd.Env = append(cmd.Env, "NIXNETES_TEST_CANCEL_BEFORE_ENDPOINT=1")
@@ -436,7 +452,7 @@ printf yes > "$ACTIVE"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestSignalLaunchProcessHelper$", "-test.v")
+	cmd := foregroundSignalFixture(t, ctx, sig, exe, "-test.run=^TestSignalLaunchProcessHelper$", "-test.v")
 	cmd.Env = append(os.Environ(), "NIXNETES_TEST_LAUNCH_HELPER=1", "NIXNETES_TEST_ROOT="+root, "NIXNETES_TEST_FAKE_CTL="+ctl, "NIXNETES_TEST_FAKE_RUN="+runner, "NIXNETES_TEST_FAKE_CGROUP="+cgroot)
 	var output strings.Builder
 	cmd.Stdout = &output
