@@ -11,6 +11,27 @@ import (
 	"time"
 )
 
+// Verify all lock attributes, not just a same-inode comparison against an
+// earlier stat. An unexpected object is never accepted as lifecycle flock.
+func validStatusLockIdentity(st os.FileInfo) bool {
+	if st == nil || !st.Mode().IsRegular() {
+		return false
+	}
+	raw, ok := st.Sys().(*syscall.Stat_t)
+	return ok && raw.Mode&07777 == 0600 && raw.Uid == uint32(os.Getuid()) && raw.Nlink == 1
+}
+
+// Close can fail even after releasing its descriptor. Clear the tracked
+// reference before attempting it: no later status path can assume ownership.
+func releaseStatusLock(l *location) error {
+	old := l.lock
+	l.lock = nil
+	if old == nil || old.Close() != nil {
+		return errors.New("status lock release failed")
+	}
+	return nil
+}
+
 // Only between complete FAILED observations. All credential exports, client
 // subprocesses and endpoint observations have returned before closure of the
 // flock. Never explicitly unlock the shared OFD or accumulate successful
@@ -20,19 +41,19 @@ func statusRetryYield(ctx context.Context, l *location, original *State, pause f
 		return context.DeadlineExceeded
 	}
 	oldLock, err := l.lock.Stat()
-	if err != nil {
+	if err != nil || !validStatusLockIdentity(oldLock) {
 		return errors.New("status lock identity unavailable")
 	}
 	// Keep an independently opened descriptor to the lock inode (not a
 	// duplicate of the flock OFD), so deletion cannot cause inode reuse.
-	guardFD, err := syscall.Openat(int(l.rootDir.Fd()), ".lock", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	guardFD, err := syscall.Openat(int(l.rootDir.Fd()), ".lock", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return errors.New("status lock identity unavailable")
 	}
 	lockIdentity := os.NewFile(uintptr(guardFD), l.root+"/.lock")
 	defer lockIdentity.Close()
 	guardStat, err := lockIdentity.Stat()
-	if err != nil || !os.SameFile(oldLock, guardStat) {
+	if err != nil || !validStatusLockIdentity(guardStat) || !os.SameFile(oldLock, guardStat) {
 		return errors.New("status lock identity changed")
 	}
 	// Retain an anchored cluster descriptor through the gap to avoid inode reuse.
@@ -41,10 +62,9 @@ func statusRetryYield(ctx context.Context, l *location, original *State, pause f
 		return errors.New("status cluster identity unavailable")
 	}
 	defer oldCluster.Close()
-	if err := l.lock.Close(); err != nil {
-		return errors.New("status lock release failed")
+	if err := releaseStatusLock(l); err != nil {
+		return err
 	}
-	l.lock = nil
 	if err := pause(ctx); err != nil {
 		return err
 	}
@@ -55,7 +75,7 @@ func statusRetryYield(ctx context.Context, l *location, original *State, pause f
 		return err
 	}
 	// Reopen the original lock, NEVER create a replacement during a retry.
-	fd, err := syscall.Openat(int(l.rootDir.Fd()), ".lock", syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Openat(int(l.rootDir.Fd()), ".lock", syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return errors.New("status lock unavailable after yielding")
 	}
@@ -67,7 +87,7 @@ func statusRetryYield(ctx context.Context, l *location, original *State, pause f
 		}
 	}()
 	st, err := next.Stat()
-	if err != nil || !os.SameFile(oldLock, st) || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) || st.Sys().(*syscall.Stat_t).Nlink != 1 {
+	if err != nil || !validStatusLockIdentity(st) || !os.SameFile(oldLock, st) {
 		return errors.New("status lock changed while yielded")
 	}
 	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
