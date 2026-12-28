@@ -11,8 +11,10 @@ import (
 	"unsafe"
 )
 
-// Snapshot only the inherited input descriptor, never open an unrelated TTY.
-// Non-terminal readers continue through the ordinary client path.
+// Snapshot only a direct foreground terminal shared by stdin and stdout.
+// A pipeline or redirected output delegates terminal ownership to another
+// job (e.g. less); restoring its attributes would interfere with that job.
+// Never open an unrelated terminal.
 type clientTerminal struct {
 	input  *os.File
 	before syscall.Termios
@@ -41,18 +43,27 @@ func terminalForegroundGroup(f *os.File) (int, error) {
 	return int(group), err
 }
 
-func snapshotClientTerminal(input io.Reader) *clientTerminal {
+func snapshotClientTerminal(input io.Reader, output io.Writer) *clientTerminal {
 	f, ok := input.(*os.File)
-	if !ok || f == nil {
+	out, outOK := output.(*os.File)
+	if !ok || !outOK || f == nil || out == nil {
+		return nil
+	}
+	inStat, err := f.Stat()
+	if err != nil {
+		return nil
+	}
+	outStat, err := out.Stat()
+	if err != nil || !os.SameFile(inStat, outStat) {
+		return nil
+	}
+	g, err := terminalForegroundGroup(f)
+	if err != nil || g <= 0 || g != syscall.Getpgrp() {
 		return nil
 	}
 	mode, err := terminalMode(f)
 	if err != nil {
 		return nil
-	}
-	g, err := terminalForegroundGroup(f)
-	if err != nil || g != syscall.Getpgrp() {
-		g = 0
 	}
 	return &clientTerminal{f, mode, g}
 }
@@ -65,6 +76,13 @@ func (t *clientTerminal) restore() error {
 	if t == nil {
 		return nil
 	}
+	// A job-control handoff is not evidence of a broken terminal; the
+	// new foreground owner may intentionally have entered raw mode.
+	// Do not read or restore its modes and do not claim restoration.
+	g, err := terminalForegroundGroup(t.input)
+	if err != nil || t.group <= 0 || g != t.group || g != syscall.Getpgrp() {
+		return nil
+	}
 	current, err := terminalMode(t.input)
 	if err != nil {
 		return errClientTerminalRestore
@@ -72,9 +90,10 @@ func (t *clientTerminal) restore() error {
 	if current == t.before {
 		return nil
 	}
-	g, err := terminalForegroundGroup(t.input)
-	if err != nil || t.group <= 0 || g != t.group || g != syscall.Getpgrp() {
-		return errClientTerminalRestore
+	// Recheck ownership immediately before the write.
+	g, err = terminalForegroundGroup(t.input)
+	if err != nil || g != t.group || g != syscall.Getpgrp() {
+		return nil
 	}
 	if err = terminalIoctl(t.input, syscall.TCSETS, unsafe.Pointer(&t.before)); err != nil {
 		return errClientTerminalRestore

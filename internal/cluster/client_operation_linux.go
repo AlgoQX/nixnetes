@@ -101,7 +101,7 @@ func runUserClient(parent context.Context, l *location, binary string, args, env
 	// Bound inherited I/O pipe drain. Normal terminal file descriptors remain
 	// direct; this does not promise cancellation of external server requests.
 	c.WaitDelay = time.Second
-	terminal := snapshotClientTerminal(stdin)
+	terminal := snapshotClientTerminal(stdin, out)
 	if e = c.Start(); e != nil {
 		if ctx.Err() != nil {
 			return userClientResult(e, ctx.Err(), limited, false)
