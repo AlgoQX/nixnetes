@@ -311,7 +311,9 @@ owned unit and retains state/logs; status reports the refusal without stopping.
 Diagnostic reasons are fixed and never include raw client stderr or credentials.
 
 While another lifecycle command holds the root-wide lock, status reports a
-read-only identity snapshot and exits nonzero (readiness not verified) rather than asserting Ready.
+read-only identity snapshot with a separate two-second context budget and exits
+nonzero (readiness not verified) rather than asserting Ready. It returns a
+busy/indeterminate error if the manager does not respond in that time.
 For a running generation, status has an independent 45-second observation
 budget, including its sequential checks and bounded retries (at most 48
 attempts, retaining the former rapid-retry upper bound). Each kubectl
@@ -555,9 +557,17 @@ match and generation/resource checks pass again. If a competing operation owns
 the lock or changes identity, the observation is refused rather than resumed
 from stale readiness stages. A single slow complete observation may still hold
 the root-wide lock; this is not an instantaneous or atomic readiness snapshot.
+The existing nonblocking flock/retry mechanism provides no FIFO fairness or
+latency guarantee for a competing command. Do not run full status repeatedly
+as a polling loop: use quick status for informational monitoring, and run a
+full readiness observation explicitly when needed. A failed quick or busy
+snapshot does not prove that a workload failed.
 
 For frequent informational polling, `nixnetes status --quick` observes only the
 exact unit identity without taking the lifecycle lock or contacting Kubernetes,
-exporting credentials, creating state, or claiming readiness. Its deliberately
+exporting credentials, creating state, or claiming readiness. Quick mode and
+the busy fallback use a separate two-second context budget (earlier caller
+cancellation/deadline wins). This bounds manager/subprocess observation,
+not synchronous filesystem or kernel stalls. Its deliberately
 nonzero exit status means readiness remains unverified. Use full `status`, not
 quick mode, for readiness checks. Both modes refuse pending persistent purge.

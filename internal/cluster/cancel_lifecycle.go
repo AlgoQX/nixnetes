@@ -73,11 +73,30 @@ func snapshotTarget(ctx context.Context, m manager, o options) (generation, bool
 	return g, false, nil
 }
 
+// A poll or busy response is an informational snapshot, not a full
+// readiness observation. Do not occupy the full 45s status budget (or
+// the manager's ordinary 5s command cap). Down's latched target snapshot
+// keeps its own caller-owned budget and is unchanged.
+const statusSnapshotBudget = 2 * time.Second
+
+func observeStatusSnapshot(parent context.Context, m manager, o options) (generation, bool, error) {
+	ctx, cancel := context.WithTimeout(parent, statusSnapshotBudget)
+	defer cancel()
+	g, running, err := snapshotTarget(ctx, m, o)
+	if contextExpired(ctx) {
+		if ctx.Err() != nil {
+			return generation{}, false, ctx.Err()
+		}
+		return generation{}, false, context.DeadlineExceeded
+	}
+	return g, running, err
+}
+
 // Quick mode is explicitly informational, never reports Ready, never probes
 // the API or exports credentials. Nonzero exit prevents accidental use as a
 // readiness gate even if the exact unit was observed.
 func quickStatusSnapshot(ctx context.Context, m manager, o options, out io.Writer) error {
-	g, running, err := snapshotTarget(ctx, m, o)
+	g, running, err := observeStatusSnapshot(ctx, m, o)
 	if err != nil {
 		return fmt.Errorf("quick status indeterminate: %w", err)
 	}
@@ -92,9 +111,9 @@ func quickStatusSnapshot(ctx context.Context, m manager, o options, out io.Write
 }
 
 func busyStatus(ctx context.Context, m manager, o options, out io.Writer) error {
-	g, running, e := snapshotTarget(ctx, m, o)
+	g, running, e := observeStatusSnapshot(ctx, m, o)
 	if e != nil {
-		return fmt.Errorf("lifecycle operation active; status indeterminate: %w", e)
+		return fmt.Errorf("%w; status indeterminate: %w", errLifecycleBusy, e)
 	}
 	if g.absent {
 		fmt.Fprintln(out, "lifecycle operation active; target state not observed")
