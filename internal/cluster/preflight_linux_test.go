@@ -6,34 +6,137 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
+
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
+// Use the running test binary as a self-contained subprocess. No assumption
+// about /bin/sh, coreutils sleep, PATH, or a particular Nix store location.
+// Mark only after the helper has actually started and captured its arguments.
+func TestPreflightFixtureHelper(t *testing.T) {
+	var payload []string
+	for i, arg := range os.Args {
+		if arg == "--" {
+			payload = os.Args[i+1:]
+			break
+		}
+	}
+	if len(payload) == 0 {
+		return
+	}
+	if len(payload) < 2 {
+		os.Exit(90)
+	}
+	mode, marker := payload[0], payload[1]
+	switch mode {
+	case "delegation-delayed":
+		// Deliberately longer than the old fixed cancellation timer.
+		time.Sleep(300 * time.Millisecond)
+		if err := os.WriteFile(marker, []byte(strings.Join(payload[2:], "\n")+"\n"), 0600); err != nil {
+			os.Exit(91)
+		}
+	case "delegation":
+		if err := os.WriteFile(marker, []byte(strings.Join(payload[2:], "\n")+"\n"), 0600); err != nil {
+			os.Exit(91)
+		}
+	default:
+		if err := os.WriteFile(marker, []byte("started"), 0600); err != nil {
+			os.Exit(91)
+		}
+	}
+	switch mode {
+	case "fast", "delegation":
+		os.Exit(0)
+	case "delayed-success":
+		time.Sleep(50 * time.Millisecond)
+		os.Exit(0)
+	case "deadline", "cancel", "delegation-delayed":
+		time.Sleep(30 * time.Second)
+		os.Exit(92)
+	case "failed":
+		os.Stderr.WriteString("secret-token")
+		os.Exit(1)
+	default:
+		os.Exit(93)
+	}
+}
+
+func fixtureBinary(t *testing.T) string {
+	t.Helper()
+	p, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err = filepath.EvalSymlinks(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// Cancellation occurs only after a complete marker, never merely elapsed time.
+// It is bounded; an absent/crashed helper fails the test instead of passing.
+func awaitPreflightMarker(ctx context.Context, path, expected string) error {
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		raw, err := os.ReadFile(path)
+		if err == nil && strings.Contains(string(raw), expected) {
+			return nil
+		}
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
+}
 func TestPreflightProcessClassification(t *testing.T) {
+	binary := fixtureBinary(t)
 	for _, tc := range []struct {
-		name, script string
-		timeout      time.Duration
-		cancel       bool
-		want         error
+		name    string
+		timeout time.Duration
+		want    error
 	}{
-		{"fast", "exit 0", time.Second, false, nil},
-		{"delayed-success", "exec sleep 0.05", time.Second, false, nil},
-		{"deadline", "exec sleep 10", 30 * time.Millisecond, false, context.DeadlineExceeded},
-		{"cancel", "exec sleep 10", time.Second, true, context.Canceled},
-		{"failed", "printf secret-token; exit 1", time.Second, false, errors.New("failed")},
+		{"fast", 5 * time.Second, nil},
+		{"delayed-success", 5 * time.Second, nil},
+		{"deadline", 2 * time.Second, context.DeadlineExceeded},
+		{"cancel", 10 * time.Second, context.Canceled},
+		{"failed", 5 * time.Second, errors.New("failed")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			if tc.cancel {
-				timer := time.AfterFunc(30*time.Millisecond, cancel)
-				defer timer.Stop()
+			marker := filepath.Join(t.TempDir(), "started")
+			var handshake <-chan error
+			if tc.name == "cancel" {
+				done := make(chan error, 1)
+				handshake = done
+				go func() {
+					wait, stop := context.WithTimeout(ctx, 5*time.Second)
+					defer stop()
+					err := awaitPreflightMarker(wait, marker, "started")
+					cancel()
+					done <- err
+				}()
 			}
 			start := time.Now()
-			raw, e := runPreflight(ctx, tc.timeout, []string{"PATH=/usr/bin:/bin"}, "/bin/sh", "-c", tc.script)
+			raw, e := runPreflight(ctx, tc.timeout, []string{"PATH="}, binary, "-test.run=^TestPreflightFixtureHelper$", "--", tc.name, marker)
+			if handshake != nil {
+				if err := <-handshake; err != nil {
+					t.Fatal("helper never reached cancellation handshake", err)
+				}
+			}
+			if b, err := os.ReadFile(marker); err != nil || string(b) != "started" {
+				t.Fatal("fixture did not execute", err)
+			}
 			if tc.want == nil {
 				if e != nil {
 					t.Fatal(e)
@@ -47,8 +150,10 @@ func TestPreflightProcessClassification(t *testing.T) {
 				if !errors.Is(e, tc.want) {
 					t.Fatal(e)
 				}
+			} else if !strings.Contains(raw, "secret-token") {
+				t.Fatal("fixture failed before intended diagnostic")
 			}
-			if time.Since(start) > 2*time.Second {
+			if time.Since(start) > tc.timeout+2*time.Second {
 				t.Fatal("probe unbounded")
 			}
 			d := delegationFailure(raw, e)
@@ -135,37 +240,60 @@ func TestPreflightCleanupOwnedOnly(t *testing.T) {
 	}
 }
 func TestPreflightDelegationArgumentsAndInterruptedCleanup(t *testing.T) {
+	binary := fixtureBinary(t)
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, err = filepath.Abs(sh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
 	for _, mode := range []string{"success", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			ctl := filepath.Join(dir, "ctl")
 			run := filepath.Join(dir, "run")
 			log := filepath.Join(dir, "args")
-			script := "#!/bin/sh\nif test \"$3\" = --property=Version; then exit 0; fi\nprintf '%s\\n' 'LoadState=not-found' 'ActiveState=inactive'\n"
+			script := "#!" + sh + "\nif test \"$3\" = --property=Version; then exit 0; fi\nprintf '%s\\n' 'LoadState=not-found' 'ActiveState=inactive'\n"
 			if e := os.WriteFile(ctl, []byte(script), 0700); e != nil {
 				t.Fatal(e)
 			}
-			script = "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + log + "'\n"
+			helperMode := "delegation"
 			if mode == "cancel" {
-				script += "exec sleep 10\n"
-			} else {
-				script += "exit 0\n"
+				helperMode = "delegation-delayed"
 			}
+			script = "#!" + sh + "\nexec " + quote(binary) + " -test.run=^TestPreflightFixtureHelper$ -- " + helperMode + " " + quote(log) + " \"$@\"\n"
 			if e := os.WriteFile(run, []byte(script), 0700); e != nil {
 				t.Fatal(e)
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			var handshake <-chan error
 			if mode == "cancel" {
-				timer := time.AfterFunc(150*time.Millisecond, cancel)
-				defer timer.Stop()
+				done := make(chan error, 1)
+				handshake = done
+				go func() {
+					wait, stop := context.WithTimeout(ctx, 10*time.Second)
+					defer stop()
+					err := awaitPreflightMarker(wait, log, "synthetic-test-probe\n")
+					cancel()
+					done <- err
+				}()
 			}
 			e := (manager{ctl: ctl, run: run, probe: "synthetic-test-probe"}).ensureBus(ctx)
+			if handshake != nil {
+				if err := <-handshake; err != nil {
+					t.Fatal("delegation fixture never reached argument handshake", err)
+				}
+			}
 			if mode == "success" && e != nil {
 				t.Fatal(e)
 			}
-			if mode == "cancel" && (!errors.Is(e, context.Canceled) || strings.Contains(e.Error(), "unsupported")) {
-				t.Fatal(e)
+			if mode == "cancel" && (!errors.Is(e, context.Canceled) || strings.Contains(e.Error(), "unsupported") ||
+				!strings.Contains(e.Error(), "transient probe not observed (late start not excluded)")) {
+				t.Fatal("expected cancellation and exact absent-unit cleanup diagnostic", e)
 			}
 			b, e := os.ReadFile(log)
 			if e != nil {

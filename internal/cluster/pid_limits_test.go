@@ -146,6 +146,51 @@ func TestPIDBudgetLaunchPropertyAndState(t *testing.T) {
 	}
 }
 
+// Learner launch explicitly refuses /tmp and /var. Keep this synthetic
+// fixture under an admissible canonical directory; don't weaken the launcher
+// or accidentally test an early path refusal instead of the PID/memory gates.
+func outerPIDFixtureRoot(t *testing.T) string {
+	t.Helper()
+	allowed := func(p string) bool {
+		for _, denied := range []string{"/tmp", "/var", "/run"} {
+			if p == denied || strings.HasPrefix(p, denied+"/") {
+				return false
+			}
+		}
+		return filepath.IsAbs(p)
+	}
+	temporary, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allowed(temporary) {
+		return temporary
+	}
+	// NixOS may put ordinary temporary test directories under /tmp.
+	// Use a disposable directory in the checkout, not a system path.
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd, err = filepath.EvalSymlinks(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !allowed(cwd) {
+		t.Fatal("PID fixture needs a writable canonical checkout or TMPDIR outside /tmp, /var, and /run")
+	}
+	root, err := os.MkdirTemp(cwd, ".nixnetes-pid-fixture-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(root); err != nil {
+			t.Error(err)
+		}
+	})
+	return root
+}
+
 func TestOuterPIDCapGateBeforeRootlessKit(t *testing.T) {
 	bash, err := exec.LookPath("bash")
 	if err != nil {
@@ -161,7 +206,7 @@ func TestOuterPIDCapGateBeforeRootlessKit(t *testing.T) {
 		memoryRequested, memoryActual string
 	}{{"valid", "2048", "2048", true, "", ""}, {"wrong", "2049", "2048", false, "", ""}, {"unlimited", "max", "2048", false, "", ""}, {"missing", "", "2048", false, "", ""}, {"arithmetic", "2047", "2047", false, "", ""}, {"missing-cpuset", "2048", "2048", false, "", ""}, {"learner-low", "2048", "2048", true, "1024", "1073741824"}, {"learner-standard", "2048", "2048", true, "2048", "2147483648"}, {"learner-high", "2048", "2048", true, "16384", "17179869184"}, {"learner-memory-mismatch", "2048", "2048", false, "2048", "1073741824"}, {"learner-memory-unlimited", "2048", "2048", false, "2048", "max"}, {"learner-memory-missing", "2048", "2048", false, "2048", ""}, {"learner-memory-invalid", "2048", "2048", false, "99999", "2147483648"}} {
 		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
+			root := outerPIDFixtureRoot(t)
 			data := filepath.Join(root, "data")
 			rk := filepath.Join(data, "rk-test")
 			bin := filepath.Join(root, "bin")
@@ -234,8 +279,24 @@ func TestOuterPIDCapGateBeforeRootlessKit(t *testing.T) {
 				if err != nil || readErr != nil || !strings.HasSuffix(string(args), suffix) {
 					t.Fatalf("correct cap refused: %v %v %s", err, readErr, out)
 				}
-			} else if err == nil || !os.IsNotExist(readErr) {
-				t.Fatalf("bad cap reached RootlessKit: %v %v %s", err, readErr, out)
+			} else {
+				if err == nil || !os.IsNotExist(readErr) {
+					t.Fatalf("bad cap reached RootlessKit: %v %v %s", err, readErr, out)
+				}
+				reason := "finite service PID limit not enforced"
+				switch tc.name {
+				case "arithmetic":
+					reason = "PID budget outside allowed bounds"
+				case "missing-cpuset":
+					reason = "missing service controller: cpuset"
+				case "learner-memory-mismatch", "learner-memory-unlimited", "learner-memory-missing":
+					reason = "finite learner service memory limit not enforced"
+				case "learner-memory-invalid":
+					reason = "learner memory budget outside allowed bounds"
+				}
+				if !strings.Contains(string(out), reason) {
+					t.Fatalf("wrong rejection stage, expected %q: %s", reason, out)
+				}
 			}
 		})
 	}
