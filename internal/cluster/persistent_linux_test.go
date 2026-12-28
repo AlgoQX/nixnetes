@@ -335,3 +335,80 @@ func TestPersistentCreationIntentClearedOnlyOnRecordedIdentity(t *testing.T) {
 		t.Fatal("impossible pending and committed identity accepted")
 	}
 }
+
+func TestPersistentBindingState(t *testing.T) {
+	cases := []struct {
+		name         string
+		phase        any
+		ref          any
+		bound, ready bool
+		issue        string
+	}{
+		{"available unbound", "Available", nil, false, true, ""},
+		{"initial pending", "Pending", nil, false, false, ""},
+		{"missing phase", nil, nil, false, false, ""},
+		{"bound absent ref", "Bound", nil, false, false, persistentBindingMismatch},
+		{"released", "Released", map[string]any{"name": "private-canary"}, false, false, persistentBindingTerminal},
+		{"failed", "Failed", nil, false, false, persistentBindingTerminal},
+		{"unknown phase", "private-canary", nil, false, false, persistentBindingMismatch},
+		{"invalid phase type", []any{"Bound"}, nil, false, false, persistentBindingMismatch},
+		{"prebinding", "Available", map[string]any{"name": "postgres-data", "namespace": "team-a"}, false, false, ""},
+		{"pending with ref", "Pending", map[string]any{"name": "postgres-data", "namespace": "team-a", "uid": "claim-1"}, false, false, ""},
+		{"valid bound arbitrary name", "Bound", map[string]any{"name": "pg-data.v2", "namespace": "team-a", "uid": "claim-1", "kind": "PersistentVolumeClaim", "apiVersion": "v1"}, true, true, ""},
+		{"bound missing uid", "Bound", map[string]any{"name": "pg", "namespace": "default"}, false, false, persistentBindingMismatch},
+		{"invalid uid type", "Bound", map[string]any{"name": "pg", "namespace": "default", "uid": 12}, false, false, persistentBindingMismatch},
+		{"invalid namespace", "Bound", map[string]any{"name": "pg", "namespace": "../private-canary", "uid": "claim-1"}, false, false, persistentBindingMismatch},
+		{"invalid name", "Bound", map[string]any{"name": "pg/other", "namespace": "default", "uid": "claim-1"}, false, false, persistentBindingMismatch},
+		{"other kind", "Bound", map[string]any{"name": "pg", "namespace": "default", "uid": "claim-1", "kind": "Secret"}, false, false, persistentBindingMismatch},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, _ := json.Marshal(map[string]any{"spec": map[string]any{"claimRef": tc.ref}, "status": map[string]any{"phase": tc.phase}})
+			binding, ready, issue := persistentBindingState(body)
+			if (binding != nil) != tc.bound || ready != tc.ready || issue != tc.issue || strings.Contains(issue, "private-canary") {
+				t.Fatalf("unexpected binding state: %v, %v, %s", binding != nil, ready, issue)
+			}
+			if binding != nil && (binding.name != "pg-data.v2" || binding.namespace != "team-a" || binding.uid != "claim-1") {
+				t.Fatal("claim identity not exact")
+			}
+		})
+	}
+}
+
+func TestPersistentReciprocalClaimState(t *testing.T) {
+	want := persistentBinding{"arbitrary-claim", "team-a", "claim-1"}
+	type mutation func(map[string]any)
+	tests := []struct {
+		name   string
+		mutate mutation
+		ready  bool
+		issue  string
+	}{
+		{"valid bound", func(m map[string]any) {}, true, ""},
+		{"pending transition", func(m map[string]any) { m["status"].(map[string]any)["phase"] = "Pending" }, false, ""},
+		{"unrecognized phase", func(m map[string]any) { m["status"].(map[string]any)["phase"] = "Unknown" }, false, persistentBindingMismatch},
+		{"released uid replaced", func(m map[string]any) { m["metadata"].(map[string]any)["uid"] = "different" }, false, persistentBindingMismatch},
+		{"namespace mismatch", func(m map[string]any) { m["metadata"].(map[string]any)["namespace"] = "other" }, false, persistentBindingMismatch},
+		{"name mismatch", func(m map[string]any) { m["metadata"].(map[string]any)["name"] = "other" }, false, persistentBindingMismatch},
+		{"deleting", func(m map[string]any) { m["metadata"].(map[string]any)["deletionTimestamp"] = "private-canary" }, false, persistentBindingMismatch},
+		{"volume mismatch", func(m map[string]any) { m["spec"].(map[string]any)["volumeName"] = "other" }, false, persistentBindingMismatch},
+		{"class mismatch", func(m map[string]any) { m["spec"].(map[string]any)["storageClassName"] = "other" }, false, persistentBindingMismatch},
+		{"mode mismatch", func(m map[string]any) { m["spec"].(map[string]any)["volumeMode"] = "Block" }, false, persistentBindingMismatch},
+		{"access mismatch", func(m map[string]any) { m["spec"].(map[string]any)["accessModes"] = []any{"ReadWriteMany"} }, false, persistentBindingMismatch},
+		{"wrong object", func(m map[string]any) { m["kind"] = "Secret" }, false, persistentBindingMismatch},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := map[string]any{"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+				"metadata": map[string]any{"name": want.name, "namespace": want.namespace, "uid": want.uid},
+				"spec":     map[string]any{"storageClassName": persistentClass, "volumeName": persistentPV, "volumeMode": "Filesystem", "accessModes": []any{"ReadWriteOnce"}},
+				"status":   map[string]any{"phase": "Bound"}}
+			tt.mutate(m)
+			body, _ := json.Marshal(m)
+			ready, issue := persistentClaimState(body, want)
+			if ready != tt.ready || issue != tt.issue || strings.Contains(issue, "private-canary") {
+				t.Fatalf("unexpected result: %v, %q", ready, issue)
+			}
+		})
+	}
+}

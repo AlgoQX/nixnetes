@@ -443,8 +443,13 @@ GID999 and 02770; this exact child root is bind-mounted on private
 `/var/lib/nixnetes-postgres` with identity plus nosuid/nodev/noexec readback.
 No host mount changes or global permissions are needed. The host state
 ancestor remains 0700. Readiness checks the exact StorageClass/PV API
-specification as well as existing API/Hello gates, not actual PVC binding
-or data integrity. Same-owner concurrent modification/hostile workload
+specification as well as existing API/Hello gates. An Available PV without
+a claim passes declaration readiness. If Bound, the PV claim reference must
+match the non-deleting Bound PVC by exact UID, namespace, name, volumeName,
+class, access mode and filesystem mode; incomplete transitions wait and
+Released/Failed or inconsistent references refuse. This is read-only
+reciprocal identity, not manager ownership, single-writer fencing or data
+integrity. Same-owner concurrent modification/hostile workload
 remains outside the threat model.
 
 The ordinary PVC below illustrates the intended binding contract, not a
@@ -455,8 +460,8 @@ volumeName pre-binds the intended PV; scheduling must satisfy the recorded
 isolated node affinity. WaitForFirstConsumer is not a promise that a
 pre-bound claim remains Pending until a Pod exists. Do not override node
 placement, run a second writer or delete/recreate the PVC to move it.
-Retain can leave a PV Released with the old claim reference; declaration
-readiness is not claim usability.
+Retain can leave a PV Released with the old claim reference; readiness
+refuses and preserves the root, rather than recycling the volume.
 See [upstream PV binding and reclaim](https://kubernetes.io/docs/concepts/storage/persistent-volumes/).
 
 ```yaml
@@ -536,8 +541,8 @@ has a deletion timestamp, the static spec changes, or the class becomes
 default, readiness refuses. A newly launched owned generation stops on
 local readiness refusal; an already running generation is not implicitly
 stopped. There is no general offline repair or automatic claimRef/finalizer
-clearing. A Released PV may pass declaration readback but cannot be
-assumed attachable. Stop normally using the original exact profile if
+clearing. A Released or Failed PV cannot pass the binding readiness gate;
+no automatic repair or rebinding is attempted. Stop normally using the original exact profile if
 ownership permits; retain the root, logs and backup. Do not purge to
 recover from failed DB startup. See [maintenance and recovery proposal](research/persistent-maintenance-recovery.md).
 

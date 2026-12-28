@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"regexp"
+	"strings"
 	"syscall"
 
 	"github.com/AlgoQX/nixnetes/internal/volumeguard"
@@ -312,7 +314,8 @@ func stagePersistentManifests(l *location, s *State) error {
 
 // Observe only the exact static declarations with the existing redacted,
 // certificate-only loopback API transport. No privilege addition or mutation.
-// Existence/spec verification is not a claim that a PVC can bind or persist.
+// Existence/spec verification and read-only reciprocal Bound claim identity
+// are not workload authorization or proof that a PVC can bind or persist.
 func persistentReady(ctx context.Context, l *location, s *State) (bool, error) {
 	if !s.Persistent {
 		return true, nil
@@ -355,6 +358,32 @@ func persistentReady(ctx context.Context, l *location, s *State) (bool, error) {
 		}
 		if issue := persistentDeclarationIssue(body, x.want, x.pv); issue != "" {
 			return false, &localReadinessFailure{issue}
+		}
+		if x.pv {
+			binding, ready, issue := persistentBindingState(body)
+			if issue != "" {
+				return false, &localReadinessFailure{issue}
+			}
+			if !ready {
+				return false, nil
+			}
+			if binding != nil {
+				path := "/api/v1/namespaces/" + binding.namespace + "/persistentvolumeclaims/" + binding.name
+				status, body, e := h.requestStatus(ctx, "GET", path, "application/json", nil)
+				if e != nil || status == 404 || status == 429 || status >= 500 {
+					return false, nil
+				}
+				if status != 200 {
+					return false, &localReadinessFailure{persistentBindingMismatch}
+				}
+				ready, issue = persistentClaimState(body, *binding)
+				if issue != "" {
+					return false, &localReadinessFailure{issue}
+				}
+				if !ready {
+					return false, nil
+				}
+			}
 		}
 	}
 	return !contextExpired(ctx), nil
@@ -438,4 +467,112 @@ func persistentDeclarationIssue(body, want []byte, pv bool) string {
 		}
 	}
 	return ""
+}
+
+// Readiness remains a declaration check, with reciprocal identity verification
+// if the controller reports a Bound PV. It never authorizes a workload or
+// guarantees single-writer fencing. All diagnostic strings are fixed.
+const persistentBindingMismatch = "static PersistentVolume claim binding differs from reciprocal claim identity; retain data for inspection"
+const persistentBindingTerminal = "static PersistentVolume is released or failed; retain data for inspection; no automatic repair"
+
+type persistentBinding struct {
+	name, namespace, uid string
+}
+
+var persistentDNSLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
+
+func persistentClaimName(s string) bool {
+	if len(s) == 0 || len(s) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(s, ".") {
+		if len(label) > 63 || !persistentDNSLabel.MatchString(label) {
+			return false
+		}
+	}
+	return true
+}
+
+// The PV's declaration has already been checked; return a binding to verify,
+// readiness to continue, or a fixed local failure. Unbound Pending/Available
+// transitions must not be mistaken for a verified Bound claim.
+func persistentBindingState(body []byte) (*persistentBinding, bool, string) {
+	var m map[string]any
+	if json.Unmarshal(body, &m) != nil {
+		return nil, false, persistentBindingMismatch
+	}
+	spec, ok := m["spec"].(map[string]any)
+	if !ok {
+		return nil, false, persistentBindingMismatch
+	}
+	status, statusOK := m["status"].(map[string]any)
+	phase, phaseOK := status["phase"].(string)
+	if (m["status"] != nil && !statusOK) || (status["phase"] != nil && !phaseOK) {
+		return nil, false, persistentBindingMismatch
+	}
+	if phase == "Released" || phase == "Failed" {
+		return nil, false, persistentBindingTerminal
+	}
+	if phase != "" && phase != "Pending" && phase != "Available" && phase != "Bound" {
+		return nil, false, persistentBindingMismatch
+	}
+	if spec["claimRef"] == nil {
+		switch phase {
+		case "Available":
+			return nil, true, ""
+		case "Bound":
+			return nil, false, persistentBindingMismatch
+		default:
+			return nil, false, ""
+		}
+	}
+	ref, ok := spec["claimRef"].(map[string]any)
+	if !ok {
+		return nil, false, persistentBindingMismatch
+	}
+	name, _ := ref["name"].(string)
+	namespace, _ := ref["namespace"].(string)
+	uid, uidString := ref["uid"].(string)
+	if !persistentClaimName(name) || len(namespace) > 63 || !persistentDNSLabel.MatchString(namespace) ||
+		(ref["uid"] != nil && !uidString) || len(uid) > 128 ||
+		(ref["kind"] != nil && ref["kind"] != "PersistentVolumeClaim") ||
+		(ref["apiVersion"] != nil && ref["apiVersion"] != "v1") {
+		return nil, false, persistentBindingMismatch
+	}
+	if phase != "Bound" {
+		// Pre-binding may legitimately precede a UID; wait for the controller.
+		return nil, false, ""
+	}
+	if uid == "" {
+		return nil, false, persistentBindingMismatch
+	}
+	return &persistentBinding{name, namespace, uid}, true, ""
+}
+
+func persistentClaimState(body []byte, want persistentBinding) (bool, string) {
+	var m map[string]any
+	if json.Unmarshal(body, &m) != nil || m["apiVersion"] != "v1" || m["kind"] != "PersistentVolumeClaim" {
+		return false, persistentBindingMismatch
+	}
+	meta, ok := m["metadata"].(map[string]any)
+	if !ok || meta["name"] != want.name || meta["namespace"] != want.namespace || meta["uid"] != want.uid || meta["deletionTimestamp"] != nil {
+		return false, persistentBindingMismatch
+	}
+	spec, ok := m["spec"].(map[string]any)
+	if !ok || spec["storageClassName"] != persistentClass || spec["volumeName"] != persistentPV ||
+		spec["volumeMode"] != "Filesystem" || !reflect.DeepEqual(spec["accessModes"], []any{"ReadWriteOnce"}) {
+		return false, persistentBindingMismatch
+	}
+	status, statusOK := m["status"].(map[string]any)
+	if m["status"] != nil && !statusOK {
+		return false, persistentBindingMismatch
+	}
+	switch status["phase"] {
+	case "Bound":
+		return true, ""
+	case "Pending", nil, "":
+		return false, ""
+	default:
+		return false, persistentBindingMismatch
+	}
 }
