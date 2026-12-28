@@ -500,6 +500,11 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		var stop context.CancelFunc
 		ctx, stop = startupInterruptContext()
 		defer stop()
+		if cmd == "status" {
+			var cancel context.CancelFunc
+			ctx, cancel = statusObservationContext(ctx)
+			defer cancel()
+		}
 	}
 	m, e := managerFromEnv()
 	if e != nil {
@@ -612,9 +617,7 @@ func Run(args []string, out, errout io.Writer) (result error) {
 			fmt.Fprintf(out, "%s: stopped (%s)\n", s.Name, s.Runtime)
 			return nil
 		}
-		statusCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-		defer cancel()
-		stage, probeErr := inspectRunningStatus(statusCtx, s.APIPort, s.DemoPort, loopbackState,
+		stage, probeErr := inspectRunningStatus(ctx, s.APIPort, s.DemoPort, loopbackState,
 			func(ctx context.Context, stage func(statusStage)) (bool, error) {
 				return apiReadyWithStage(ctx, l, s, nil, stage)
 			},
@@ -625,10 +628,13 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		if probeErr != nil {
 			return fmt.Errorf("%s: running; readiness probe refused (%s): %w", s.Name, stage, probeErr)
 		}
-		if stage == statusReady {
+		if stage == statusReady && !contextExpired(ctx) {
 			return reportReadyStatus(l, s, out)
 		}
-		return fmt.Errorf("%s: running; %s; see %s", s.Name, stage, l.path("server.log"))
+		if stage == statusReady {
+			stage = statusGeneration
+		}
+		return fmt.Errorf("%s: running; %s; see %s", s.Name, statusObservationOutcome(ctx, stage), l.path("server.log"))
 	}
 	if !u.running() {
 		return errors.New("cluster stopped")
@@ -1365,7 +1371,7 @@ func apiReadyWithStage(parent context.Context, l *location, s *State, timing *ph
 	if contextExpired(parent) {
 		return false, nil
 	}
-	if e := exportReadinessKubeconfig(parent, func() error { return l.exportKubeconfig(s) }, 2*time.Second, 100*time.Millisecond); e != nil {
+	if e := exportReadinessKubeconfig(parent, func() error { return l.exportKubeconfig(s) }, readinessKubeconfigRetryBudget, 100*time.Millisecond); e != nil {
 		if contextExpired(parent) || errors.Is(e, errGuestKubeconfigPending) {
 			return false, nil
 		}
@@ -1377,7 +1383,7 @@ func apiReadyWithStage(parent context.Context, l *location, s *State, timing *ph
 		{"rollout", "status", "deployment/nixnetes-hello", "-n", "nixnetes-demo", "--timeout=2s"},
 	} {
 		stage([3]statusStage{statusAPI, statusNodes, statusRollout}[i])
-		ctx, cancel := context.WithTimeout(parent, 8*time.Second)
+		ctx, cancel := context.WithTimeout(parent, readinessClientBudget)
 		err := runClient(ctx, l, s, args...)
 		cancel()
 		if err != nil {
@@ -1400,7 +1406,7 @@ func apiReadyWithStage(parent context.Context, l *location, s *State, timing *ph
 	return !contextExpired(parent), nil
 }
 func demoOK(ctx context.Context, port int) bool {
-	c := http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	c := http.Client{Timeout: readinessHelloBudget, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer c.CloseIdleConnections()
 	req, e := http.NewRequestWithContext(ctx, "GET", "http://"+net.JoinHostPort("127.0.0.1", strconv.Itoa(port))+"/", nil)
 	if e != nil {

@@ -296,6 +296,19 @@ Diagnostic reasons are fixed and never include raw client stderr or credentials.
 
 While another lifecycle command holds the root-wide lock, status reports a
 read-only identity snapshot and exits nonzero (readiness not verified) rather than asserting Ready.
+For a running generation, status has an independent 45-second observation
+budget, including its sequential checks and bounded retries (at most 48
+attempts, retaining the former rapid-retry upper bound). Each kubectl
+process retains its eight-second cap, the Hello HTTP request its two-second
+cap, user-manager queries their five-second cap, and incomplete kubeconfig
+content its two-second retry window. Caller cancellation or an earlier
+deadline still takes precedence. Only all successful current observations and
+final exact generation/cap verification may report ready; a timeout is
+indeterminate, not proof that the workload failed. Status never stops a
+generation and does not extend startup's readiness deadline. It holds the
+existing lifecycle lock while observing; another command may report busy
+during that period. The context budget cannot bound a hung kernel or
+synchronous filesystem syscall.
 A repeated up only checks health of an existing running generation; local
 probe refusal, cancellation or timeout never stops that existing unit.
 During foreground up, SIGINT/SIGTERM and a delivered SIGHUP cancel through
