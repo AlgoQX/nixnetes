@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -85,7 +87,7 @@ func userClientResult(e, errorContext error, cutoffLimited, started bool) error 
 // Called only after exact generation, pinned client, private environment and
 // argument guards have passed. Keep lifecycle flock inherited until direct
 // child exits/reaps. No shell, no process-group kill, no automatic retry.
-func runUserClient(parent context.Context, l *location, binary string, args, env []string, stdin io.Reader, out, errout io.Writer, wall time.Duration, cutoff time.Time) (result error) {
+func runUserClient(parent context.Context, l *location, binary string, args, env []string, stdin io.Reader, out, errout io.Writer, wall time.Duration, cutoff time.Time, explicitTTY bool) (result error) {
 	ctx, cancel, limited, e := userClientContext(parent, wall, cutoff)
 	if e != nil {
 		return userClientResult(e, e, limited, false)
@@ -101,7 +103,21 @@ func runUserClient(parent context.Context, l *location, binary string, args, env
 	// Bound inherited I/O pipe drain. Normal terminal file descriptors remain
 	// direct; this does not promise cancellation of external server requests.
 	c.WaitDelay = time.Second
-	terminal := snapshotClientTerminal(stdin, out)
+	terminal := snapshotClientTerminal(stdin, out, explicitTTY)
+	// A redirected explicitly interactive client is special: never
+	// restore on normal pager/client exit or a deadline/exit race.
+	// Record only a successful wrapper-initiated exact-child kill.
+	var wrapperKilled atomic.Bool
+	if terminal != nil && terminal.cancelOnly {
+		kill := c.Cancel
+		c.Cancel = func() error {
+			err := kill()
+			if err == nil {
+				wrapperKilled.Store(true)
+			}
+			return err
+		}
+	}
 	if e = c.Start(); e != nil {
 		if ctx.Err() != nil {
 			return userClientResult(e, ctx.Err(), limited, false)
@@ -112,6 +128,15 @@ func runUserClient(parent context.Context, l *location, binary string, args, env
 	// Wait has reaped the direct child before restoring the caller's TTY.
 	// Keep the original operation/cancellation error, even on restore refusal.
 	defer func() {
+		if terminal == nil || c.ProcessState == nil {
+			return
+		}
+		if terminal.cancelOnly {
+			status, ok := c.ProcessState.Sys().(syscall.WaitStatus)
+			if !wrapperKilled.Load() || !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+				return
+			}
+		}
 		if err := terminal.restore(); err != nil {
 			result = errors.Join(result, err)
 		}

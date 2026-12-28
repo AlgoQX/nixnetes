@@ -130,7 +130,7 @@ func TestUserClientTimeoutProcessAndNoRetry(t *testing.T) {
 				wall = 2 * time.Second
 			}
 			start := time.Now()
-			e = runUserClient(ctx, l, "/bin/sh", []string{"-c", script}, []string{"PATH=/usr/bin:/bin"}, nil, io.Discard, io.Discard, wall, cutoff)
+			e = runUserClient(ctx, l, "/bin/sh", []string{"-c", script}, []string{"PATH=/usr/bin:/bin"}, nil, io.Discard, io.Discard, wall, cutoff, false)
 			if time.Since(start) > 3*time.Second {
 				t.Fatal("unbounded client")
 			}

@@ -700,7 +700,7 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		return e
 	}
 	clientArgs := l.operationClientArgs(learner, o.clientRequestTimeout, rest...)
-	return runUserClient(ctx, l, s.Client, clientArgs, env, os.Stdin, out, errout, o.clientOperationTimeout, learnerCutoff)
+	return runUserClient(ctx, l, s.Client, clientArgs, env, os.Stdin, out, errout, o.clientOperationTimeout, learnerCutoff, !learner && explicitClientTTY(rest))
 }
 func copyPrivate(dst, src string) error {
 	input, e := os.Open(src)

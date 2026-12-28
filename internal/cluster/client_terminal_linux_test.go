@@ -73,15 +73,42 @@ func TestClientTerminalWrapperFixture(t *testing.T) {
 		return
 	}
 	mode := os.Getenv("NIXNETES_TEST_RAW_MODE")
+	redirected := strings.HasPrefix(mode, "pipe-") || strings.HasPrefix(mode, "file-")
+	var out io.Writer = os.Stdin
+	if strings.HasPrefix(mode, "pipe-") {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		defer w.Close()
+		out = w
+		mode = strings.TrimPrefix(mode, "pipe-")
+	} else if strings.HasPrefix(mode, "file-") {
+		f, err := os.Create(filepath.Join(t.TempDir(), "transcript"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		out = f
+		mode = strings.TrimPrefix(mode, "file-")
+	}
 	before, err := terminalMode(os.Stdin)
 	if err != nil || before.Lflag&(syscall.ICANON|syscall.ECHO|syscall.ISIG) == 0 {
 		t.Fatal("initial canonical terminal required", err)
 	}
-	guard := snapshotClientTerminal(os.Stdin, os.Stdin)
-	if guard == nil || guard.group != syscall.Getpgrp() {
+	ttyRequested := redirected && explicitClientTTY([]string{"exec", "-i", "-t", "fixture", "--", "sh"})
+	guard := snapshotClientTerminal(os.Stdin, out, ttyRequested)
+	if guard == nil || guard.group != syscall.Getpgrp() || guard.cancelOnly != redirected {
 		t.Fatal("owned foreground terminal not observed")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if mode == "sigint" {
+		ctx, cancel = startupInterruptContext()
+	} else {
+		ctx, cancel = context.WithCancel(context.Background())
+	}
 	defer cancel()
 	lock, err := os.OpenFile(filepath.Join(t.TempDir(), "lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -89,11 +116,16 @@ func TestClientTerminalWrapperFixture(t *testing.T) {
 	}
 	defer lock.Close()
 	marker := filepath.Join(t.TempDir(), "raw")
-	if mode == "cancel" {
+	if mode == "cancel" || mode == "sigint" {
 		go func() {
 			for !contextExpired(ctx) {
 				if _, e := os.Stat(marker); e == nil {
-					cancel()
+					if mode == "sigint" {
+						// Signal only this isolated wrapper, never a terminal group.
+						_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+					} else {
+						cancel()
+					}
 					return
 				}
 				time.Sleep(10 * time.Millisecond)
@@ -111,7 +143,7 @@ func TestClientTerminalWrapperFixture(t *testing.T) {
 	}
 	e := runUserClient(ctx, &location{lock: lock}, exe, []string{"-test.run=^TestClientTerminalRawChildFixture$"}, []string{
 		"NIXNETES_TEST_RAW_CHILD=1", "NIXNETES_TEST_RAW_MARKER=" + marker, "NIXNETES_TEST_RAW_MODE=" + mode,
-	}, os.Stdin, os.Stdin, io.Discard, wall, cutoff)
+	}, os.Stdin, out, io.Discard, wall, cutoff, ttyRequested)
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatal("child did not actually set raw mode", err)
 	}
@@ -129,7 +161,7 @@ func TestClientTerminalWrapperFixture(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	if mode == "cancel" && !errors.Is(e, context.Canceled) {
+	if (mode == "cancel" || mode == "sigint") && !errors.Is(e, context.Canceled) {
 		t.Fatal(e)
 	}
 	if errors.Is(e, errClientTerminalRestore) {
@@ -142,7 +174,7 @@ func TestClientTerminalWrapperFixture(t *testing.T) {
 }
 
 func TestUserClientRestoresOwnedPTY(t *testing.T) {
-	for _, mode := range []string{"success", "failure", "timeout", "cancel", "cutoff"} {
+	for _, mode := range []string{"success", "failure", "timeout", "cancel", "cutoff", "pipe-timeout", "file-timeout", "pipe-sigint", "file-sigint"} {
 		t.Run(mode, func(t *testing.T) {
 			_, slave := fixturePTY(t)
 			before, err := terminalMode(slave)
@@ -177,9 +209,9 @@ func TestClientTerminalNonForegroundRefusesWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	guard := snapshotClientTerminal(slave, slave)
-	if guard != nil {
-		t.Fatal("fixture unexpectedly controls PTY")
+	guard := snapshotClientTerminal(slave, slave, false)
+	if guard != nil || snapshotClientTerminal(slave, io.Discard, true) != nil {
+		t.Fatal("fixture unexpectedly controls PTY, including explicit TTY hint")
 	}
 	changed := before
 	changed.Lflag &^= syscall.ECHO
@@ -193,7 +225,7 @@ func TestClientTerminalNonForegroundRefusesWrite(t *testing.T) {
 	if err != nil || after != changed {
 		t.Fatal("unowned terminal was modified", err)
 	}
-	if snapshotClientTerminal(strings.NewReader("hello"), io.Discard) != nil {
+	if snapshotClientTerminal(strings.NewReader("hello"), io.Discard, false) != nil {
 		t.Fatal("nonterminal stored")
 	}
 }
@@ -228,7 +260,7 @@ func waitTTYMarker(dir string) error {
 	return errors.New("mock client did not start")
 }
 
-func runTTYWaitChild(t *testing.T, dir string, out io.Writer) error {
+func runTTYWaitChild(t *testing.T, dir string, out io.Writer, explicitTTY bool) error {
 	t.Helper()
 	lock, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -240,7 +272,7 @@ func runTTYWaitChild(t *testing.T, dir string, out io.Writer) error {
 		return err
 	}
 	return runUserClient(context.Background(), &location{lock: lock}, exe, []string{"-test.run=^TestClientTerminalWaitChildFixture$"},
-		[]string{"NIXNETES_TEST_TTY_WAIT=" + dir}, os.Stdin, out, io.Discard, 5*time.Second, time.Time{})
+		[]string{"NIXNETES_TEST_TTY_WAIT=" + dir}, os.Stdin, out, io.Discard, 5*time.Second, time.Time{}, explicitTTY)
 }
 
 func TestClientTerminalBackgroundFixture(t *testing.T) {
@@ -253,7 +285,7 @@ func TestClientTerminalBackgroundFixture(t *testing.T) {
 		t.Fatal("background fixture not a different process group", err)
 	}
 	// An ordinary background kubectl can have both direct terminal FDs.
-	if err = runTTYWaitChild(t, dir, os.Stdin); err != nil {
+	if err = runTTYWaitChild(t, dir, os.Stdin, os.Getenv("NIXNETES_TEST_TTY_BACKGROUND_EXPLICIT") == "1"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -271,7 +303,7 @@ func TestClientTerminalPagerWrapperFixture(t *testing.T) {
 	raw.Lflag &^= syscall.ECHO | syscall.ICANON
 	dir := t.TempDir()
 	switch mode {
-	case "pipeline":
+	case "pipeline", "pipeline-explicit":
 		// Pager already switched the shared local terminal to raw. The
 		// kubectl wrapper's stdout is a real pipe, not that terminal.
 		if err = terminalIoctl(os.Stdin, syscall.TCSETS, unsafe.Pointer(&raw)); err != nil {
@@ -295,7 +327,7 @@ func TestClientTerminalPagerWrapperFixture(t *testing.T) {
 			done <- e
 		}()
 		// Fake pager exits and restores canonical mode before client exit.
-		if err = runTTYWaitChild(t, dir, pipeW); err != nil {
+		if err = runTTYWaitChild(t, dir, pipeW, mode == "pipeline-explicit"); err != nil {
 			t.Fatal(err)
 		}
 		if err = <-done; err != nil {
@@ -305,7 +337,7 @@ func TestClientTerminalPagerWrapperFixture(t *testing.T) {
 		if err != nil || after != before {
 			t.Fatal("pipeline client re-applied pager raw mode", err)
 		}
-	case "background":
+	case "background", "background-explicit":
 		exe, err := os.Executable()
 		if err != nil {
 			t.Fatal(err)
@@ -314,6 +346,9 @@ func TestClientTerminalPagerWrapperFixture(t *testing.T) {
 		defer cancel()
 		child := exec.CommandContext(ctx, exe, "-test.run=^TestClientTerminalBackgroundFixture$", "-test.v")
 		child.Env = append(os.Environ(), "NIXNETES_TEST_TTY_BACKGROUND="+dir)
+		if mode == "background-explicit" {
+			child.Env = append(child.Env, "NIXNETES_TEST_TTY_BACKGROUND_EXPLICIT=1")
+		}
 		child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		child.Stdin = os.Stdin
 		var output strings.Builder
@@ -357,7 +392,7 @@ func TestClientTerminalPagerWrapperFixture(t *testing.T) {
 }
 
 func TestClientTerminalPagerAndBackgroundOwnership(t *testing.T) {
-	for _, mode := range []string{"pipeline", "background"} {
+	for _, mode := range []string{"pipeline", "pipeline-explicit", "background", "background-explicit"} {
 		t.Run(mode, func(t *testing.T) {
 			_, slave := fixturePTY(t)
 			before, err := terminalMode(slave)
@@ -383,5 +418,43 @@ func TestClientTerminalPagerAndBackgroundOwnership(t *testing.T) {
 				t.Fatal("outer fixture mode not restored", err)
 			}
 		})
+	}
+}
+
+func TestExplicitClientTTYRecoveryHint(t *testing.T) {
+	for _, args := range [][]string{
+		{"exec", "-i", "-t", "fixture", "--", "sh"},
+		{"exec", "fixture", "--stdin=true", "--tty=true", "--container=one", "--", "sh"},
+		{"exec", "-n", "ns", "-c", "one", "--tty", "--stdin", "fixture", "--", "sh"},
+		{"attach", "-i", "-t", "fixture"},
+		{"attach", "--namespace=ns", "--stdin", "--tty", "--quiet", "fixture"},
+		{"exec", "-i", "--tty=false", "-t", "fixture", "--", "sh"},
+	} {
+		if !explicitClientTTY(args) || validateKubectlArgs(args) != nil {
+			t.Fatalf("common explicit hint not recognized: %v", args)
+		}
+	}
+	for _, args := range [][]string{
+		{"get", "pods", "-i", "-t"},
+		{"exec", "fixture", "--", "sh", "-i", "-t"},
+		{"exec", "-i", "fixture", "--", "sh", "-t"},
+		{"exec", "-t", "fixture", "--", "sh"},
+		{"exec", "-i", "-t", "fixture", "--tty=false", "--", "sh"},
+		{"exec", "-i", "-t", "fixture", "--stdin=false", "--", "sh"},
+		{"exec", "-i", "-t", "fixture", "sh"},
+		{"exec", "-it", "fixture", "--", "sh"},
+		{"exec", "-i", "-t=true", "fixture", "--", "sh"},
+		{"exec", "-i", "--container", "-t", "fixture", "--", "sh"},
+		{"exec", "-i", "-t", "--unknown", "fixture", "--", "sh"},
+		{"exec", "-i", "--tty=1", "fixture", "--", "sh"},
+		{"debug", "-i", "-t", "fixture", "--", "sh"},
+	} {
+		if explicitClientTTY(args) {
+			t.Fatalf("unsupported/ambiguous local hint accepted: %v", args)
+		}
+	}
+	if validateKubectlArgs([]string{"exec", "-it", "fixture", "--", "sh"}) == nil ||
+		validateLearnerClientArgs([]string{"exec", "-i", "-t", "fixture", "--", "sh"}) == nil {
+		t.Fatal("existing stock/learner argument policy changed")
 	}
 }

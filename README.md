@@ -272,18 +272,36 @@ creating Go thread remains locked through Start and Wait to avoid normal
 thread retirement. The pinned Go syscall implementation records the parent
 PID and self-signals if the parent dies before installing PR_SET_PDEATHSIG.
 The child remains in the normal terminal group for interactive commands.
-The wrapper snapshots terminal attributes only for direct foreground commands
-whose stdin and stdout refer to the same terminal. Pipelines (including a
-pager such as less), redirected I/O and background jobs are not terminal
-owners and must not restore another job's modes or report a false restoration
-error. After reaping the direct client, the wrapper restores changed
-attributes only if that same terminal remains in its own foreground process
-group. It does not reopen another terminal or signal the terminal group.
-A failed restoration while still foreground is reported alongside the
-original operation error. Job-control handoff, detached terminals, hung
-kernel, wrapper SIGKILL or missing snapshot cannot be guaranteed to restore;
-if needed recover from the owning foreground shell with `stty sane`. This is
-local terminal recovery only, not a guarantee of server-side cancellation.
+The wrapper snapshots terminal attributes for direct foreground commands
+whose stdin and stdout refer to the same terminal. An ordinary pipeline
+(including a pager such as less), redirected output or background job must
+not restore another job's modes or report a false restoration error.
+
+One narrow recovery exception covers an explicitly interactive trusted
+`exec` or `attach` with foreground terminal stdin and redirected stdout:
+separate `-i -t` or literal `--stdin[=true|false]` and
+`--tty[=true|false]` flags, one target, known container/namespace/timeout
+or quiet options, and `--` before the remote exec command. Example:
+`nixnetes kubectl -- exec -i -t my-pod -- sh | tee session.txt`.
+This is only a local terminal recovery hint, not permission to execute a
+command. Existing stock/trusted argument restrictions (including refusal
+of bundled/attached short flags) and learner access restrictions are
+unchanged. Unknown option forms, remote arguments after `--`, ambiguous
+arguments or disabled stdin/TTY do not activate this extra recovery.
+
+For the redirected exception, restore only after the wrapper successfully
+issues its context cancellation kill to the exact direct child and reaps
+it as SIGKILL, not after normal exit or a deadline/normal-exit race. A
+client that exits normally remains responsible for its own TTY cleanup.
+For either path the wrapper restores changed attributes only if that same
+terminal remains in its own foreground process group, checking ownership
+again before the write. No unrelated terminal reopen or process-group
+signal. A failed restoration while still foreground is reported alongside
+the original operation error. Job-control handoff, detached terminal,
+hung kernel, wrapper SIGKILL, missing snapshot, or unrecognized redirected
+interactive forms are outside the guarantee; recover if needed from the
+owning foreground shell with `stty sane`. This is local terminal recovery
+only, not a guarantee of server-side cancellation.
 The lock remains held until real exit (kernel-stalled processes or arbitrary
 descendants can still hold it); never remove the lock file or assume a
 time-based stale owner. Interrupt or exit the original foreground command,
