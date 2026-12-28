@@ -23,6 +23,7 @@ type State struct {
 	Persistent          bool       `json:"persistent,omitempty"`
 	PersistentDev       uint64     `json:"persistent_dev,omitempty"`
 	PersistentInode     uint64     `json:"persistent_inode,omitempty"`
+	PersistentCreating  bool       `json:"persistent_creating,omitempty"`
 	PersistentMapDigest string     `json:"persistent_map_digest,omitempty"`
 	PersistentMappedUID uint32     `json:"persistent_mapped_uid,omitempty"`
 	PersistentMappedGID uint32     `json:"persistent_mapped_gid,omitempty"`
@@ -235,7 +236,7 @@ func (l *location) read() (*State, error) {
 	}
 	// Legacy state with no explicit PID budget remains readable only so
 	// down/purge can clean the exact owned unit. Up and live reads fail closed.
-	if (!s.Persistent && (s.PersistentInode != 0 || s.PersistentDev != 0)) || (s.PersistentInode == 0 && s.PersistentDev != 0) || (s.PersistentInode != 0 && (s.DataInode == 0 || s.PersistentDev != s.DataDev)) {
+	if (s.PersistentCreating && (!s.Persistent || s.PersistentInode != 0 || s.PersistentDev != 0 || s.DataInode == 0 || !s.mappingRecorded())) || (!s.Persistent && (s.PersistentInode != 0 || s.PersistentDev != 0)) || (s.PersistentInode == 0 && s.PersistentDev != 0) || (s.PersistentInode != 0 && (s.DataInode == 0 || s.PersistentDev != s.DataDev)) {
 		return nil, errors.New("invalid persistent volume identity")
 	}
 	if (!s.Persistent && !s.mappingEmpty()) || (!s.mappingEmpty() && !s.mappingRecorded()) {

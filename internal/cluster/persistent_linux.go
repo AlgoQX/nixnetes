@@ -57,7 +57,7 @@ func verifyPersistentVolume(l *location, s *State) error {
 	if !s.Persistent {
 		return nil
 	}
-	if s.PersistentInode == 0 {
+	if s.PersistentCreating || s.PersistentInode == 0 {
 		return errors.New("persistent volume identity unrecorded; retain for inspection")
 	}
 	cluster, data, e := l.credentialDirectories(s, false)
@@ -100,10 +100,27 @@ func verifyLivePersistentVolume(l *location, s *State, lookup func() (volumeguar
 	return verifyPersistentVolume(l, s)
 }
 
+// Persist the first-volume transaction using the validated cluster descriptor.
+// The parent directory is synchronized so an interrupted start cannot silently
+// treat a previous creation attempt as a fresh volume.
+func savePersistentCreationState(cluster *os.File, s *State) error {
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err = privateWriteAt(cluster, "state.json", append(b, '\n')); err != nil {
+		return err
+	}
+	return cluster.Sync()
+}
+
 // Called only during stopped/exact-generation preparation under lifecycle lock.
 func preparePersistent(l *location, s *State) error {
 	if !s.Persistent {
 		return nil
+	}
+	if s.PersistentCreating {
+		return errors.New("interrupted persistent volume creation; retain data for inspection")
 	}
 	if !s.mappingRecorded() {
 		return errors.New("persistent namespace mapping unavailable; retain data")
@@ -117,6 +134,15 @@ func preparePersistent(l *location, s *State) error {
 	if s.PersistentInode == 0 {
 		// Never adopt an existing path without a durable recorded identity;
 		// interrupted creation requires inspection instead of overwriting.
+		// Persist the intent before any mkdir, including synchronization of
+		// the generation directory's entry in its parent.
+		s.PersistentCreating = true
+		if e = savePersistentCreationState(cluster, s); e != nil {
+			return fmt.Errorf("cannot commit persistent creation intent; retain state: %w", e)
+		}
+		if e = l.rootDir.Sync(); e != nil {
+			return fmt.Errorf("cannot sync persistent generation parent; retain state: %w", e)
+		}
 		if e = syscall.Mkdirat(int(data.Fd()), "persistent", 0700); e != nil {
 			return errors.New("unrecorded persistent path exists or creation refused")
 		}
@@ -127,6 +153,12 @@ func preparePersistent(l *location, s *State) error {
 		if e = volumeguard.SameMount(data, p); e == nil {
 			e = syscall.Mkdirat(int(p.Fd()), "postgres", 0700)
 		}
+		if e == nil {
+			e = p.Sync()
+		}
+		if e == nil {
+			e = data.Sync()
+		}
 		p.Close()
 		if e != nil {
 			return e
@@ -135,11 +167,29 @@ func preparePersistent(l *location, s *State) error {
 		if e != nil {
 			return e
 		}
-		s.PersistentDev = uint64(st.Dev)
-		s.PersistentInode = st.Ino
-		if e = l.save(s); e != nil {
+		// Sync the new volume itself before committing its durable identity.
+		p, e = openPrivateChild(data, "persistent", false)
+		if e != nil {
 			return e
 		}
+		v, e := volumeguard.OpenChild(p, "postgres")
+		p.Close()
+		if e != nil {
+			return e
+		}
+		e = v.Sync()
+		v.Close()
+		if e != nil {
+			return e
+		}
+		final := *s
+		final.PersistentDev = uint64(st.Dev)
+		final.PersistentInode = st.Ino
+		final.PersistentCreating = false
+		if e = savePersistentCreationState(cluster, &final); e != nil {
+			return fmt.Errorf("cannot confirm persistent volume identity; retain data: %w", e)
+		}
+		*s = final
 	}
 	st, e := persistentVolumeIdentity(data, s)
 	if e != nil {

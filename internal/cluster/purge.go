@@ -156,6 +156,9 @@ func recordData(l *location, s *State, digest string) error {
 // explicit purge preflight or the destructive namespace cleanup.
 // No ordinary down or failed-start cleanup calls this guard.
 func verifyPersistentPurge(l *location, s *State) error {
+	if s.PersistentCreating {
+		return errors.New("interrupted persistent volume creation; inspect before purge")
+	}
 	if s.Schema != persistentSchema && !s.Persistent && s.PersistentInode == 0 && s.PersistentDev == 0 {
 		return nil
 	}

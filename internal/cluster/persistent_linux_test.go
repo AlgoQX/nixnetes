@@ -262,3 +262,76 @@ func TestPersistentProfileReuseRefusalDiagnostics(t *testing.T) {
 		t.Fatalf("nonpersistent behavior changed: %v", e)
 	}
 }
+
+// A durable intent is ambiguous even if no directory currently exists.
+// Retain evidence rather than guessing whether a volume was ever created.
+func TestPersistentCreationIntentRetainsInterruptedGeneration(t *testing.T) {
+	for _, step := range []string{"before-mkdir", "parent-only", "postgres-with-data"} {
+		t.Run(step, func(t *testing.T) {
+			l, s := persistentFixture(t)
+			s.PersistentCreating = true
+			cluster, data, err := l.credentialDirectories(s, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = savePersistentCreationState(cluster, s); err != nil {
+				t.Fatal(err)
+			}
+			cluster.Close()
+			data.Close()
+			volume := l.path("data/persistent/postgres")
+			if step != "before-mkdir" {
+				if err = os.Mkdir(filepath.Dir(volume), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if step == "postgres-with-data" {
+				if err = os.Mkdir(volume, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err = os.WriteFile(filepath.Join(volume, "sentinel"), []byte("retain me"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			recorded, err := l.read()
+			if err != nil || !recorded.PersistentCreating {
+				t.Fatalf("intent not recorded: %v", err)
+			}
+			if preparePersistent(l, recorded) == nil || verifyPersistentVolume(l, recorded) == nil || verifyPersistentPurge(l, recorded) == nil {
+				t.Fatal("ambiguous intent accepted")
+			}
+			if step == "before-mkdir" {
+				if _, err = os.Stat(filepath.Dir(volume)); !os.IsNotExist(err) {
+					t.Fatal("interrupted generation created new volume")
+				}
+			}
+			if step == "postgres-with-data" {
+				b, err := os.ReadFile(filepath.Join(volume, "sentinel"))
+				if err != nil || string(b) != "retain me" {
+					t.Fatal("existing data not preserved")
+				}
+			}
+		})
+	}
+}
+
+func TestPersistentCreationIntentClearedOnlyOnRecordedIdentity(t *testing.T) {
+	l, s := persistentFixture(t)
+	if err := preparePersistent(l, s); err != nil {
+		t.Fatal(err)
+	}
+	recorded, err := l.read()
+	if err != nil || recorded.PersistentCreating || recorded.PersistentInode == 0 || recorded.PersistentDev != recorded.DataDev {
+		t.Fatalf("incomplete final identity: %v", err)
+	}
+	if err = verifyPersistentVolume(l, recorded); err != nil {
+		t.Fatal(err)
+	}
+	recorded.PersistentCreating = true
+	if err = l.save(recorded); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = l.read(); err == nil {
+		t.Fatal("impossible pending and committed identity accepted")
+	}
+}
