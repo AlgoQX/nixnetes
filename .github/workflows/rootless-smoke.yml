@@ -1,0 +1,45 @@
+name: Rootless Kubernetes smoke (opt-in)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: [self-hosted, linux, nixnetes-rootless]
+    timeout-minutes: 90
+    strategy:
+      max-parallel: 1
+      matrix:
+        profile: [v1-36, v1-35]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Confirm dedicated non-root build runner
+        run: |
+          set -eu
+          test "$(id -u)" -ne 0
+          test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
+          test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -ge 8388608 || { echo '::error::Insufficient RAM for stock runtime and archive verification'; exit 1; }
+          test "$(df -Pk /nix/store | awk 'END{print $4}')" -ge 20971520 || { echo '::error::Insufficient disk for stock runtime and archive verification'; exit 1; }
+          systemctl --user show --property=Version
+          systemd-run --user --scope --quiet -p Delegate=yes true
+      - name: Build, run, verify and stop exact cluster
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          set -euo pipefail
+          state="$(mktemp -d)"
+          trap 'if test -x ./result/bin/nixnetes; then ./result/bin/nixnetes down --state-dir "$state" --force --purge || true; fi' EXIT
+          nix build --option max-jobs 2 --option cores 2 ".#$PROFILE"
+          ./result/bin/nixnetes doctor
+          ./result/bin/nixnetes up --state-dir "$state" --timeout 420s
+          ./result/bin/nixnetes status --state-dir "$state"
+          test "$(curl --fail --max-time 5 http://127.0.0.1:18080/)" = "Hello from Nixnetes!"
+          ./result/bin/nixnetes down --state-dir "$state"
+          ./result/bin/nixnetes up --state-dir "$state" --timeout 420s
+          ./result/bin/nixnetes down --state-dir "$state" --force --purge
+          test ! -e "$state/default"
+          rm -f "$state/.lock"
+          rmdir "$state"
+          trap - EXIT

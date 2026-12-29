@@ -1,0 +1,2 @@
+# Unified patches contain intentional whitespace context prefixes.
+*.patch -whitespace
