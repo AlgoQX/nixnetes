@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Enabled K3s `local-storage` (`local-path` StorageClass) for learner PVCs, alongside `--experimental-persistent` (`nixnetes-static` PV with `nixnetes-volume-guard` identity/ownership verification and `writer-lock/writer.lock` provisioning).
 - `nixnetes-pg-lock` (`cmd/nixnetes-pg-lock`) and Nix-pinned `nixnetes-postgres:16` image (`packages.x86_64-linux.pg-image`) enforcing kernel `flock(LOCK_EX|LOCK_NB)` across `execve` for single-writer PostgreSQL fencing.
 - Opt-in `--experimental-learner` restricted credential/policy mode and `--timing` monotonic startup milestone instrumentation.
+- Verified two-pin native acceptance (`v1.35.10+k3s1` and `v1.36.6+k3s1`), PostgreSQL 16 unthrottled `pgbench` stress (`3,292.75 TPS` at 4 GiB/4 cores, `1,281.58 TPS` at 2 GiB/2 cores), 3x concurrent writer refusal, mid-flight `SIGKILL` WAL crash recovery, `pg_dump`/`pg_restore`, and 90s soak telemetry (see `BENCHMARKS.md`).
 - Apache-2.0 license, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `GOVERNANCE.md`, `RELEASING.md`, `docs/THREAT_MODEL.md`, and issue/PR templates.
 
 ### Known Limitations / Unsupported Features

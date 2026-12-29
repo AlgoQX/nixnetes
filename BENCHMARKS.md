@@ -85,3 +85,28 @@ Current actual evidence is limited to bounded harmless RootlessKit HTTP
 and teardown, successful namespace cleanup fixture, Nix package evaluation,
 Go-only build and unit tests. No Kubernetes startup/footprint comparative
 result is available from this laptop.
+
+## Observed Native Acceptance & Stress Results (`feat/v0.1.0-release`)
+
+Measured in an isolated non-root lab (`nixnetes-lab`, uid 1002, Ubuntu 26.04.1 LTS,
+24 CPU threads, 19 GiB available RAM, NVMe ext4, systemd cgroup v2 delegation
+`cpu cpuset io memory pids`, Nix 2.36.1) on both pinned K3s profiles:
+
+### 1. Stateless Two-Pin E2E Acceptance (`--memory 2048 --cores 2`)
+| Pin | Runtime | Cold/Warm Boot | `local-path` SC | `import` | Deploy/Scale/Roll/Rollback | DNS + ClusterIP | `down --purge` |
+|---|---|---|---|---|---|---|---|
+| `v1-35` | `v1.35.10+k3s1` | `23.353s` (cold) | PASS | `2.0s` | PASS | PASS (`10.43.32.78:8080`) | PASS |
+| `v1-36` | `v1.36.6+k3s1` | `9.680s` (warm) | PASS | `2.0s` | PASS | PASS (`10.43.211.251:8080`) | PASS |
+
+### 2. PostgreSQL 16 Acceptance (`--experimental-persistent`, `nixnetes-postgres:16` + `nixnetes-pg-lock`)
+- **`pg-v135` (`v1.35.10+k3s1`, 4 GiB / 4 cores):** Cold boot `15.554s`, `data_checksums=on`, competing writer refused (`exclusive writer lock busy: resource temporarily unavailable`), `pgbench` `1c 5tps 10s` + `2c 10tps 30s` (0 failed txns), graceful restart, force-kill crash recovery, and `pg_dump`/`pg_restore` all passed with identical checksum.
+- **`pg-v136` (`v1.36.6+k3s1`, 4 GiB / 4 cores):** Warm boot `6.291s`, `pgbench` `1c 5tps 10s` (`52` txns, `4.096 ms` avg) & `2c 10tps 30s` (`297` txns, `3.571 ms` avg, `9.913 tps`), identical checksum `200000|-83243|6e0cc728bdc88c08ff6a33a7c664d0e5` across restart, crash, and `pg_restore`.
+
+### 3. PostgreSQL Stress, Multi-Writer Race & Mid-Flight `SIGKILL` Crash (`v1.36.6+k3s1`)
+| Test Tier | Cap | Workload | Throughput / Latency | Peak RAM / PIDs | Concurrent Writers (3x) | Mid-Flight `SIGKILL` ACID Invariant |
+|---|---|---|---|---|---|---|
+| Heavy (`scale=10`, 1M rows) | `4096 MiB` / `4 cores` | `pgbench -c 8 -j 4 -T 45` | `148,174` txns, `0` failed, `3,292.75 TPS`, `2.430 ms` | `2031.1 MiB` / `163` | 3/3 refused (`EWOULDBLOCK`) | `1000000\|-1227237\|-1227237\|-1227237\|-1227237` (exact match) |
+| Default (`scale=2`, 200k rows) | `2048 MiB` / `2 cores` | `pgbench -c 4 -j 2 -T 20` | `25,632` txns, `0` failed, `1,281.58 TPS`, `3.121 ms` | `1665.3 MiB` / `169` | 3/3 refused (`EWOULDBLOCK`) | `200000\|180496\|180496\|180496\|180496` (exact match) |
+
+### 4. 90-Second Soak (`v1.36.6+k3s1`, 4 GiB / 4 cores, `pgbench -c 2 -j 2 -R 10 -T 90`)
+- Cold boot `12.579s`; memory steady `1583.4`–`1595.4 MiB`, PIDs `164`–`168`, CPU `11.72s` -> `15.10s`, filesystem delta `+1.0 MiB`, `Hello from Nixnetes!` 200 OK on all 6 samples, clean `down --purge` (`0` residual units).
