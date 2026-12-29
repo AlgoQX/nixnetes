@@ -32,6 +32,7 @@ Usage: nixnetes <command> [flags]
   down        stop only the owned user units; retained data by default
   kubeconfig  print private cluster kubeconfig path (not contents)
   kubectl     run pinned client against this cluster
+  import      import an OCI/Docker image archive into the running cluster
   doctor      check rootless prerequisites without changing system settings
 All commands accept --name (default: default) and --state-dir.
 up accepts --api-port 16443 --demo-port 18080 --memory 2048 --swap-memory 0 --cores 2
@@ -114,8 +115,11 @@ func parse(cmd string, args []string, errout io.Writer) (options, []string, erro
 	if !validName.MatchString(o.name) {
 		return o, nil, errors.New("invalid cluster name")
 	}
-	if cmd != "kubectl" && len(f.Args()) != 0 {
+	if cmd != "kubectl" && cmd != "import" && len(f.Args()) != 0 {
 		return o, nil, errors.New("unexpected positional arguments")
+	}
+	if cmd == "import" && len(f.Args()) != 1 {
+		return o, nil, errors.New("import requires exactly one image archive path")
 	}
 	var e error
 	o.root, e = rootPath(o.root)
@@ -470,7 +474,7 @@ func Run(args []string, out, errout io.Writer) (result error) {
 	}
 
 	switch cmd {
-	case "up", "status", "down", "kubeconfig", "kubectl", "doctor":
+	case "up", "status", "down", "kubeconfig", "kubectl", "import", "doctor":
 	default:
 		return fmt.Errorf("unknown command %q", cmd)
 	}
@@ -686,6 +690,9 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		}
 		fmt.Fprintln(out, l.path(name))
 		return nil
+	}
+	if cmd == "import" {
+		return importImageArchive(ctx, m, s, rest[0], out, errout)
 	}
 	if e = validateKubectlArgs(rest); e != nil {
 		return e

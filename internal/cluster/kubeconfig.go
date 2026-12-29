@@ -316,6 +316,9 @@ func validateKubectlArgs(args []string) error {
 		return errors.New("kubectl config is disabled; use the explicit project kubeconfig directly if desired")
 	}
 	for _, a := range args {
+		if a == "--" {
+			break
+		}
 		// pflag normalizes underscore-separated long option names. Do
 		// not permit alternate spellings of denied override switches.
 		if strings.HasPrefix(a, "--") {

@@ -18,6 +18,22 @@
       cli = build "nixnetes" "cmd/nixnetes";
       hello = build "nixnetes-hello" "cmd/hello";
       volumeGuard = build "nixnetes-volume-guard" "cmd/nixnetes-volume-guard";
+      pgLock = build "nixnetes-pg-lock" "cmd/nixnetes-pg-lock";
+      pgImage = pkgs.dockerTools.buildLayeredImage {
+        name = "nixnetes-postgres";
+        tag = "16";
+        contents = [ pkgs.postgresql_16 pkgs.bashInteractive pkgs.coreutils pgLock ];
+        extraCommands = ''
+          mkdir -p etc tmp
+          chmod 1777 tmp
+          printf 'root:x:0:0:root:/root:/bin/sh\npostgres:x:999:999:postgres:/var/lib/nixnetes-postgres:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/false\n' > etc/passwd
+          printf 'root:x:0:\npostgres:x:999:\nnogroup:x:65534:\n' > etc/group
+        '';
+        config = {
+          User = "999:999";
+          ExposedPorts."5432/tcp" = {};
+        };
+      };
       image = pkgs.dockerTools.buildLayeredImage {
         name = "nixnetes-hello";
         tag = "0.1.0";
@@ -69,6 +85,7 @@
               --set NIXNETES_BACKEND outer-stock-experimental \
               --set NIXNETES_OUTER_LAUNCHER ${launcher} \
               --set NIXNETES_UNSHARE ${pkgs.util-linux}/bin/unshare \
+              --set NIXNETES_NSENTER ${pkgs.util-linux}/bin/nsenter \
               --set NIXNETES_RM ${pkgs.coreutils}/bin/rm \
               --set NIXNETES_VOLUME_GUARD ${volumeGuard}/bin/nixnetes-volume-guard \
               --set NIXNETES_TRUE ${pkgs.coreutils}/bin/true \
@@ -88,6 +105,7 @@
       packages.${system} = rec {
         v1-35 = mkProfile pkgs.k3s_1_35;
         v1-36 = mkProfile pkgs.k3s_1_36;
+        pg-image = pgImage;
         default = v1-35;
       };
       checks.${system} = { go-unit = cli; };

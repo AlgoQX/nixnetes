@@ -177,6 +177,75 @@ func Prepare(data string, dev, ino uint64) error {
 		if e != nil || st.Uid != 0 || st.Gid != 999 || st.Mode&07777 != 02770 || st.Ino != ino || uint64(st.Dev) != dev {
 			return errors.New("persistent volume initialization readback failed")
 		}
+		if e = initWriterLock(v); e != nil {
+			return e
+		}
+	} else {
+		if e = verifyWriterLock(v); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+func initWriterLock(v *os.File) error {
+	if e := syscall.Mkdirat(int(v.Fd()), "writer-lock", 0550); e != nil {
+		return fmt.Errorf("create writer-lock dir: %w", e)
+	}
+	ld, e := OpenChild(v, "writer-lock")
+	if e != nil {
+		return e
+	}
+	defer ld.Close()
+	if e = SameMount(v, ld); e != nil {
+		return e
+	}
+	if e = syscall.Fchown(int(ld.Fd()), 0, 999); e != nil {
+		return e
+	}
+	if e = syscall.Fchmod(int(ld.Fd()), 0550); e != nil {
+		return e
+	}
+	fd, e := syscall.Openat(int(ld.Fd()), "writer.lock", syscall.O_CREAT|syscall.O_EXCL|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0440)
+	if e != nil {
+		return fmt.Errorf("create writer.lock: %w", e)
+	}
+	lf := os.NewFile(uintptr(fd), "writer.lock")
+	defer lf.Close()
+	if e = syscall.Fchown(fd, 0, 999); e != nil {
+		return e
+	}
+	if e = syscall.Fchmod(fd, 0440); e != nil {
+		return e
+	}
+	return verifyWriterLock(v)
+}
+
+func verifyWriterLock(v *os.File) error {
+	ld, e := OpenChild(v, "writer-lock")
+	if e != nil {
+		return fmt.Errorf("writer-lock dir missing: %w", e)
+	}
+	defer ld.Close()
+	if e = SameMount(v, ld); e != nil {
+		return e
+	}
+	lds, e := Identity(ld)
+	if e != nil || lds.Uid != 0 || lds.Gid != 999 || lds.Mode&07777 != 0550 {
+		return errors.New("writer-lock dir identity mismatch")
+	}
+	fd, e := syscall.Openat(int(ld.Fd()), "writer.lock", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if e != nil {
+		return fmt.Errorf("writer.lock missing: %w", e)
+	}
+	lf := os.NewFile(uintptr(fd), "writer.lock")
+	defer lf.Close()
+	if e = SameMount(ld, lf); e != nil {
+		return e
+	}
+	lfs, e := Identity(lf)
+	if e != nil || lfs.Mode&syscall.S_IFMT != syscall.S_IFREG || lfs.Uid != 0 || lfs.Gid != 999 || lfs.Mode&07777 != 0440 || lfs.Nlink != 1 || lfs.Size != 0 {
+		return errors.New("writer.lock identity mismatch")
 	}
 	return nil
 }
