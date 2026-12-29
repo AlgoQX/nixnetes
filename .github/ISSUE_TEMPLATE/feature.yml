@@ -1,0 +1,13 @@
+name: Feature request
+description: Propose a focused enhancement
+body:
+  - type: textarea
+    attributes:
+      label: Problem
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Proposed approach and acceptance checks
+    validations:
+      required: true
