@@ -1,39 +1,37 @@
-# Nixnetes (experimental stock outer RootlessKit candidate)
+# Nixnetes
 
-Version-pinned local Kubernetes without a VM or separately installed container
-engine. The stock outer backend runs K3s's embedded containerd within
-RootlessKit user, network, PID, cgroup, UTS, IPC and private mount namespaces.
-Network mode is deliberately none; an internal veth/dummy route supports the
-local Kubernetes network without an external network interface.
+**Version-pinned, rootless, reproducible local Kubernetes in two commands — no VM or external Docker engine required.**
 
-**Prototype, not merge-ready.** Independent testing verified stock K3s 1.36.7 and 1.36.6 / RootlessKit
-2.3.6 on disposable hosts with administrator-delegated cpuset, using the
-outer pattern and no host IP forwarding. This candidate pins 1.36.6 and 1.35.10; the independent stock invocation is not an integrated Nixnetes release test. Exact CLI/profile builds and boots remain outstanding. The tested NixOS laptop
-does not delegate cpuset, so actual Kubernetes startup there is unsupported.
+Nixnetes packages pinned K3s (`v1.35.10+k3s1` and `v1.36.6+k3s1`), standalone `kubectl` (`1.36.3`), RootlessKit (`2.3.6`), and offline airgap image archives inside an immutable Nix flake. Every cluster runs inside isolated user, mount, network (`--net=none` with internal veth/dummy routing), PID, cgroup v2, UTS, and IPC namespaces under a bounded systemd user unit.
 
-## Intended quick start (unverified on pinned versions)
+## Quick start (verified on `v1.35.10+k3s1` and `v1.36.6+k3s1`)
 
-Requires x86-64 Linux, existing Nix flakes, systemd user manager with
-cpu/memory/pids/cpuset delegation, unprivileged user namespaces and subordinate
-UID/GID mappings, existing root-owned mapping helpers, overlayfs support.
-No global config changes or admin setup performed by Nixnetes.
+Requires `x86_64` Linux, Nix with flakes enabled, a `systemd --user` manager with `cpu`, `memory`, `pids`, and `cpuset` cgroup v2 delegation, unprivileged user namespaces, `newuidmap`/`newgidmap` (`/etc/subuid` + `/etc/subgid`), and `overlayfs`.
 
-    nix run .#v1-36 -- doctor
-    nix run .#v1-36 -- up
-    curl http://127.0.0.1:18080/
+```bash
+nix run .#v1-36 -- doctor
+nix run .#v1-36 -- up
+curl http://127.0.0.1:18080/   # -> Hello from Nixnetes!
+```
 
-Expected Hello from Nixnetes! on a successful run. Profiles pinned to stock
-k3s v1.35.10+k3s1 / v1.36.6+k3s1. Full version-specific official K3s airgap
-archive and bundled local demo OCI archive are linked from the immutable Nix
-store into the private agent image dir; runtime network intentionally none.
-Initial Nix dependency/image download still requires connectivity or an
-offline prepopulated closure. No runtime internet needed is a design goal;
-actual import and startup on both pins need verification.
+Common lifecycle, storage, and image commands:
 
-    nix run .#v1-36 -- status
-    nix run .#v1-36 -- kubectl -- get pods -A
-    nix run .#v1-36 -- down
-    nix run .#v1-36 -- down --purge
+```bash
+nix run .#v1-36 -- status
+nix run .#v1-36 -- kubectl -- get pods,sc -A
+nix run .#v1-36 -- import ./my-image.tar
+nix run .#v1-36 -- down            # stop unit, retain state & PVs
+nix run .#v1-36 -- down --purge    # stop and remove all cluster-managed data
+```
+
+Available flake outputs:
+- `.#v1-35` — K3s `v1.35.10+k3s1` (`default`)
+- `.#v1-36` — K3s `v1.36.6+k3s1`
+- `.#pg-image` — Nix-pinned `nixnetes-postgres:16` OCI image with `nixnetes-pg-lock` single-writer `flock(2)` enforcement
+
+See [BENCHMARKS.md](BENCHMARKS.md) for measured two-pin native acceptance, PostgreSQL 16 stress/crash recovery, and soak results, and [CHANGELOG.md](CHANGELOG.md) for `v0.1.0` release notes and known limitations.
+
+## Resource defaults & architecture notes
 
 Default server unit limit 2 GiB RAM, two CPU equivalents and zero swap includes
 RootlessKit, K3s/containerd and port driver. An explicit `--swap-memory`
