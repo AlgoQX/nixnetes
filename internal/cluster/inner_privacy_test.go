@@ -33,7 +33,7 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 	if err != nil {
 		t.Skip("head unavailable")
 	}
-	for _, mode := range []string{"symlink", "dangling", "absent", "empty", "file", "nonempty", "mounted", "nested-mount", "nested-submount", "scrub-error", "bad-parent", "mixed-mount", "unowned", "home-nonempty", "home-dangling", "bad-proc", "bad-supervisor", "bad-var-run", "bad-supervisor-root", "ambiguous-mount", "reuse-runtime", "fresh-alias-mismatch", "fresh-options", "resolver-mismatch", "resolver-absolute", "resolver-relative-run", "resolver-dangling", "resolver-absent", "resolver-real-file", "resolver-directory", "resolver-mounted", "resolver-submount", "runtime-hidden", "runtime-visible", "runtime-visible-fresh", "runtime-stacked-fresh", "runtime-escaped-hidden", "runtime-escaped-visible", "runtime-bad-escape", "runtime-cycle", "runtime-missing-parent", "runtime-duplicate", "runtime-missing-active", "runtime-root-mismatch", "runtime-type-mismatch", "runtime-self-root", "runtime-bad-separator", "runtime-inconsistent-path", "runtime-self-cycle", "runtime-nsfs-root", "runtime-root-bad-escape", "runtime-old-copyup", "runtime-opaque-roots", "runtime-ambiguous-attachment", "runtime-no-final-newline", "runtime-read-error", "runtime-overlimit", "learner-policy", "learner-policy-low", "learner-policy-high", "learner-mask-capacity", "learner-mask-inodes", "learner-mask-statfs-error", "learner-mask-statfs-malformed", "learner-mask-mount-error", "learner-invalid-memory", "learner-missing", "learner-symlink", "learner-bad-mode", "learner-mask-reused", "learner-mask-visible", "learner-mask-wrong-mode", "learner-mask-missing-flag", "learner-mask-supervisor", "learner-mask-symlink", "learner-mask-propagation", "learner-mask-state-conflict"} {
+	for _, mode := range []string{"symlink", "dangling", "absent", "empty", "file", "nonempty", "mounted", "nested-mount", "nested-submount", "scrub-error", "bad-parent", "mixed-mount", "unowned", "home-nonempty", "home-dangling", "bad-proc", "bad-supervisor", "bad-var-run", "bad-supervisor-root", "ambiguous-mount", "reuse-runtime", "fresh-alias-mismatch", "fresh-options", "resolver-mismatch", "resolver-absolute", "resolver-relative-run", "resolver-dangling", "resolver-absent", "resolver-real-file", "resolver-directory", "resolver-mounted", "resolver-submount", "runtime-hidden", "runtime-visible", "runtime-visible-fresh", "runtime-stacked-fresh", "runtime-escaped-hidden", "runtime-escaped-visible", "runtime-bad-escape", "runtime-cycle", "runtime-missing-parent", "runtime-duplicate", "runtime-missing-active", "runtime-root-mismatch", "runtime-type-mismatch", "runtime-self-root", "runtime-bad-separator", "runtime-inconsistent-path", "runtime-self-cycle", "runtime-nsfs-root", "runtime-root-bad-escape", "runtime-old-copyup", "runtime-escaped-target", "runtime-opaque-roots", "runtime-ambiguous-attachment", "runtime-no-final-newline", "runtime-read-error", "runtime-overlimit", "learner-policy", "learner-policy-low", "learner-policy-high", "learner-mask-capacity", "learner-mask-inodes", "learner-mask-statfs-error", "learner-mask-statfs-malformed", "learner-mask-mount-error", "learner-invalid-memory", "learner-missing", "learner-symlink", "learner-bad-mode", "learner-mask-reused", "learner-mask-visible", "learner-mask-wrong-mode", "learner-mask-missing-flag", "learner-mask-supervisor", "learner-mask-symlink", "learner-mask-propagation", "learner-mask-state-conflict"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			root, err := filepath.EvalSymlinks(root)
@@ -181,6 +181,9 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 				// .ro* root refuses too. Both are inert under the fresh mount.
 				put(filepath.Join(root, "unreachable"), safe+"/run/user/1000\n"+safe+"/run/.ro-synthetic/docker/netns/abc\n", 0600)
 			}
+			if mode == "runtime-escaped-target" {
+				put(filepath.Join(root, "unreachable"), safe+`/run/old\040name`+"\n", 0600)
+			}
 			mock := func(name, body string) { put(filepath.Join(bin, name), "#!"+bash+"\n"+body+"\n", 0700) }
 			mock("id", "printf '0\\n'")
 			mock("readlink", `case "$*" in
@@ -240,14 +243,15 @@ PROPAGATION) if [[ "$MOCK_MODE" = learner-mask-propagation && "$arg" = "$SAFE/tm
 TARGET)
  {
   printf '%s\n' / "$SAFE/etc" "$SAFE/run" "$SAFE/var/lib" "$SAFE/var/log"
-  case "$MOCK_MODE" in mounted|scrub-error) printf '%s\n' "$LEAF";; nested-mount) printf '%s\n' "$LEAF/k3s";; nested-submount) printf '%s\n' "$LEAF" "$LEAF/k3s";; resolver-mounted) printf '%s\n' "$SAFE/etc/resolv.conf";; resolver-submount) printf '%s\n' "$SAFE/etc/resolv.conf/foreign";; runtime-hidden|runtime-escaped-hidden|runtime-visible) printf '%s\n' "$SAFE/run/user/1000";; runtime-old-copyup) printf '%s\n' "$SAFE/run/user/1000" "$SAFE/run/.ro-synthetic" "$SAFE/run/.ro-synthetic/docker/netns/abc";; esac
+  case "$MOCK_MODE" in mounted|scrub-error) printf '%s\n' "$LEAF";; nested-mount) printf '%s\n' "$LEAF/k3s";; nested-submount) printf '%s\n' "$LEAF" "$LEAF/k3s";; resolver-mounted) printf '%s\n' "$SAFE/etc/resolv.conf";; resolver-submount) printf '%s\n' "$SAFE/etc/resolv.conf/foreign";; runtime-hidden|runtime-escaped-hidden|runtime-visible) printf '%s\n' "$SAFE/run/user/1000";; runtime-old-copyup) printf '%s\n' "$SAFE/run/user/1000" "$SAFE/run/.ro-synthetic" "$SAFE/run/.ro-synthetic/docker/netns/abc";; runtime-escaped-target) printf '%s\n' "$SAFE/run/old\\040name";; esac
  } | while IFS= read -r t; do
   # Mirror the kernel: unmounting a mount detaches its whole subtree, so
   # scrubbed targets and everything below them leave the live table.
   if [[ -f "$SCRUBBED" ]]; then
+   printf -v d '%b' "$t"
    hidden=
    while IFS= read -r scrubbed; do
-    if [[ "$t" = "$scrubbed" || "$t" = "$scrubbed"/* ]]; then hidden=1; break; fi
+    if [[ "$d" = "$scrubbed" || "$d" = "$scrubbed"/* ]]; then hidden=1; break; fi
    done < "$SCRUBBED"
    if [[ "$hidden" = 1 ]]; then continue; fi
   fi
@@ -326,6 +330,12 @@ TARGET,FSTYPE,PROPAGATION,ID,OPTIONS)
      [[ ! -d "$SAFE/run-old" ]] || attach=$old
      printf '%s %s 0:4 / %s/.ro-synthetic rw - tmpfs tmpfs rw\n' "$hidden" "$attach" "$SAFE/run"
      printf '%s %s 0:5 / %s/.ro-synthetic/user/1000 rw - tmpfs tmpfs rw\n' "$nested" "$hidden" "$SAFE/run";;
+    runtime-escaped-target)
+     # A copied submount whose name contains a space, findmnt-escaped as
+     # \040; the scrub must decode it before umount.
+     attach=$mid
+     [[ ! -d "$SAFE/run-old" ]] || attach=$old
+     printf '%s %s 0:4 / %s/old\\040name rw - tmpfs tmpfs rw\n' "$hidden" "$attach" "$SAFE/run";;
     runtime-opaque-roots)
      printf '%s %s 0:4 /../../../../.. /sys/fs/cgroup rw - cgroup2 cgroup rw\n' "$hidden" "$r"
      printf '%s %s 0:5 /srv/gone//deleted /deleted-fixture rw - ext4 fake rw\n' "$nested" "$r";;
@@ -464,7 +474,7 @@ printf 'server invoked\n' > "$EXECUTED"`)
 			cmd := exec.Command(bash, args...)
 			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "REAL_READLINK="+readlink, "REAL_STAT="+realStat, "REAL_HEAD="+realHead, "MOCK_MODE="+mode, "MOCK_MEMORY="+memory, "CAPACITY_DIR="+capacityDir, "LEAF="+leaf, "SAFE="+safe, "DATA="+data, "MUTATION="+mutation, "MOUNTINFO="+filepath.Join(root, "mountinfo"), "SCRUBBED="+filepath.Join(root, "scrubbed"), "UNREACHABLE="+filepath.Join(root, "unreachable"), "EXECUTED="+executed, "NIXNETES_K3S="+filepath.Join(bin, "k3s"), "HOME="+foreignHome, "XDG_RUNTIME_DIR="+foreignHome, "XDG_CONFIG_HOME="+foreignHome, "XDG_CACHE_HOME="+foreignHome, "XDG_STATE_HOME="+foreignHome, "XDG_DATA_HOME="+foreignHome, "XDG_CONFIG_DIRS="+foreignHome, "XDG_DATA_DIRS="+foreignHome, "LISTEN_FDS=2", "NOTIFY_SOCKET="+foreignHome, "SSH_AUTH_SOCK="+foreignHome)
 			out, err := cmd.CombinedOutput()
-			success := mode == "symlink" || mode == "dangling" || mode == "absent" || mode == "empty" || mode == "mounted" || mode == "nested-mount" || mode == "nested-submount" || mode == "home-dangling" || mode == "resolver-absolute" || mode == "resolver-relative-run" || mode == "resolver-dangling" || mode == "resolver-absent" || mode == "resolver-mounted" || mode == "resolver-submount" || mode == "runtime-hidden" || mode == "runtime-escaped-hidden" || mode == "runtime-self-root" || mode == "runtime-nsfs-root" || mode == "runtime-old-copyup" || mode == "runtime-opaque-roots" || mode == "home-nonempty" || strings.HasPrefix(mode, "learner-policy")
+			success := mode == "symlink" || mode == "dangling" || mode == "absent" || mode == "empty" || mode == "mounted" || mode == "nested-mount" || mode == "nested-submount" || mode == "home-dangling" || mode == "resolver-absolute" || mode == "resolver-relative-run" || mode == "resolver-dangling" || mode == "resolver-absent" || mode == "resolver-mounted" || mode == "resolver-submount" || mode == "runtime-hidden" || mode == "runtime-escaped-hidden" || mode == "runtime-self-root" || mode == "runtime-nsfs-root" || mode == "runtime-old-copyup" || mode == "runtime-escaped-target" || mode == "runtime-opaque-roots" || mode == "home-nonempty" || strings.HasPrefix(mode, "learner-policy")
 			if success {
 				if err != nil {
 					t.Fatalf("private replacement failed: %v %s", err, out)
@@ -503,6 +513,12 @@ printf 'server invoked\n' > "$EXECUTED"`)
 					}
 					if strings.Contains(string(got), "user/1000") || strings.Contains(string(got), "netns") {
 						t.Fatalf("inert copy-up artifact unmounted: %q", got)
+					}
+				}
+				if mode == "runtime-escaped-target" {
+					got, readErr := os.ReadFile(mutation)
+					if readErr != nil || !strings.Contains(string(got), "umount "+safe+`/run/old name`+"\n") {
+						t.Fatalf("escaped copy-up target not decoded for umount: %q %v", got, readErr)
 					}
 				}
 			} else {

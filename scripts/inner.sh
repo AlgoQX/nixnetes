@@ -311,7 +311,7 @@ learner_private_layout(){
 # but never inspect or modify the directory it points to. Read the mount table
 # by literal target rather than resolving the leaf symlink.
 private_child_preflight(){
-  local target="$1" parent="${1%/*}" mounts mount_target entries
+  local target="$1" parent="${1%/*}" mounts mount_target verdict entries
   private_parent "$parent"
   if [[ "$parent" = /run ]] || { "$learner_layout" && [[ "$parent" = /var/lib || "$parent" = /var/log ]]; }; then
     active_mount "$parent" "$parent" tmpfs
@@ -322,7 +322,12 @@ private_child_preflight(){
     while IFS= read -r mount_target; do
       case "$mount_target" in
         "$target"|"$target"/*)
-          fail "unexpected child mount $mount_target"
+          # Scrubbed copy-up residue can still be table-listed beneath a
+          # private child. On a covered host those originals refuse umount
+          # with inert verdicts and stay shadowed; only a mount umount accepts
+          # as removable is a genuine unexpected child.
+          verdict="$(copied_submount_verdict "$mount_target")"
+          [[ "$verdict" = inert ]] || fail "unexpected child mount $mount_target"
           ;;
       esac
     done <<< "$mounts"
@@ -358,8 +363,27 @@ private_child(){
 # .ro* roots themselves detach in one lazy unmount, taking their clones with
 # them. Detach every descendant; tolerate only umount's inert residue verdicts
 # and refuse any other failure.
+# Probe a descendant with a lazy unmount and classify the outcome. Prints
+# "removed" on a clean detach, "inert" when umount refuses with one of its
+# three "not a removable mount" verdicts (the mount stays listed but is
+# covered or bound to the old tree and exposes nothing), or the verbatim umount
+# error for any other failure. A refusal never detaches anything, so probing is
+# side-effect free.
+copied_submount_verdict(){
+  local target="$1" err
+  if err="$(umount -l -- "$target" 2>&1)"; then
+    printf 'removed'
+    return
+  fi
+  case "$err" in
+    *'not mounted'*|*'no mount point specified'*|*'block devices are not permitted'*)
+      printf 'inert'
+      ;;
+    *) printf '%s' "$err";;
+  esac
+}
 copied_submount_scrub(){
-  local root="${1%/}" mounts line target err
+  local root="${1%/}" mounts line escaped target verdict
   local -A inert=()
   # Lazy unmount detaches a mount together with its whole subtree, so one
   # snapshot would list children that vanish when their parent goes. Re-query
@@ -367,25 +391,24 @@ copied_submount_scrub(){
   while :; do
     mounts="$(findmnt -rn -o TARGET)" || fail "unable to inspect mounts for $root"
     [[ -n "$mounts" ]] || fail "empty mount table for $root"
-    target=""
+    escaped=""
     while IFS= read -r line; do
       line="${line%%[[:space:]]*}"
       [[ "$line" = "$root"/* ]] || continue
       [[ -z "${inert[$line]:-}" ]] || continue
-      target="$line"
+      # findmnt -r escapes unsafe characters in mount targets; recover the
+      # literal path umount needs. The raw line stays the inert-map key: the
+      # mount table keeps listing the escaped spelling even after the scrub.
+      printf -v target '%b' "$line"
+      escaped="$line"
       break
     done <<< "$mounts"
-    [[ -n "$target" ]] || break
-    if err="$(umount -l -- "$target" 2>&1)"; then
-      continue
-    fi
-    case "$err" in
-      *'not mounted'*|*'no mount point specified'*|*'block devices are not permitted'*)
-        # Residue umount refuses is covered by the fresh mount and exposes
-        # nothing; tolerate it.
-        inert["$target"]=1
-        ;;
-      *) fail "unable to scrub copied submount $target: $err";;
+    [[ -n "$escaped" ]] || break
+    verdict="$(copied_submount_verdict "$target")"
+    case "$verdict" in
+      removed) continue;;
+      inert) inert["$escaped"]=1;;
+      *) fail "unable to scrub copied submount $target: $verdict";;
     esac
   done
 }
