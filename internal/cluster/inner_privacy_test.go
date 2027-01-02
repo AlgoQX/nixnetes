@@ -175,6 +175,11 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if mode == "runtime-old-copyup" {
+				// Residue a path cannot reach: covered originals and detached
+				// clones. The .ro* root itself is reachable and removable.
+				put(filepath.Join(root, "unreachable"), safe+"/run/user/1000\n"+leaf+"/covered-volume\n", 0600)
+			}
 			mock := func(name, body string) { put(filepath.Join(bin, name), "#!"+bash+"\n"+body+"\n", 0700) }
 			mock("id", "printf '0\\n'")
 			mock("readlink", `case "$*" in
@@ -229,12 +234,22 @@ esac`)
 fi
 exec "$REAL_HEAD" "$@"`)
 			mock("findmnt", `arg="${@: -1}"
+if [[ "${2:-}" = -M ]]; then
+  # -M resolves the live mountpoint of a path. Copy-up residue (covered
+  # originals, detached clones) resolves to none.
+  if [[ -f "$UNREACHABLE" ]]; then
+    while IFS= read -r u; do
+      if [[ "$arg" = "$u" ]]; then exit 1; fi
+    done < "$UNREACHABLE"
+  fi
+  exit 0
+fi
 case "$3" in
 PROPAGATION) if [[ "$MOCK_MODE" = learner-mask-propagation && "$arg" = "$SAFE/tmp" ]]; then echo shared; else echo private; fi;;
 TARGET)
  {
   printf '%s\n' / "$SAFE/etc" "$SAFE/run" "$SAFE/var/lib" "$SAFE/var/log"
-  case "$MOCK_MODE" in mounted|scrub-error) printf '%s\n' "$LEAF";; nested-mount) printf '%s\n' "$LEAF/k3s";; nested-submount) printf '%s\n' "$LEAF" "$LEAF/k3s";; resolver-mounted) printf '%s\n' "$SAFE/etc/resolv.conf";; resolver-submount) printf '%s\n' "$SAFE/etc/resolv.conf/foreign";; runtime-hidden|runtime-escaped-hidden|runtime-visible) printf '%s\n' "$SAFE/run/user/1000";; esac
+  case "$MOCK_MODE" in mounted|scrub-error) printf '%s\n' "$LEAF";; nested-mount) printf '%s\n' "$LEAF/k3s";; nested-submount) printf '%s\n' "$LEAF" "$LEAF/k3s";; resolver-mounted) printf '%s\n' "$SAFE/etc/resolv.conf";; resolver-submount) printf '%s\n' "$SAFE/etc/resolv.conf/foreign";; runtime-hidden|runtime-escaped-hidden|runtime-visible) printf '%s\n' "$SAFE/run/user/1000";; runtime-old-copyup) printf '%s\n' "$SAFE/run/.ro-synthetic" "$SAFE/run/.ro-synthetic/user/1000" "$SAFE/run/user/1000" "$LEAF/covered-volume";; esac
  } | while IFS= read -r t; do
   # Mirror the kernel: unmounting a mount detaches its whole subtree, so
   # scrubbed targets and everything below them leave the live table.
@@ -355,6 +370,13 @@ if [[ -f "$SCRUBBED" ]]; then
   if [[ "$target" = "$scrubbed"/* ]]; then exit 1; fi
  done < "$SCRUBBED"
 fi
+# Copy-up residue refuses umount: covered originals and detached clones sit
+# on dentries no path can resolve to.
+if [[ -f "$UNREACHABLE" ]]; then
+ while IFS= read -r u; do
+  if [[ "$target" = "$u" ]]; then exit 1; fi
+ done < "$UNREACHABLE"
+fi
 printf 'umount %s\n' "$target" >> "$MUTATION"
 printf '%s\n' "$target" >> "$SCRUBBED"
 [[ "$MOCK_MODE" = scrub-error ]] && exit 1
@@ -442,7 +464,7 @@ printf 'server invoked\n' > "$EXECUTED"`)
 				t.Fatal(err)
 			}
 			cmd := exec.Command(bash, args...)
-			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "REAL_READLINK="+readlink, "REAL_STAT="+realStat, "REAL_HEAD="+realHead, "MOCK_MODE="+mode, "MOCK_MEMORY="+memory, "CAPACITY_DIR="+capacityDir, "LEAF="+leaf, "SAFE="+safe, "DATA="+data, "MUTATION="+mutation, "MOUNTINFO="+filepath.Join(root, "mountinfo"), "SCRUBBED="+filepath.Join(root, "scrubbed"), "EXECUTED="+executed, "NIXNETES_K3S="+filepath.Join(bin, "k3s"), "HOME="+foreignHome, "XDG_RUNTIME_DIR="+foreignHome, "XDG_CONFIG_HOME="+foreignHome, "XDG_CACHE_HOME="+foreignHome, "XDG_STATE_HOME="+foreignHome, "XDG_DATA_HOME="+foreignHome, "XDG_CONFIG_DIRS="+foreignHome, "XDG_DATA_DIRS="+foreignHome, "LISTEN_FDS=2", "NOTIFY_SOCKET="+foreignHome, "SSH_AUTH_SOCK="+foreignHome)
+			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "REAL_READLINK="+readlink, "REAL_STAT="+realStat, "REAL_HEAD="+realHead, "MOCK_MODE="+mode, "MOCK_MEMORY="+memory, "CAPACITY_DIR="+capacityDir, "LEAF="+leaf, "SAFE="+safe, "DATA="+data, "MUTATION="+mutation, "MOUNTINFO="+filepath.Join(root, "mountinfo"), "SCRUBBED="+filepath.Join(root, "scrubbed"), "UNREACHABLE="+filepath.Join(root, "unreachable"), "EXECUTED="+executed, "NIXNETES_K3S="+filepath.Join(bin, "k3s"), "HOME="+foreignHome, "XDG_RUNTIME_DIR="+foreignHome, "XDG_CONFIG_HOME="+foreignHome, "XDG_CACHE_HOME="+foreignHome, "XDG_STATE_HOME="+foreignHome, "XDG_DATA_HOME="+foreignHome, "XDG_CONFIG_DIRS="+foreignHome, "XDG_DATA_DIRS="+foreignHome, "LISTEN_FDS=2", "NOTIFY_SOCKET="+foreignHome, "SSH_AUTH_SOCK="+foreignHome)
 			out, err := cmd.CombinedOutput()
 			success := mode == "symlink" || mode == "dangling" || mode == "absent" || mode == "empty" || mode == "mounted" || mode == "nested-mount" || mode == "nested-submount" || mode == "home-dangling" || mode == "resolver-absolute" || mode == "resolver-relative-run" || mode == "resolver-dangling" || mode == "resolver-absent" || mode == "resolver-mounted" || mode == "resolver-submount" || mode == "runtime-hidden" || mode == "runtime-escaped-hidden" || mode == "runtime-self-root" || mode == "runtime-nsfs-root" || mode == "runtime-old-copyup" || mode == "runtime-opaque-roots" || mode == "home-nonempty" || strings.HasPrefix(mode, "learner-policy")
 			if success {
@@ -474,6 +496,15 @@ printf 'server invoked\n' > "$EXECUTED"`)
 					}
 					if mode == "nested-submount" && strings.Contains(string(got), leaf+"/k3s") {
 						t.Fatalf("detached submount unmounted again: %q", got)
+					}
+				}
+				if mode == "runtime-old-copyup" {
+					got, readErr := os.ReadFile(mutation)
+					if readErr != nil || !strings.Contains(string(got), "umount "+filepath.Join(safe, "run/.ro-synthetic")+"\n") {
+						t.Fatalf("copy-up root not scrubbed: %q %v", got, readErr)
+					}
+					if strings.Contains(string(got), "user/1000") || strings.Contains(string(got), "covered-volume") {
+						t.Fatalf("inert copy-up artifact unmounted: %q", got)
 					}
 				}
 			} else {
