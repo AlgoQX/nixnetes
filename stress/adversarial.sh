@@ -314,7 +314,7 @@ if ! [ "$PID_CAP" -ge 1 ] 2>/dev/null; then
   echo "pod_max_pids absent or invalid in state.json; cannot compute bomb size against a known cap" >>"$A4_FILE"
   A4="FAIL(pod_max_pids absent in state.json)"
 fi
-[ -n "${A4:-}" ] || {
+if [ "$PID_CAP" -ge 1 ] 2>/dev/null; then
 echo "configured_pod_max_pids=$PID_CAP" >>"$A4_FILE"
 delete_pod adv-pid
 # Bomb size is cap-aware: try to create at least 3x the cap so a valid cap>=400
@@ -360,7 +360,7 @@ else
     A4="FAIL(procs=${PROCS:-none} cap=$PID_CAP fork_err=$FORK_ERR)"
   fi
 fi
-}
+fi
 delete_pod adv-pid
 log "A4: $A4"
 
