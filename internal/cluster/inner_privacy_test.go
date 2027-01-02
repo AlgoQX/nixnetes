@@ -234,16 +234,6 @@ esac`)
 fi
 exec "$REAL_HEAD" "$@"`)
 			mock("findmnt", `arg="${@: -1}"
-if [[ "${2:-}" = -M ]]; then
-  # -M resolves the live mountpoint of a path. Copy-up residue (covered
-  # originals, detached clones) resolves to none.
-  if [[ -f "$UNREACHABLE" ]]; then
-    while IFS= read -r u; do
-      if [[ "$arg" = "$u" ]]; then exit 1; fi
-    done < "$UNREACHABLE"
-  fi
-  exit 0
-fi
 case "$3" in
 PROPAGATION) if [[ "$MOCK_MODE" = learner-mask-propagation && "$arg" = "$SAFE/tmp" ]]; then echo shared; else echo private; fi;;
 TARGET)
@@ -371,10 +361,14 @@ if [[ -f "$SCRUBBED" ]]; then
  done < "$SCRUBBED"
 fi
 # Copy-up residue refuses umount: covered originals and detached clones sit
-# on dentries no path can resolve to.
+# on dentries no path can resolve to, so umount reports no mount point and
+# exits 32.
 if [[ -f "$UNREACHABLE" ]]; then
  while IFS= read -r u; do
-  if [[ "$target" = "$u" ]]; then exit 1; fi
+  if [[ "$target" = "$u" ]]; then
+   echo "umount: $target: no mount point specified." >&2
+   exit 32
+  fi
  done < "$UNREACHABLE"
 fi
 printf 'umount %s\n' "$target" >> "$MUTATION"

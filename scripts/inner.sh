@@ -311,7 +311,7 @@ learner_private_layout(){
 # but never inspect or modify the directory it points to. Read the mount table
 # by literal target rather than resolving the leaf symlink.
 private_child_preflight(){
-  local target="$1" parent="${1%/*}" mounts mount_target entries
+  local target="$1" parent="${1%/*}" mounts mount_target entries err
   private_parent "$parent"
   if [[ "$parent" = /run ]] || { "$learner_layout" && [[ "$parent" = /var/lib || "$parent" = /var/log ]]; }; then
     active_mount "$parent" "$parent" tmpfs
@@ -323,11 +323,15 @@ private_child_preflight(){
       case "$mount_target" in
         "$target"|"$target"/*)
           # Scrubbed copy-up residue can still be table-listed beneath a
-          # private child. Covered originals and detached clones resolve to no
-          # live mountpoint and cannot expose host data; refuse only reachable
-          # entries.
-          if findmnt -rn -M "$mount_target" >/dev/null 2>&1; then
+          # private child. Covered originals resolve to no mountpoint for
+          # umount (exit 32) and expose nothing because the covering mount
+          # shadows them; refuse only entries umount accepts as mountpoints.
+          # The lazy unmount below detaches nothing on refusal; on the
+          # unlikely success it discards an inert listing, matching scrub.
+          if err="$(umount -l -- "$mount_target" 2>&1)"; then
             fail "unexpected child mount $mount_target"
+          elif [[ "$err" != *"no mount point specified"* ]]; then
+            fail "unable to inspect child mount $mount_target: $err"
           fi
           ;;
       esac
@@ -356,14 +360,15 @@ private_child(){
 }
 # End private-child helpers.
 # RootlessKit copy-up binds each copied tree recursively, dragging along any
-# host submounts (for example kubelet pod volumes on a host that already runs
-# Kubernetes). The .ro* copy-up roots detach in one lazy unmount, taking their
-# cloned submounts with them. The host's original submounts stay listed but
-# covered: their mountpoints sit on detached dentries no path can resolve, so
-# umount refuses them and findmnt -M confirms no live mountpoint. Tolerate
-# exactly those inert artifacts; refuse anything reachable but unremovable.
+# host submounts (for example kubelet pod volumes, or another user's /run/user
+# runtime dir, on a host that already runs workloads). The .ro* copy-up roots
+# detach in one lazy unmount, taking their cloned submounts with them. Host
+# mounts covered by the fresh tree stay table-listed, but umount resolves their
+# paths to no mountpoint and refuses with exit 32 ("no mount point specified");
+# they expose nothing because the covering mount shadows them. Tolerate exactly
+# that refusal; refuse every other umount failure.
 copied_submount_scrub(){
-  local root="${1%/}" mounts line target
+  local root="${1%/}" mounts line target err
   local -A inert=()
   # Lazy unmount detaches a mount together with its whole subtree, so one
   # snapshot would list children that vanish when their parent goes. Re-query
@@ -381,13 +386,14 @@ copied_submount_scrub(){
       break
     done <<< "$mounts"
     [[ -n "$target" ]] || break
-    if umount -l -- "$target"; then
+    if err="$(umount -l -- "$target" 2>&1)"; then
       continue
     fi
-    if findmnt -rn -M "$target" >/dev/null 2>&1; then
-      fail "unable to scrub copied submount $target"
+    if [[ "$err" == *"no mount point specified"* ]]; then
+      inert["$target"]=1
+      continue
     fi
-    inert["$target"]=1
+    fail "unable to scrub copied submount $target: $err"
   done
 }
 # K3s's asset extraction can fall back to /var/lib/rancher/k3s even with
