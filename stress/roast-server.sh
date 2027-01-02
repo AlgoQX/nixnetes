@@ -69,7 +69,8 @@ pf_stop() {
   for p in $PF; do kill "$p" 2>/dev/null; done
   for p in $PF; do
     for _ in $(seq 1 50); do kill -0 "$p" 2>/dev/null || break; sleep 0.2; done
-    kill -9 "$p" 2>/dev/null || true
+    kill -0 "$p" 2>/dev/null && kill -9 "$p" 2>/dev/null
+    wait "$p" 2>/dev/null || true
   done
   PF=""
 }
