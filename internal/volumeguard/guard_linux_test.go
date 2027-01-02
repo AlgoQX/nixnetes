@@ -194,3 +194,25 @@ func TestRecoverWriterLockRefusesSeenLock(t *testing.T) {
 		t.Fatal("seen lock must refuse re-initialization", e)
 	}
 }
+
+func TestRecoverWriterLockRefusesRenamedLock(t *testing.T) {
+	sentinel := errors.New("writer.lock missing")
+	dir := t.TempDir()
+	if e := os.Mkdir(filepath.Join(dir, "writer-lock"), 0550); e != nil {
+		t.Fatal(e)
+	}
+	// A renamed lock still holds its flock on the renamed inode; the
+	// exact-name scan never sets lockSeen, so the directory entry is the
+	// only evidence and recovery must refuse over it.
+	if e := os.WriteFile(filepath.Join(dir, "writer-lock", "writer.lock.old"), nil, 0440); e != nil {
+		t.Fatal(e)
+	}
+	v, e := os.Open(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer func() { _ = v.Close() }()
+	if e := recoverWriterLock(sentinel, false, v); e != sentinel {
+		t.Fatal("renamed lock entry must refuse re-initialization", e)
+	}
+}

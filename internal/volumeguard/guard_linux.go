@@ -194,9 +194,22 @@ func Prepare(data string, dev, ino uint64) error {
 // writer.lock anywhere: a lock outside the canonical path proves rename,
 // replacement or a live writer, which the single-writer contract forbids
 // initializing over. Re-initialization applies only to a crash that left
-// no lock file at all.
+// no lock file at all, and only when the canonical directory is itself
+// absent or empty.
 func recoverWriterLock(verifyErr error, lockSeen bool, v *os.File) error {
 	if lockSeen {
+		return verifyErr
+	}
+	// A renamed lock keeps its flock on the renamed inode, invisible to
+	// the exact-name scan, so any entry left in the canonical directory
+	// is treated as live-lock evidence.
+	if ld, e := OpenChild(v, "writer-lock"); e == nil {
+		names, re := ld.Readdirnames(1)
+		_ = ld.Close()
+		if (re != nil && !errors.Is(re, io.EOF)) || len(names) > 0 {
+			return verifyErr
+		}
+	} else if !errors.Is(e, syscall.ENOENT) {
 		return verifyErr
 	}
 	return initWriterLock(v)
