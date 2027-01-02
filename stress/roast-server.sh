@@ -121,11 +121,12 @@ spec:
         set -e
         LOCK=/var/lib/postgresql/data/writer.lock
         if [ -x /bin/nixnetes-pg-lock ]; then
-          exec /bin/nixnetes-pg-lock "$LOCK" -- docker-entrypoint.sh
+          exec /bin/nixnetes-pg-lock "$LOCK" -- docker-entrypoint.sh postgres
         fi
         exec 9>"$LOCK"
         flock -n 9 || { echo "nixnetes: writer.lock already held; refusing second writer" >&2; exit 1; }
-        exec docker-entrypoint.sh
+        # The entrypoint needs an explicit command: with no args it exits 0 silently.
+        exec docker-entrypoint.sh postgres
     image: docker.io/library/postgres:19
     imagePullPolicy: IfNotPresent
     env:
