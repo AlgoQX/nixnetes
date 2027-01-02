@@ -90,6 +90,7 @@ touch global Kubernetes configuration; all are scoped to your user session.
 |---|---|---|
 | `unsupported host: missing delegated controller: cpuset; no cluster created` | The systemd user manager delegates only `cpu memory pids io` by default; `cpuset` must be added for the rootless cgroup layout Nixnetes relies on. | Add a user-scoped drop-in, then restart the user manager and re-login (or `systemctl restart user@$(id -u).service`): |
 | `unsupported host: ... newuidmap/newgidmap ...` or subordinate-ID range errors | No `/etc/subuid`/`/etc/subgid` range exists for the user, so `newuidmap`/`newgidmap` cannot map UIDs/GIDs for the RootlessKit user namespace. | An administrator allocates a free 65536-wide range for the user, e.g. append `$(id -un):<start>:65536` to `/etc/subuid` and `/etc/subgid` (ranges must not overlap; `grep :<start>: /etc/subuid /etc/subgid` to check), then re-run `doctor`. |
+| `learner state must be outside private /run, /tmp and /var` | `--experimental-learner` refuses state directories under `/run`, `/tmp`, or `/var` (learner credentials must not live in world-writable or private-runtime paths). | Point `--state-dir` (or the default `~/.local/state/nixnetes`) outside those trees, e.g. an absolute path under `$HOME`. |
 
 cpuset drop-in (fix for the first row):
 
