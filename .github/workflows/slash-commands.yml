@@ -1,0 +1,179 @@
+name: Slash commands
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  handle:
+    if: github.event.comment.user.type == 'User'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve commenter permission
+        id: perm
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+        run: |
+          PERM=$(gh api "repos/$REPO/collaborators/$COMMENTER/permission" --jq .permission 2>/dev/null || true)
+          echo "permission=$PERM" >> "$GITHUB_OUTPUT"
+
+      - name: Execute commands
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PERM: ${{ steps.perm.outputs.permission }}
+          BODY: ${{ github.event.comment.body }}
+          NUMBER: ${{ github.event.issue.number }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          IS_PR: ${{ github.event.issue.pull_request && 'true' || 'false' }}
+        run: |
+          set -uo pipefail
+
+          cmds=()
+          while IFS= read -r raw; do
+            raw="${raw%$'\r'}"
+            line="${raw#"${raw%%[![:space:]]*}"}"
+            [ -z "$line" ] && continue
+            cmd="${line%%[[:space:]]*}"
+            case "$cmd" in /*) ;; *) continue ;; esac
+            args="${line:${#cmd}}"
+            args="${args#"${args%%[![:space:]]*}"}"
+            args="${args%"${args##*[![:space:]]}"}"
+            cmds+=("$cmd|$args")
+          done <<< "$BODY"
+
+          if [ "${#cmds[@]}" -eq 0 ]; then
+            exit 0
+          fi
+
+          report() { REPORT+="$1"$'\n'; }
+          REPORT=""
+
+          case "$PERM" in
+            admin|maintain|write) ;;
+            *)
+              gh issue comment "$NUMBER" --repo "$GH_REPO" \
+                --body "@$COMMENTER slash commands require write access to this repository, so your request was ignored." \
+                && exit 0
+              exit 1
+              ;;
+          esac
+
+          for entry in "${cmds[@]}"; do
+            cmd="${entry%%|*}"
+            args="${entry#*|}"
+            case "$cmd" in
+              /assign|/unassign)
+                verb="add"
+                flag="--add-assignee"
+                [ "$cmd" = "/unassign" ] && { verb="remove"; flag="--remove-assignee"; }
+                users="${args:-$COMMENTER}"
+                for u in $users; do
+                  u="${u#@}"
+                  if out=$(gh issue edit "$NUMBER" --repo "$GH_REPO" "$flag=$u" 2>&1); then
+                    report "- \`$cmd $u\`: ok"
+                  else
+                    report "- \`$cmd $u\`: failed — ${out//$'\n'/ }"
+                  fi
+                done
+                ;;
+              /label|/unlabel)
+                if [ -z "$args" ]; then
+                  report "- \`$cmd\`: failed — usage: \`$cmd <label>\`"
+                  continue
+                fi
+                for l in $args; do
+                  flag="--add-label"
+                  [ "$cmd" = "/unlabel" ] && flag="--remove-label"
+                  if out=$(gh issue edit "$NUMBER" --repo "$GH_REPO" "$flag=$l" 2>&1); then
+                    report "- \`$cmd $l\`: ok"
+                  else
+                    report "- \`$cmd $l\`: failed — ${out//$'\n'/ }"
+                  fi
+                done
+                ;;
+              /close|/reopen)
+                if [ "$IS_PR" = "true" ]; then
+                  sub="close"; [ "$cmd" = "/reopen" ] && sub="reopen"
+                  if out=$(gh pr "$sub" "$NUMBER" --repo "$GH_REPO" 2>&1); then
+                    report "- \`$cmd\`: ok"
+                  else
+                    report "- \`$cmd\`: failed — ${out//$'\n'/ }"
+                  fi
+                else
+                  sub="close"; [ "$cmd" = "/reopen" ] && sub="reopen"
+                  if out=$(gh issue "$sub" "$NUMBER" --repo "$GH_REPO" 2>&1); then
+                    report "- \`$cmd\`: ok"
+                  else
+                    report "- \`$cmd\`: failed — ${out//$'\n'/ }"
+                  fi
+                fi
+                ;;
+              /lgtm|/hold|/unhold)
+                if [ "$IS_PR" != "true" ]; then
+                  report "- \`$cmd\`: failed — only available on pull requests"
+                  continue
+                fi
+                case "$cmd" in
+                  /lgtm)   label="lgtm";                 flag="--add-label" ;;
+                  /hold)   label="do-not-merge/hold";    flag="--add-label" ;;
+                  /unhold) label="do-not-merge/hold";    flag="--remove-label" ;;
+                esac
+                if out=$(gh issue edit "$NUMBER" --repo "$GH_REPO" "$flag=$label" 2>&1); then
+                  report "- \`$cmd\`: ok"
+                else
+                  report "- \`$cmd\`: failed — ${out//$'\n'/ }"
+                fi
+                ;;
+              /approve)
+                if [ "$IS_PR" != "true" ]; then
+                  report "- \`/approve\`: failed — only available on pull requests"
+                  continue
+                fi
+                if out=$(gh pr review "$NUMBER" --repo "$GH_REPO" --approve --body "Approved via /approve slash command." 2>&1); then
+                  report "- \`/approve\`: ok"
+                else
+                  report "- \`/approve\`: failed — ${out//$'\n'/ }"
+                fi
+                ;;
+              /cc|/uncc)
+                if [ "$IS_PR" != "true" ]; then
+                  report "- \`$cmd\`: failed — only available on pull requests"
+                  continue
+                fi
+                users="${args:-$COMMENTER}"
+                for u in $users; do
+                  u="${u#@}"
+                  flag="--add-reviewer"
+                  [ "$cmd" = "/uncc" ] && flag="--remove-reviewer"
+                  if out=$(gh pr edit "$NUMBER" --repo "$GH_REPO" "$flag=$u" 2>&1); then
+                    report "- \`$cmd $u\`: ok"
+                  else
+                    report "- \`$cmd $u\`: failed — ${out//$'\n'/ }"
+                  fi
+                done
+                ;;
+              /help)
+                report "Available commands (write access required):"
+                report ""
+                report "- \`/assign [@user]\`, \`/unassign [@user]\`"
+                report "- \`/label <name>\`, \`/unlabel <name>\`"
+                report "- \`/close\`, \`/reopen\`"
+                report "- \`/lgtm\`, \`/approve\`, \`/hold\`, \`/unhold\` (pull requests)"
+                report "- \`/cc [@user]\`, \`/uncc [@user]\` (pull requests)"
+                ;;
+              *)
+                report "- \`$cmd\`: unknown command — try \`/help\`"
+                ;;
+            esac
+          done
+
+          if [ -n "$REPORT" ]; then
+            printf '%s' "$REPORT" | gh issue comment "$NUMBER" --repo "$GH_REPO" --body-file -
+          fi
