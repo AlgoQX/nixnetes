@@ -1,6 +1,6 @@
 # Schema 7 research: reboot-tolerant identity for newly enrolled states
 
-**Experimental design, not an implemented lifecycle policy.** Existing state schemas stay fail-closed. No rebinding, mount, ioctl, deletion, native PostgreSQL or K3s test was performed by this research. The pure model in internal/durableidentity only compares synthetic metadata.
+**Experimental design, not an implemented lifecycle policy.** Existing state schemas stay fail-closed. No rebinding, mount, ioctl, deletion, native PostgreSQL or K3s test was performed by this research. The pure model in research/schema7-collector only compares synthetic metadata.
 
 ## 1. Threat model and the hard limit
 
