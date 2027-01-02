@@ -311,7 +311,7 @@ learner_private_layout(){
 # but never inspect or modify the directory it points to. Read the mount table
 # by literal target rather than resolving the leaf symlink.
 private_child_preflight(){
-  local target="$1" parent="${1%/*}" mounts mount_target entries err
+  local target="$1" parent="${1%/*}" mounts mount_target entries
   private_parent "$parent"
   if [[ "$parent" = /run ]] || { "$learner_layout" && [[ "$parent" = /var/lib || "$parent" = /var/log ]]; }; then
     active_mount "$parent" "$parent" tmpfs
@@ -322,17 +322,7 @@ private_child_preflight(){
     while IFS= read -r mount_target; do
       case "$mount_target" in
         "$target"|"$target"/*)
-          # Scrubbed copy-up residue can still be table-listed beneath a
-          # private child. Covered originals resolve to no mountpoint for
-          # umount (exit 32) and expose nothing because the covering mount
-          # shadows them; refuse only entries umount accepts as mountpoints.
-          # The lazy unmount below detaches nothing on refusal; on the
-          # unlikely success it discards an inert listing, matching scrub.
-          if err="$(umount -l -- "$mount_target" 2>&1)"; then
-            fail "unexpected child mount $mount_target"
-          elif [[ "$err" != *"no mount point specified"* ]]; then
-            fail "unable to inspect child mount $mount_target: $err"
-          fi
+          fail "unexpected child mount $mount_target"
           ;;
       esac
     done <<< "$mounts"
@@ -359,21 +349,21 @@ private_child(){
   [[ "$(stat -c '%u' -- "$target")" = 0 ]] || fail "unowned private child $target"
 }
 # End private-child helpers.
-# RootlessKit copy-up binds each copied tree recursively, dragging along any
-# host submounts (for example kubelet pod volumes, or another user's /run/user
-# runtime dir, on a host that already runs workloads). The .ro* copy-up roots
-# detach in one lazy unmount, taking their cloned submounts with them. Host
-# mounts covered by the fresh tree stay table-listed, but umount resolves their
-# paths to no mountpoint and refuses with exit 32 ("no mount point specified");
-# they expose nothing because the covering mount shadows them. Tolerate exactly
-# that refusal; refuse every other umount failure.
+# RootlessKit copy-up binds each copied tree recursively under a .ro* root,
+# dragging along any host submounts (for example kubelet pod volumes, another
+# user's /run/user runtime dir, or docker netns bind mounts, on a host that
+# already runs workloads). On a covered host those originals stay table-listed
+# yet umount refuses them ("not mounted", or "block devices are not permitted"
+# for netns binds); the fresh tree shadows them, so they expose nothing. The
+# .ro* roots themselves detach in one lazy unmount, taking their clones with
+# them. Detach every descendant; tolerate only umount's inert residue verdicts
+# and refuse any other failure.
 copied_submount_scrub(){
   local root="${1%/}" mounts line target err
   local -A inert=()
   # Lazy unmount detaches a mount together with its whole subtree, so one
   # snapshot would list children that vanish when their parent goes. Re-query
-  # the live table each round; the copy-up root tmpfs itself is expected, so
-  # only strict descendants are scrubbed.
+  # the live table each round and scrub the shallowest entries first.
   while :; do
     mounts="$(findmnt -rn -o TARGET)" || fail "unable to inspect mounts for $root"
     [[ -n "$mounts" ]] || fail "empty mount table for $root"
@@ -389,11 +379,14 @@ copied_submount_scrub(){
     if err="$(umount -l -- "$target" 2>&1)"; then
       continue
     fi
-    if [[ "$err" == *"no mount point specified"* ]]; then
-      inert["$target"]=1
-      continue
-    fi
-    fail "unable to scrub copied submount $target: $err"
+    case "$err" in
+      *'not mounted'*|*'no mount point specified'*|*'block devices are not permitted'*)
+        # Residue umount refuses is covered by the fresh mount and exposes
+        # nothing; tolerate it.
+        inert["$target"]=1
+        ;;
+      *) fail "unable to scrub copied submount $target: $err";;
+    esac
   done
 }
 # K3s's asset extraction can fall back to /var/lib/rancher/k3s even with

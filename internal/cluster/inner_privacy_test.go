@@ -176,9 +176,10 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 				}
 			}
 			if mode == "runtime-old-copyup" {
-				// Residue a path cannot reach: covered originals and detached
-				// clones. The .ro* root itself is reachable and removable.
-				put(filepath.Join(root, "unreachable"), safe+"/run/user/1000\n"+leaf+"/covered-volume\n", 0600)
+				// A covered host original (like another user's runtime dir) stays
+				// table-listed yet refuses umount, and copy-up residue inside the
+				// .ro* root refuses too. Both are inert under the fresh mount.
+				put(filepath.Join(root, "unreachable"), safe+"/run/user/1000\n"+safe+"/run/.ro-synthetic/docker/netns/abc\n", 0600)
 			}
 			mock := func(name, body string) { put(filepath.Join(bin, name), "#!"+bash+"\n"+body+"\n", 0700) }
 			mock("id", "printf '0\\n'")
@@ -239,7 +240,7 @@ PROPAGATION) if [[ "$MOCK_MODE" = learner-mask-propagation && "$arg" = "$SAFE/tm
 TARGET)
  {
   printf '%s\n' / "$SAFE/etc" "$SAFE/run" "$SAFE/var/lib" "$SAFE/var/log"
-  case "$MOCK_MODE" in mounted|scrub-error) printf '%s\n' "$LEAF";; nested-mount) printf '%s\n' "$LEAF/k3s";; nested-submount) printf '%s\n' "$LEAF" "$LEAF/k3s";; resolver-mounted) printf '%s\n' "$SAFE/etc/resolv.conf";; resolver-submount) printf '%s\n' "$SAFE/etc/resolv.conf/foreign";; runtime-hidden|runtime-escaped-hidden|runtime-visible) printf '%s\n' "$SAFE/run/user/1000";; runtime-old-copyup) printf '%s\n' "$SAFE/run/.ro-synthetic" "$SAFE/run/.ro-synthetic/user/1000" "$SAFE/run/user/1000" "$LEAF/covered-volume";; esac
+  case "$MOCK_MODE" in mounted|scrub-error) printf '%s\n' "$LEAF";; nested-mount) printf '%s\n' "$LEAF/k3s";; nested-submount) printf '%s\n' "$LEAF" "$LEAF/k3s";; resolver-mounted) printf '%s\n' "$SAFE/etc/resolv.conf";; resolver-submount) printf '%s\n' "$SAFE/etc/resolv.conf/foreign";; runtime-hidden|runtime-escaped-hidden|runtime-visible) printf '%s\n' "$SAFE/run/user/1000";; runtime-old-copyup) printf '%s\n' "$SAFE/run/user/1000" "$SAFE/run/.ro-synthetic" "$SAFE/run/.ro-synthetic/docker/netns/abc";; esac
  } | while IFS= read -r t; do
   # Mirror the kernel: unmounting a mount detaches its whole subtree, so
   # scrubbed targets and everything below them leave the live table.
@@ -360,13 +361,16 @@ if [[ -f "$SCRUBBED" ]]; then
   if [[ "$target" = "$scrubbed"/* ]]; then exit 1; fi
  done < "$SCRUBBED"
 fi
-# Copy-up residue refuses umount: covered originals and detached clones sit
-# on dentries no path can resolve to, so umount reports no mount point and
-# exits 32.
+# Copy-up residue refuses umount: covered originals report "not mounted" and
+# netns binds report "block devices are not permitted"; both are shadowed by
+# the fresh tree and exit 32.
 if [[ -f "$UNREACHABLE" ]]; then
  while IFS= read -r u; do
   if [[ "$target" = "$u" ]]; then
-   echo "umount: $target: no mount point specified." >&2
+   case "$target" in
+    *netns*) echo "umount: $target: block devices are not permitted on filesystem." >&2;;
+    *) echo "umount: $target: not mounted." >&2;;
+   esac
    exit 32
   fi
  done < "$UNREACHABLE"
@@ -497,7 +501,7 @@ printf 'server invoked\n' > "$EXECUTED"`)
 					if readErr != nil || !strings.Contains(string(got), "umount "+filepath.Join(safe, "run/.ro-synthetic")+"\n") {
 						t.Fatalf("copy-up root not scrubbed: %q %v", got, readErr)
 					}
-					if strings.Contains(string(got), "user/1000") || strings.Contains(string(got), "covered-volume") {
+					if strings.Contains(string(got), "user/1000") || strings.Contains(string(got), "netns") {
 						t.Fatalf("inert copy-up artifact unmounted: %q", got)
 					}
 				}
