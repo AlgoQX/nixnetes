@@ -14,7 +14,7 @@ any release artifacts. Sign every artifact with Sigstore keyless cosign
 <artifact>.pem <artifact>`) and publish the signature and certificate next to
 the checksums so consumers can verify with `cosign verify-blob --signature
 <artifact>.sig --certificate <artifact>.pem <artifact>`. The release PR
-must bump the `version` attribute in flake.nix (currently "0.1.0") so package
+must bump the `version` attribute in flake.nix (currently "1.0.0") so package
 versions match the tag. Do not publish
 a binary before corresponding source and verification are available. Use only isolated, trusted build hosts without
 production credentials.

@@ -9,7 +9,7 @@
       src = lib.cleanSource self;
       build = name: sub: pkgs.buildGoModule {
         pname = name;
-        version = "0.1.0"; # keep in sync with the release tag; see RELEASING.md
+        version = "1.0.0"; # keep in sync with the release tag; see RELEASING.md
         inherit src;
         vendorHash = "sha256-i9/7BGDMvMIbVBaYM4cMUtLzK7m7ZEdsYuvOKlLzSAo=";
         subPackages = [ sub ];
@@ -36,7 +36,7 @@
       };
       image = pkgs.dockerTools.buildLayeredImage {
         name = "nixnetes-hello";
-        tag = "0.1.0";
+        tag = "1.0.0";
         contents = [ hello ];
         config = {
           Cmd = [ "/bin/hello" ];

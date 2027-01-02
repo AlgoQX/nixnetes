@@ -103,7 +103,7 @@ func learnerAdmissionProbe(ctx context.Context, h learnerHTTP, policyVersion str
 	prefix := fmt.Sprintf("pods %q is forbidden: violates PodSecurity %q: ", probeName, "restricted:"+policyVersion)
 	for _, mode := range []string{"allowed", "hostpath", "privileged", "hostpid", "hostnetwork", "hostipc", "escalation"} {
 		containerSecurity := map[string]any{"allowPrivilegeEscalation": false, "capabilities": map[string]any{"drop": []string{"ALL"}}}
-		container := map[string]any{"name": "probe", "image": "nixnetes-hello:0.1.0", "imagePullPolicy": "Never", "securityContext": containerSecurity}
+		container := map[string]any{"name": "probe", "image": "nixnetes-hello:1.0.0", "imagePullPolicy": "Never", "securityContext": containerSecurity}
 		spec := map[string]any{"automountServiceAccountToken": false, "securityContext": map[string]any{"runAsNonRoot": true, "runAsUser": 65532, "seccompProfile": map[string]string{"type": "RuntimeDefault"}}, "containers": []any{container}}
 		switch mode {
 		case "hostpath":
