@@ -168,7 +168,12 @@ resource observation use host-side tooling scoped to the cluster's cgroup:
 # Aggregate RAM/CPU of the cluster's outer unit. The unit is named after a
 # per-invocation token: nixnetes-<token>-server.service. Find the token:
 #   jq -r .token <state-dir>/<name>/state.json
-TOKEN=$(jq -r .token <state-dir>/<name>/state.json)
+# Resolve the real path as variables first — the angle-bracket form above is a
+# shape, not runnable shell (`<` is redirection). Defaults: state dir is
+# $XDG_STATE_HOME/nixnetes (else ~/.local/state/nixnetes), cluster name is "default":
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/nixnetes"  # or your --state-dir value
+CLUSTER_NAME=default  # or your --name value
+TOKEN=$(jq -r .token "$STATE_DIR/$CLUSTER_NAME/state.json")
 systemctl --user list-units 'nixnetes*' --all
 systemctl --user status "nixnetes-$TOKEN-server.service"   # MemoryCurrent / CPUUsageSecs
 # Budget counters: resolve the unit's actual ControlGroup — it may sit under
