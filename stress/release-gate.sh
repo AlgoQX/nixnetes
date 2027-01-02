@@ -47,7 +47,9 @@ else res G1-build SKIP "no nix/repo on this host (CI covers build)"; fi
 
 # G2 unit tests (only when a go toolchain is present; CI runs them otherwise)
 if command -v go >/dev/null 2>&1 && [ -f "$REPO/go.mod" ]; then
-  if (cd "$REPO" && go test ./... >>"$EVID/gate-$HOST.log" 2>&1); then
+  # writer-lock tests require an ext-family temp dir; /tmp may be tmpfs
+  mkdir -p "$HOME/gate-tmp"
+  if (cd "$REPO" && TMPDIR="$HOME/gate-tmp" go test ./... >>"$EVID/gate-$HOST.log" 2>&1); then
     res G2-tests PASS "go test ./..."
   else res G2-tests FAIL "go test failed (see log)"; fi
 else res G2-tests SKIP "no go toolchain (CI covers tests)"; fi
