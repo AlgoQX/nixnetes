@@ -61,7 +61,18 @@ TOKEN=$([ -n "$STATEJSON" ] && token "$STATEJSON")
 [ -n "$TOKEN" ] || { echo "roast: empty cluster token in state.json; refusing to run" >&2; exit 1; }
 log "host=$HOST state=$STATE demo=$DEMOPORT client=$KCLIENT kubeconfig=${KCFG:+set} token=${TOKEN:0:8}… pgscale=$PGSCALE clients=$PG_CLIENTS"
 PF=""
-pf_stop() { for p in $PF; do kill "$p" 2>/dev/null; done; PF=""; }
+# Wait for each port-forward to actually exit: kubectl holds the local listener
+# until it dies, so a re-bound forward in the next iteration fails to listen and
+# the pod reads as NOFWD while the dying old forwarder still holds the port.
+pf_stop() {
+  local p
+  for p in $PF; do kill "$p" 2>/dev/null; done
+  for p in $PF; do
+    for _ in $(seq 1 50); do kill -0 "$p" 2>/dev/null || break; sleep 0.2; done
+    kill -9 "$p" 2>/dev/null || true
+  done
+  PF=""
+}
 cleanup_workload() {
   pf_stop
   kn delete deployment scale-http --ignore-not-found >/dev/null 2>&1
