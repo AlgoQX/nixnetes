@@ -311,7 +311,7 @@ learner_private_layout(){
 # but never inspect or modify the directory it points to. Read the mount table
 # by literal target rather than resolving the leaf symlink.
 private_child_preflight(){
-  local target="$1" parent="${1%/*}" mounts mount_target entries
+  local target="$1" parent="${1%/*}" mounts mount_target verdict entries
   private_parent "$parent"
   if [[ "$parent" = /run ]] || { "$learner_layout" && [[ "$parent" = /var/lib || "$parent" = /var/log ]]; }; then
     active_mount "$parent" "$parent" tmpfs
@@ -320,7 +320,16 @@ private_child_preflight(){
     mounts="$(findmnt -rn -o TARGET)" || fail "unable to inspect mounts for $target"
     [[ -n "$mounts" ]] || fail "empty mount table for $target"
     while IFS= read -r mount_target; do
-      case "$mount_target" in "$target"|"$target"/*) fail "unexpected child mount $mount_target";; esac
+      case "$mount_target" in
+        "$target"|"$target"/*)
+          # Scrubbed copy-up residue can still be table-listed beneath a
+          # private child. On a covered host those originals refuse umount
+          # with inert verdicts and stay shadowed; only a mount umount accepts
+          # as removable is a genuine unexpected child.
+          verdict="$(copied_submount_verdict "$mount_target")"
+          [[ "$verdict" = inert ]] || fail "unexpected child mount $mount_target"
+          ;;
+      esac
     done <<< "$mounts"
   fi
   if [[ -L "$target" ]]; then
@@ -345,12 +354,82 @@ private_child(){
   [[ "$(stat -c '%u' -- "$target")" = 0 ]] || fail "unowned private child $target"
 }
 # End private-child helpers.
+# RootlessKit copy-up binds each copied tree recursively under a .ro* root,
+# dragging along any host submounts (for example kubelet pod volumes, another
+# user's /run/user runtime dir, or docker netns bind mounts, on a host that
+# already runs workloads). On a covered host those originals stay table-listed
+# yet umount refuses them ("not mounted", or "block devices are not permitted"
+# for netns binds); the fresh tree shadows them, so they expose nothing. The
+# .ro* roots themselves must survive the scrub: RootlessKit re-exposes every
+# copied-up host entry as a symlink into its .ro* bind, so detaching that root
+# dangles all of them (e.g. /etc/hosts). Detach every other descendant; tolerate
+# only umount's inert residue verdicts and refuse any other failure.
+# Probe a descendant with a lazy unmount and classify the outcome. Prints
+# "removed" on a clean detach, "inert" when umount refuses with one of its
+# three "not a removable mount" verdicts (the mount stays listed but is
+# covered or bound to the old tree and exposes nothing), or the verbatim umount
+# error for any other failure. A refusal never detaches anything, so probing is
+# side-effect free.
+copied_submount_verdict(){
+  local target="$1" err
+  if err="$(umount -l -- "$target" 2>&1)"; then
+    printf 'removed'
+    return
+  fi
+  case "$err" in
+    *'not mounted'*|*'no mount point specified'*|*'block devices are not permitted'*)
+      printf 'inert'
+      ;;
+    *) printf '%s' "$err";;
+  esac
+}
+copied_submount_scrub(){
+  local root="${1%/}" mounts line escaped target verdict
+  local -A inert=()
+  # Lazy unmount detaches a mount together with its whole subtree, so one
+  # snapshot would list children that vanish when their parent goes. Re-query
+  # the live table each round and scrub the shallowest entries first. Only the
+  # exact .ro* copy-up roots are skipped: unmounting a root would dangle every
+  # /etc, /run, /var/lib and /var/log copy-up symlink. Host submounts cloned
+  # recursively beneath a root are separate table entries and are still scrubbed;
+  # detaching one leaves the root mounted, so its symlinks keep resolving.
+  while :; do
+    mounts="$(findmnt -rn -o TARGET)" || fail "unable to inspect mounts for $root"
+    [[ -n "$mounts" ]] || fail "empty mount table for $root"
+    escaped=""
+    while IFS= read -r line; do
+      line="${line%%[[:space:]]*}"
+      [[ "$line" = "$root"/* ]] || continue
+      # Skip only the exact .ro* copy-up root; scrub inherited submounts beneath it.
+      [[ "$line" =~ ^"$root"/\.ro[^/]*$ ]] && continue
+      [[ -z "${inert[$line]:-}" ]] || continue
+      # findmnt -r escapes unsafe characters in mount targets; recover the
+      # literal path umount needs. The raw line stays the inert-map key: the
+      # mount table keeps listing the escaped spelling even after the scrub.
+      printf -v target '%b' "$line"
+      escaped="$line"
+      break
+    done <<< "$mounts"
+    [[ -n "$escaped" ]] || break
+    verdict="$(copied_submount_verdict "$target")"
+    case "$verdict" in
+      removed) continue;;
+      inert) inert["$escaped"]=1;;
+      *) fail "unable to scrub copied submount $target: $verdict";;
+    esac
+  done
+}
 # K3s's asset extraction can fall back to /var/lib/rancher/k3s even with
 # --data-dir. Never let that fallback reach the host's original rancher tree.
-private_children=(/var/lib/kubelet /var/lib/rancher /var/log/pods /var/log/containers
+# A host /var/lib/cni copies up as an unreachable symlink; flannel EEXISTs.
+private_children=(/var/lib/kubelet /var/lib/rancher /var/lib/cni /var/log/pods /var/log/containers
   /run/k3s /run/containerd /run/flannel /run/cni /run/systemd /run/user
   /etc/rancher /etc/cni /run/nixnetes-home /run/nscd)
 if "$persistent_layout"; then private_children+=(/var/lib/nixnetes-postgres); fi
+copied_submount_scrub /etc
+copied_submount_scrub /run
+copied_submount_scrub /var/lib
+copied_submount_scrub /var/log
 links="$(ip -o link show)"
 [[ "$(printf '%s\n' "$links" | cut -d: -f2 | tr -d ' ')" = lo ]] || fail 'unexpected interface in initial isolated network'
 r4="$(ip -4 route show default)" || fail 'IPv4 route probe failed'
