@@ -99,6 +99,15 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 				t.Fatal(err)
 			}
 			put(copyUpResolver, "old resolver\n", 0644)
+			cni := filepath.Join(safe, "var/lib/cni")
+			copyUpCNI := filepath.Join(safe, "var/lib/.ro-synthetic/cni")
+			if err := os.MkdirAll(copyUpCNI, 0700); err != nil {
+				t.Fatal(err)
+			}
+			put(filepath.Join(copyUpCNI, "sentinel"), "old cni\n", 0600)
+			if err := os.Symlink(".ro-synthetic/cni", cni); err != nil {
+				t.Fatal(err)
+			}
 			put(filepath.Join(safe, "run/foreign-resolver"), "old runtime resolver\n", 0644)
 			switch mode {
 			case "resolver-absent":
@@ -431,6 +440,7 @@ else [[ " $* " != *"admission-control-config-file="* ]]; fi
 [[ " $* " = *" --disable-network-policy "* && " $* " = *" --kube-apiserver-arg=runtime-config=networking.k8s.io/v1/networkpolicies=false "* ]]
 [[ " $* " = *" --kubelet-arg=cgroups-per-qos=true "* && " $* " = *" --kubelet-arg=pod-max-pids=128 "* && " $* " = *" --kubelet-arg=max-pods=10 "* ]]
 [[ ! -L "$LEAF" && -d "$LEAF" && ! -e "$LEAF/k3s" ]]
+[[ ! -L "$SAFE/var/lib/cni" && -d "$SAFE/var/lib/cni" && ! -e "$SAFE/var/lib/cni/sentinel" ]]
 [[ "$HOME" = "$SAFE/run/nixnetes-home" && -d "$HOME" && ! -L "$HOME" ]]
 [[ "$XDG_CONFIG_HOME" = "$HOME/config" && "$XDG_CACHE_HOME" = "$HOME/cache" && "$XDG_STATE_HOME" = "$HOME/state" && "$XDG_DATA_HOME" = "$HOME/data" ]]
 [[ "$XDG_CONFIG_DIRS" = "$HOME/config" && "$XDG_DATA_DIRS" = "$HOME/data" && ! -v XDG_RUNTIME_DIR ]]
@@ -595,6 +605,13 @@ printf 'server invoked\n' > "$EXECUTED"`)
 			}
 			if got, err := os.ReadFile(copyUpResolver); err != nil || string(got) != "old resolver\n" {
 				t.Fatalf("copy-up resolver target changed: %q %v", got, err)
+			}
+			oldVar := filepath.Join(safe, "var-old")
+			if _, err := os.Stat(oldVar); os.IsNotExist(err) {
+				oldVar = filepath.Join(safe, "var")
+			}
+			if got, err := os.ReadFile(filepath.Join(oldVar, "lib/.ro-synthetic/cni/sentinel")); err != nil || string(got) != "old cni\n" {
+				t.Fatalf("copy-up cni target changed: %q %v", got, err)
 			}
 			if got, err := os.ReadFile(filepath.Join(oldRun, "foreign-resolver")); err != nil || string(got) != "old runtime resolver\n" {
 				t.Fatalf("runtime resolver target changed: %q %v", got, err)

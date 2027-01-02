@@ -414,7 +414,8 @@ copied_submount_scrub(){
 }
 # K3s's asset extraction can fall back to /var/lib/rancher/k3s even with
 # --data-dir. Never let that fallback reach the host's original rancher tree.
-private_children=(/var/lib/kubelet /var/lib/rancher /var/log/pods /var/log/containers
+# A host /var/lib/cni copies up as an unreachable symlink; flannel EEXISTs.
+private_children=(/var/lib/kubelet /var/lib/rancher /var/lib/cni /var/log/pods /var/log/containers
   /run/k3s /run/containerd /run/flannel /run/cni /run/systemd /run/user
   /etc/rancher /etc/cni /run/nixnetes-home /run/nscd)
 if "$persistent_layout"; then private_children+=(/var/lib/nixnetes-postgres); fi
