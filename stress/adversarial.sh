@@ -209,30 +209,29 @@ spec:
   - name: forkbomb
     image: docker.io/library/busybox:1.36
     imagePullPolicy: IfNotPresent
-    command: ["sh", "-c", "i=0; while [ $i -lt 400 ]; do sleep 30 & i=$((i+1)); done; jobs; sleep 300"]
+    command: ["sh", "-c", "sh -c 'i=0; while [ $i -lt 400 ]; do sleep 30 & i=$((i+1)); done' & wait; set -- /proc/[0-9]*; echo procs=$#; sleep 300"]
 EOF
 then
   A4="FAIL(apply failed)"
 elif ! wait_pod_running adv-pid 60; then
   KE describe pod adv-pid >>"$A4_FILE" || true; A4="FAIL(pod not Running)"
 else
-  # A pod at its PID cap cannot fork, so kubectl exec probes always fail there;
-  # evidence must come from the pod's own log. `jobs` is a shell builtin (no
-  # fork) and lists the surviving sleeps, so the log carries the true count.
+  # busybox ash dies on a failed background fork and a pod at its PID cap
+  # cannot fork at all, so exec probes are useless here: the bomb runs in a
+  # child shell and pid1 counts processes with a fork-free /proc glob,
+  # printing "procs=N" to the log as the bounded-rejection evidence.
   sleep 5
   LOGS=$(KE logs adv-pid)
-  printf -- '--- pod logs (head) ---\n%s\n--- pod logs (jobs tail) ---\n%s\n' \
-    "$(printf '%s\n' "$LOGS" | head -10)" "$(printf '%s\n' "$LOGS" | grep 'Running' | tail -5)" >>"$A4_FILE"
+  printf -- '--- pod logs (head) ---\n%s\n' "$(printf '%s\n' "$LOGS" | head -5)" >>"$A4_FILE"
   FORK_ERR=0
   printf '%s\n' "$LOGS" | grep -qiE "can't fork|fork:|Resource temporarily unavailable|Cannot fork|EAGAIN" && FORK_ERR=1
-  ALIVE=$(printf '%s\n' "$LOGS" | grep -c 'Running.*sleep 30' || true)
+  PROCS=$(printf '%s\n' "$LOGS" | sed -n 's/^procs=\([0-9][0-9]*\)$/\1/p' | head -1)
   MIN_PROCS=$((PID_CAP / 2))
-  PHASE=$(KE get pod adv-pid -o jsonpath='{.status.phase}' 2>/dev/null)
-  echo "alive_jobs=$ALIVE min_expected=$MIN_PROCS fork_err=$FORK_ERR phase=$PHASE" >>"$A4_FILE"
-  if [ "$FORK_ERR" = 1 ] && [ "$ALIVE" -ge "$MIN_PROCS" ] && [ "$ALIVE" -lt 400 ] && [ "$PHASE" = "Running" ]; then
-    A4="PASS(alive=$ALIVE cap=$PID_CAP fork_err=$FORK_ERR)"
+  echo "procs=${PROCS:-none} min_expected=$MIN_PROCS fork_err=$FORK_ERR" >>"$A4_FILE"
+  if [ "${PROCS:-0}" -ge "$MIN_PROCS" ] && [ "${PROCS:-0}" -lt 400 ] && [ "$FORK_ERR" = 1 ]; then
+    A4="PASS(procs=$PROCS cap=$PID_CAP fork_err=$FORK_ERR)"
   else
-    A4="FAIL(alive=$ALIVE cap=$PID_CAP fork_err=$FORK_ERR phase=${PHASE:-?})"
+    A4="FAIL(procs=${PROCS:-none} cap=$PID_CAP fork_err=$FORK_ERR)"
   fi
 fi
 delete_pod adv-pid
