@@ -81,10 +81,10 @@ After `up`, confirm the API and demo are loopback-only:
 ```bash
 nix run .#v1-36 -- up
 nix run .#v1-36 -- status
-ss -ltnH 'sport = :16443 or sport = :18080'
-# Readiness requires exactly two lines: 127.0.0.1:16443 and 127.0.0.1:18080.
-# Any 0.0.0.0, [::], or * bind is a FAIL even though it contains the port
-# number — grepping for the port alone would pass a wildcard listener.
+# Exits 0 only when both ports are loopback-only listeners: any wildcard
+# bind (0.0.0.0/[::]) or missing port fails the readiness check.
+ss -ltn | awk '$4 ~ /:(16443|18080)$/ { if ($4 !~ /^127\.0\.0\.1:/) bad=1; seen[$4]=1 } END { exit bad || !seen["127.0.0.1:16443"] || !seen["127.0.0.1:18080"] }' \
+  && echo 'readiness listeners: OK' || echo 'readiness listeners: FAIL'
 ```
 
 ## Troubleshooting: message → cause → fix
