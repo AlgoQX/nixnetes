@@ -212,7 +212,8 @@ spec:
   ports: [{port: 8080, targetPort: 8080}]
 EOF
 PFPORT=${PFPORT:-18099}
-wait_port() { for i in $(seq 1 20); do (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && { exec 3>&-; return 0; }; sleep 1; done; return 1; }
+# local i: the probe loop must not clobber the pod-index i of the P3 caller.
+wait_port() { local i; for i in $(seq 1 20); do (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && { exec 3>&-; return 0; }; sleep 1; done; return 1; }
 # kubectl port-forward pins ONE pod for the session lifetime (it streams through
 # the API server, bypassing kube-proxy Service routing), so a single forward to
 # svc/scale-http would load exactly one replica at every N. Instead, after each
@@ -256,7 +257,7 @@ else
       # instead of failing the whole iteration on one stalled forward.
       fwd=0
       for attempt in 1 2; do
-        "$KCLIENT" --kubeconfig "$KCFG" -n "$NS" port-forward "pod/$p" "$port:8080" >>"$EVID/p3-pf-$port.log" 2>&1 &
+        "$KCLIENT" --kubeconfig "$KCFG" -n "$NS" port-forward --address 127.0.0.1 "pod/$p" "$port:8080" >>"$EVID/p3-pf-$port.log" 2>&1 &
         fpid=$!
         PF="$PF $fpid"
         if wait_port "$port"; then fwd=1; break; fi
