@@ -198,7 +198,9 @@ func TestRecoverWriterLockRefusesSeenLock(t *testing.T) {
 func TestRecoverWriterLockRefusesRenamedLock(t *testing.T) {
 	sentinel := errors.New("writer.lock missing")
 	dir := t.TempDir()
-	if e := os.Mkdir(filepath.Join(dir, "writer-lock"), 0550); e != nil {
+	// 0750, not the production 0550: the test must be able to write the
+	// stray entry into the directory.
+	if e := os.Mkdir(filepath.Join(dir, "writer-lock"), 0750); e != nil {
 		t.Fatal(e)
 	}
 	// A renamed lock still holds its flock on the renamed inode; the
