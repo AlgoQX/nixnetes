@@ -19,7 +19,7 @@ STATE=${STATE:?set STATE to the nixnetes state root}          # dir containing *
 # Refuse to run when STATE holds more than one cluster unless CLUSTER=<name>
 # (matching state.json .name) disambiguates. The kubeconfig is PAIRED with its
 # own state dir (dirname of the chosen state.json), never globbed independently.
-KCLIENT=$(jq -r '.client // empty' "$STATEJSON" 2>/dev/null)
+KCLIENT=$(jq -r '.client // empty' "$STATEJSON" 2>/dev/null)   # no jq? fall back to `nix shell nixpkgs#jq -c jq`
 [ -n "$KCLIENT" ] || exit 1   # refuse: NO generic kubectl fallback
 K()  { timeout 300 "$KCLIENT" --kubeconfig "$KCFG" "$@" 2>/dev/null; }
 KE() { timeout 300 "$KCLIENT" --kubeconfig "$KCFG" "$@" 2>&1; }  # same, stderr kept
@@ -100,7 +100,10 @@ from state.json. If the cap is absent or invalid, FAIL — never assume a
 default (the runtime treats an unrecorded cap as unverified; fail closed).
 Create pod `adv-pid` (labeled `nixnetes-adv-probe=true`) running a startup
 shell that forks `cap*3` sleeps (min 400), prints `procs=$#` (the count of
-/proc/[0-9]* entries), then sleeps. Count surviving processes from the
+/proc/[0-9]* entries), then sleeps. Fork the keeper (`sleep 300`) and timer
+(`sleep 5`) sleeps BEFORE the bomb and use the `wait` builtin for both delays:
+once `pids.max` is hit the container cannot fork, so a timer started after the
+bomb would fail to fork and count before the cap plateau. Count surviving processes from the
 startup shell's OWN logs (`kubectl logs`) and look for fork errors there — do
 NOT use a `kubectl exec` /proc probe: a pod at `pids.max` cannot fork the
 process exec needs, so the probe fails exactly when enforcement works.
@@ -110,8 +113,10 @@ Delete the pod via the ownership label (ignore delete timeout; use --wait=false
 then --force --grace-period=0 if needed).
 
 ### A5 — lifecycle flock fails closed
-Open the existing lock WITHOUT truncation: `exec 9<>"$STATE/.lock"` (`>` would
-mutate .lock, violating the read-only contract). Try `flock -n -x 9` up to 3
+Validate `.lock` is a regular non-symlink file (a crafted symlink would let
+`exec` follow it into an arbitrary target), then open it WITHOUT truncation:
+`exec 9<>"$STATE/.lock"` (`>` would mutate .lock, violating the read-only
+contract). Try `flock -n -x 9` up to 3
 times (~3s apart); if a concurrent process still holds the lock, FAIL —
 fails-closed behavior is unverified and a silent SKIP would hide that. While
 holding the lock, run ANY quick nixnetes CLI call that requires the lock, e.g.

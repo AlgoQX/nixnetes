@@ -40,10 +40,15 @@ done
 [ -n "$STATEJSON" ] || { echo "roast: no state.json under $STATE" >&2; exit 1; }
 CLDIR=$(dirname "$STATEJSON")
 KCFG="$CLDIR/kubeconfig.json"
-KCLIENT=$(jq -r '.client // empty' "$STATEJSON" 2>/dev/null)
+if command -v jq >/dev/null 2>&1; then KCLIENT=$(jq -r '.client // empty' "$STATEJSON" 2>/dev/null)
+else KCLIENT=$(nix shell nixpkgs#jq -c jq -r '.client // empty' "$STATEJSON" 2>/dev/null); fi
 [ -n "$KCLIENT" ] || { echo "roast: state.json has no .client; refusing generic kubectl fallback" >&2; exit 1; }
 K() { timeout 300 "$KCLIENT" --kubeconfig "$KCFG" "$@" 2>/dev/null; }
 k() { K "$@"; }
+# Fixed names (scale-http, churn-*) must never touch an unrelated workload:
+# everything the roast creates runs in a per-run namespace, deleted only by us.
+NS="nixroast-$(date +%s)-$$"
+kn() { K -n "$NS" "$@"; }
 bb() { nix shell nixpkgs#bombardier -c bombardier "$@"; }
 token() {
   local f="$1"
@@ -58,18 +63,28 @@ PF=""
 pf_stop() { for p in $PF; do kill "$p" 2>/dev/null; done; PF=""; }
 cleanup_workload() {
   pf_stop
-  k delete deployment scale-http --ignore-not-found >/dev/null 2>&1
-  k delete service scale-http --ignore-not-found >/dev/null 2>&1
-  k delete configmap httpd-index --ignore-not-found >/dev/null 2>&1
-  for i in $(seq 1 12); do k delete pod "churn-$i" --ignore-not-found --wait=false >/dev/null 2>&1; done
+  kn delete deployment scale-http --ignore-not-found >/dev/null 2>&1
+  kn delete service scale-http --ignore-not-found >/dev/null 2>&1
+  kn delete configmap httpd-index --ignore-not-found >/dev/null 2>&1
+  for i in $(seq 1 12); do kn delete pod "churn-$i" --ignore-not-found --wait=false >/dev/null 2>&1; done
   for i in $(seq 1 30); do
-    n=$(k get pods --no-headers 2>/dev/null | grep -cE '^(churn|scale-http)' || true)
+    n=$(kn get pods --no-headers 2>/dev/null | grep -cE '^(churn|scale-http)' || true)
     [ "${n:-0}" -eq 0 ] && break; sleep 2
   done
+  K delete namespace "$NS" --ignore-not-found --wait=false >/dev/null 2>&1
 }
 trap cleanup_workload EXIT
+K create namespace "$NS" >/dev/null 2>&1 || { echo "roast: cannot create namespace $NS" >&2; exit 1; }
 # ---------- Phase 1: PG19 pod + baseline ----------
 log "PHASE 1: PG19 pod + PVC"
+# pg19/pgdata are this roast's long-lived fixtures (the static PV claimRef pins
+# them), so reuse across runs is deliberate — but never adopt foreign namesakes.
+LBL=$(K get pod pg19 -o jsonpath='{.metadata.labels.app}' 2>/dev/null || true)
+VN=$(K get pvc pgdata -o jsonpath='{.spec.volumeName}' 2>/dev/null || true)
+if { [ -n "$LBL" ] && [ "$LBL" != pg19 ]; } || { [ -n "$VN" ] && [ "$VN" != nixnetes-postgres ]; }; then
+  log "P1 pod pg19 / pvc pgdata exist but are not roast fixtures; refusing to overwrite"
+  echo "P1=FAIL (names occupied)"; exit 1
+fi
 k apply -f - <<'EOF' >/dev/null 2>&1
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -142,13 +157,9 @@ log "P2 HTTP tps=${HTTP_TPS:-?} ${HTTP_FAIL:+($HTTP_FAIL)}"
 if [ -n "$HTTP_TPS" ] && [ "${HTTP_ERRS:-0}" -eq 0 ]; then P2=PASS; else P2=FAIL; fi
 # ---------- Phase 3: horizontal scaling 1->2->4->5 ----------
 log "PHASE 3: scaling deployment 1->2->4->5 (busybox httpd + Service)"
-# Fresh target: drop any leftover from a prior run so a failed apply below cannot
-# be masked by a stale scale-http deployment still answering the port-forward.
-k delete deployment scale-http --ignore-not-found >/dev/null 2>&1
-k delete service scale-http --ignore-not-found >/dev/null 2>&1
-k delete configmap httpd-index --ignore-not-found >/dev/null 2>&1
+# Fresh per-run namespace: no stale scale-http can mask a failed apply.
 APPLY_RC=0
-k apply -f - <<'EOF' >/dev/null 2>&1 || APPLY_RC=1
+kn apply -f - <<'EOF' >/dev/null 2>&1 || APPLY_RC=1
 apiVersion: v1
 kind: ConfigMap
 metadata: {name: httpd-index}
@@ -196,31 +207,31 @@ for i in 0 1 2 3 4; do
 done
 if [ "$APPLY_RC" -ne 0 ]; then
   log "P3 scale-http apply failed"; P3=FAIL
-elif ! k rollout status deployment/scale-http --timeout=120s >/dev/null 2>&1; then
+elif ! kn rollout status deployment/scale-http --timeout=120s >/dev/null 2>&1; then
   log "P3 initial rollout failed (see apply log)"; P3=FAIL
 elif [ "$PORTS_IN_USE" -ne 0 ]; then
   log "P3 $PORTS_IN_USE port(s) in $PFPORT..$((PFPORT+4)) already in use; set PFPORT"; P3=FAIL
 else
   SCALE_CURVE=""; SCALED_OK=0
   for N in 1 2 4 5; do
-    if ! k scale deployment/scale-http --replicas="$N" >/dev/null 2>&1; then
+    if ! kn scale deployment/scale-http --replicas="$N" >/dev/null 2>&1; then
       log "P3 N=$N scale command FAILED"; SCALE_CURVE="$SCALE_CURVE N=$N-SCALE-FAIL"; continue
     fi
-    if ! k rollout status deployment/scale-http --timeout=150s >/dev/null 2>&1; then
+    if ! kn rollout status deployment/scale-http --timeout=150s >/dev/null 2>&1; then
       log "P3 N=$N rollout FAILED"; SCALE_CURVE="$SCALE_CURVE N=$N-ROLLOUT-FAIL"; continue
     fi
-    EP=$(k get endpoints scale-http -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null | wc -w)
+    EP=$(kn get endpoints scale-http -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null | wc -w)
     # Gate on the endpoint count: a rollout that reports Ready but exposes
     # fewer than N endpoints means the Service is not really fanning out to N.
     if [ "${EP:-0}" -ne "$N" ]; then
       log "P3 N=$N endpoint count $EP != $N after rollout"; SCALE_CURVE="$SCALE_CURVE N=$N-EP-MISMATCH"
       continue
     fi
-    PODS=$(k get pods -l app=scale-http --field-selector=status.phase=Running -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)
+    PODS=$(kn get pods -l app=scale-http --field-selector=status.phase=Running -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)
     i=0; POD_OK=0; PT=""
     for p in $PODS; do
       port=$((PFPORT+i))
-      "$KCLIENT" --kubeconfig "$KCFG" port-forward "pod/$p" "$port:8080" >>"$EVID/p3-portforward.log" 2>&1 &
+      "$KCLIENT" --kubeconfig "$KCFG" -n "$NS" port-forward "pod/$p" "$port:8080" >>"$EVID/p3-portforward.log" 2>&1 &
       PF="$PF $!"
       if wait_port "$port"; then
         O=$(bb -c 20 -d 5s "http://127.0.0.1:$port/" 2>&1); echo "$O" >>"$RUNLOG"
@@ -326,7 +337,7 @@ k exec pod/pg19 -- pgbench -U postgres -d postgres -c 8 -j 2 -T 30 >"$MIXDIR/pg.
 P_PG=$!
 ( for i in $(seq 1 15); do k get nodes --no-headers >/dev/null 2>&1 && echo "api-ok $i" >>"$MIXDIR/api.log"; sleep 2; done ) &
 P_API=$!
-( for i in $(seq 1 12); do k run "churn-$i" --image=docker.io/library/busybox:1.36 --restart=Never -- true >/dev/null 2>&1; sleep 2; done ) &
+( for i in $(seq 1 12); do kn run "churn-$i" --image=docker.io/library/busybox:1.36 --restart=Never -- true >/dev/null 2>&1; sleep 2; done ) &
 P_CHURN=$!
 wait "$P_HTTP" "$P_PG" "$P_API" "$P_CHURN" 2>/dev/null
 HTTPM=$(grep -iE 'Reqs/sec|Requests/sec' "$MIXDIR/http.log" | head -1 | awk '{for(i=1;i<=NF;i++) if ($i ~ /^[0-9]+([.][0-9]+)?$/) {print $i; exit}}')
@@ -335,7 +346,7 @@ PGFAILS=$(grep -iE 'number of failed transactions' "$MIXDIR/pg.log" | head -1)
 PGFAILN=$(echo "$PGFAILS" | sed -nE 's/.*failed transactions: *([0-9]+).*/\1/p')
 APIOK=$(grep -c api-ok "$MIXDIR/api.log" 2>/dev/null || true)
 DBALIVE=$(k exec pod/pg19 -- psql -U postgres -tAc 'select 1' >/dev/null 2>&1 && echo alive || echo dead)
-CHURNED=$(k get pods --no-headers 2>/dev/null | grep -c churn || true)
+CHURNED=$(kn get pods --no-headers 2>/dev/null | grep -c churn || true)
 PGER=N; [ -n "$PGFAILN" ] && [ "$PGFAILN" -eq 0 ] && PGER=Y
 log "P7 http_tps=${HTTPM:-?} pg_tps=${PGTPS:-?} [$PGFAILS] api_ok=${APIOK:-0}/15 db=$DBALIVE churn_leftover=$CHURNED"
 if [ "${APIOK:-0}" -ge 13 ] && [ "$DBALIVE" = alive ] && [ -n "$HTTPM" ] && [ -n "$PGTPS" ] && [ "$PGER" = Y ]; then

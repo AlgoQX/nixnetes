@@ -22,8 +22,13 @@ done
 [ -n "$STATEJSON" ] && [ -e "$(dirname "$STATEJSON")/kubeconfig.json" ] && KCFG="$(dirname "$STATEJSON")/kubeconfig.json"
 KCLIENT=""; CNAME=""
 if [ -n "$STATEJSON" ]; then
-  KCLIENT=$(jq -r '.client // empty' "$STATEJSON" 2>/dev/null)
-  CNAME=$(jq -r '.name // empty' "$STATEJSON" 2>/dev/null)
+  if command -v jq >/dev/null 2>&1; then
+    KCLIENT=$(jq -r '.client // empty' "$STATEJSON" 2>/dev/null)
+    CNAME=$(jq -r '.name // empty' "$STATEJSON" 2>/dev/null)
+  else
+    KCLIENT=$(nix shell nixpkgs#jq -c jq -r '.client // empty' "$STATEJSON" 2>/dev/null)
+    CNAME=$(nix shell nixpkgs#jq -c jq -r '.name // empty' "$STATEJSON" 2>/dev/null)
+  fi
 fi
 [ -n "$KCLIENT" ] || { echo "adversarial: no .client in state.json; refusing generic kubectl fallback" >&2; exit 1; }
 K() { timeout 300 "$KCLIENT" --kubeconfig "$KCFG" "$@" 2>/dev/null; }
@@ -87,6 +92,11 @@ cleanup() {
   delete_pod adv-pid
 }
 trap cleanup EXIT
+# A symlinked or non-regular .lock would let `exec 9<>` follow the link into an
+# arbitrary target; refuse before any code opens the lock file.
+if [ -e "$STATE/.lock" ] && { [ -L "$STATE/.lock" ] || [ ! -f "$STATE/.lock" ]; }; then
+  echo "adversarial: $STATE/.lock is not a regular file; refusing to open it" >&2; exit 1
+fi
 # Pre-flight: clear leftovers from a previous interrupted run so stale pods or
 # policies cannot skew this run's verdicts. Only touch the state lock when no
 # cluster is live: a running cluster holds it legitimately, and a dead cluster
@@ -303,16 +313,15 @@ spec:
   - name: forkbomb
     image: docker.io/library/busybox:1.36
     imagePullPolicy: IfNotPresent
-    command: ["sh", "-c", "sh -c 'i=0; while [ \$i -lt $BOMB_N ]; do sleep 30 & i=\$((i+1)); done' & sleep 5; set -- /proc/[0-9]*; echo procs=\$#; sleep 300"]
+    command: ["sh", "-c", "sleep 300 & keeper=\$!; sleep 5 & timer=\$!; sh -c 'i=0; while [ \$i -lt $BOMB_N ]; do sleep 30 & i=\$((i+1)); done' & wait \$timer; set -- /proc/[0-9]*; echo procs=\$#; wait \$keeper"]
 EOF
 then
   A4="FAIL(apply failed)"
 elif ! wait_pod_running adv-pid 60; then
   KE describe pod adv-pid >>"$A4_FILE" || true; A4="FAIL(pod not Running)"
 else
-  # The bomb runs in a child shell; pid1 counts with a fork-free /proc glob.
-  # The container sleeps 5s after launching the bomb, then prints procs=N;
-  # poll for that line instead of racing a host-side fixed sleep.
+  # Keeper and timer sleeps fork BEFORE the bomb so they cannot fail once
+  # pids.max is hit; pid1 counts with a fork-free /proc glob, then waits.
   LOGS=""
   for _ in 1 2 3 4 5 6; do
     LOGS=$(KE logs adv-pid 2>/dev/null)
