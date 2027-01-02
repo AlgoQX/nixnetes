@@ -256,12 +256,16 @@ else
       # instead of failing the whole iteration on one stalled forward.
       fwd=0
       for attempt in 1 2; do
-        "$KCLIENT" --kubeconfig "$KCFG" -n "$NS" port-forward "pod/$p" "$port:8080" >>"$EVID/p3-portforward.log" 2>&1 &
+        "$KCLIENT" --kubeconfig "$KCFG" -n "$NS" port-forward "pod/$p" "$port:8080" >>"$EVID/p3-pf-$port.log" 2>&1 &
         fpid=$!
         PF="$PF $fpid"
         if wait_port "$port"; then fwd=1; break; fi
+        # Reap the stalled forwarder before retrying: a kubectl that ignores
+        # SIGTERM would still hold the listener and the retry would fail to bind.
         kill "$fpid" 2>/dev/null || true
-        for _ in $(seq 1 10); do kill -0 "$fpid" 2>/dev/null || break; sleep 0.2; done
+        for _ in $(seq 1 50); do kill -0 "$fpid" 2>/dev/null || break; sleep 0.2; done
+        kill -0 "$fpid" 2>/dev/null && kill -9 "$fpid" 2>/dev/null
+        wait "$fpid" 2>/dev/null || true
       done
       if [ "$fwd" -eq 1 ]; then
         O=$(bb -c 20 -d 5s "http://127.0.0.1:$port/" 2>&1); echo "$O" >>"$RUNLOG"
