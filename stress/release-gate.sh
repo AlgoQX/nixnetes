@@ -95,7 +95,10 @@ if [ "$ROAST_RC" -eq 0 ] && echo "$ROAST_OUT" | grep -q "ROAST-DONE" \
    && ! echo "$ROAST_SUM" | grep -q "FAIL" \
    && echo "$ROAST_SUM" | grep -q "P6 SIGKILL recovery: PASS"; then
   res G3-roast PASS
-else res G3-roast FAIL "rc=$ROAST_RC (P6 SIGKILL recovery must PASS) see $EVID/roast-$HOST.log"; fi
+else
+  RFAIL=$(echo "$ROAST_SUM" | grep -E ': *(FAIL|SKIP)' | sed 's/ *:.*//' | paste -sd, -)
+  res G3-roast FAIL "rc=$ROAST_RC (phases not PASS: ${RFAIL:-unknown}) see $EVID/roast-$HOST.log"
+fi
 
 # G4 adversarial vectors (exit 0 only when all vectors pass)
 log "G4 adversarial starting…"
