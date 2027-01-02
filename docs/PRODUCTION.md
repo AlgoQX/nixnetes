@@ -61,11 +61,16 @@ Run it first on any candidate host.
 # 1. Doctor must pass before any cluster is started.
 nix run .#v1-36 -- doctor
 
-# 2. Confirm cgroup v2 delegation actually includes cpuset:
-cat /sys/fs/cgroup/cgroup.controllers            # host controllers
-systemctl show "user@$(id -u).service" -p ControlGroup --value   # e.g. /user.slice/user-<uid>.slice/user@<uid>.service
-cat "/sys/fs/cgroup$(systemctl show "user@$(id -u).service" -p ControlGroup --value)/cgroup.controllers"
-# The file above must contain: cpuset cpu memory pids
+# 2. Confirm cgroup v2 delegation to your user manager. The authoritative
+#    check is doctor's delegation probe (it also verifies the manager can
+#    delegate controllers onward via subtree_control, which a read cannot);
+#    this coarse pre-check reads what the parent delegated to the manager:
+CG=$(systemctl show "user@$(id -u).service" -p ControlGroup --value)
+cat "/sys/fs/cgroup$CG/cgroup.controllers"
+# Must list: cpuset cpu memory pids. Do not check
+# /sys/fs/cgroup/cgroup.controllers instead — that file lists the host's
+# kernel-exposed controllers and says nothing about what your user manager
+# actually receives.
 
 # 3. Confirm subordinate IDs exist for your user:
 grep "^$(id -un):" /etc/subuid /etc/subgid
@@ -76,7 +81,10 @@ After `up`, confirm the API and demo are loopback-only:
 ```bash
 nix run .#v1-36 -- up
 nix run .#v1-36 -- status
-ss -ltn | grep -E '16443|18080'   # both must be 127.0.0.1 only
+ss -ltnH 'sport = :16443 or sport = :18080'
+# Every line's Local Address:Port must be 127.0.0.1:<port>. A 0.0.0.0,
+# [::], or * bind is a FAIL even though it contains the port number —
+# grepping for the port alone would pass a wildcard listener.
 ```
 
 ## Troubleshooting: message → cause → fix
@@ -92,12 +100,14 @@ touch global Kubernetes configuration; all are scoped to your user session.
 | `unsupported host: ... newuidmap/newgidmap ...` or subordinate-ID range errors | No `/etc/subuid`/`/etc/subgid` range exists for the user, so `newuidmap`/`newgidmap` cannot map UIDs/GIDs for the RootlessKit user namespace. | An administrator allocates a free 65536-wide range for the user, e.g. append `$(id -un):<start>:65536` to `/etc/subuid` and `/etc/subgid` (ranges must not overlap; `grep :<start>: /etc/subuid /etc/subgid` to check), then re-run `doctor`. |
 | `learner state must be outside private /run, /tmp and /var` | `--experimental-learner` refuses state directories under `/run`, `/tmp`, or `/var` (learner credentials must not live in world-writable or private-runtime paths). | Point `--state-dir` (or the default `~/.local/state/nixnetes`) outside those trees, e.g. an absolute path under `$HOME`. |
 
-cpuset drop-in (fix for the first row):
+cpuset drop-in (fix for the first row), scoped to the current user's manager
+only — a system-wide `/etc/systemd/system/user@.service.d/` drop-in would
+change the delegation of every user manager on the host:
 
 ```bash
-sudo mkdir -p /etc/systemd/system/user@.service.d
+sudo mkdir -p "/etc/systemd/system/user@$(id -u).service.d"
 printf '[Service]\nDelegate=cpuset cpu memory pids io\n' \
-  | sudo tee /etc/systemd/system/user@.service.d/delegate-cpuset.conf
+  | sudo tee "/etc/systemd/system/user@$(id -u).service.d/delegate-cpuset.conf"
 sudo systemctl daemon-reload
 sudo systemctl restart "user@$(id -u).service"
 # log out and back in (or: loginctl kill-user $USER && loginctl enable-linger $USER)
@@ -119,29 +129,35 @@ mappings.
   into the running cluster's containerd; there is no registry pull path by
   default.
 - **Resource budgets:** defaults are `2048 MiB` RAM, `2` cores, `TasksMax=2048`,
-  `pod-max-pids=128`, `max-pods=10`. Raise them explicitly per workload with
-  `--memory`, `--cores`, `--tasks-max`, `--pod-max-pids`, `--max-pods`; the
-  defaults are conservative admission arithmetic, not measured capacity.
+  `pod-max-pids=128`, `max-pods=10`. These flags configure the whole cluster
+  run, not individual workloads: raise them per cluster (per `up` invocation)
+  with `--memory`, `--cores`, `--tasks-max`, `--pod-max-pids`, `--max-pods`.
+  The defaults are conservative admission arithmetic, not measured capacity.
+  Per-workload sizing is separate: set Kubernetes resource requests/limits in
+  the workload's own pod manifests.
 - **State:** one state directory per cluster (`--state-dir`, default under
   `~/.local/state/nixnetes`). Keep state directories on local disk; they hold
   the control-plane database, containerd snapshotter, and PVs.
 
 ## Backup and recovery
 
-The supported recovery primitive is the cluster's own durability story:
-
-- K3s stores its datastore (K3s defaults to sqlite-kine on single-node
-  servers) inside the state directory; copying the state directory of a
-  **stopped** cluster (`down`, not `--purge`) is the backup unit.
-- `down` → `up` reattaches to retained state and PVs; this is the tested
-  restart path.
-- For workload-level durability (e.g. PostgreSQL under
-  `--experimental-persistent`), use the workload's own tools
-  (`pg_dump`/`pg_restore`, WAL archiving) and verify checksums after restore;
+- `down` → `up` reattaches to retained state and PVs on the same host and
+  path; this is the tested restart path.
+- **A copied state directory is not a restorable backup in v1.0.0.** The
+  state records the data directory's device/inode identity and subordinate
+  mapping digest, and `up` fail-closed refuses a moved or copied state
+  directory (`managed data inode/device identity changed; retain state for
+  inspection`). This anti-substitution guard has no automatic rebind, so a
+  state-directory copy is an offline forensic artifact only, not a recovery
+  procedure.
+- The supported durability primitive is workload-level export: for
+  PostgreSQL under `--experimental-persistent`, use the workload's own tools
+  (`pg_dump`/`pg_restore`, WAL archiving) to a destination outside the state
+  directory, and verify checksums after restore into a fresh cluster.
   Nixnetes contributes the `flock(2)` single-writer fence, not the backup.
 
-There is no built-in cluster-level snapshot/restore command in v1.0.0; the
-state-directory copy above is the supported procedure.
+There is no built-in cluster-level snapshot/restore command and no supported
+state-directory relocation procedure in v1.0.0.
 
 ## Observability without metrics-server
 
@@ -152,11 +168,14 @@ resource observation use host-side tooling scoped to the cluster's cgroup:
 # Aggregate RAM/CPU of the cluster's outer unit. The unit is named after a
 # per-invocation token: nixnetes-<token>-server.service. Find the token:
 #   jq -r .token <state-dir>/<name>/state.json
+TOKEN=$(jq -r .token <state-dir>/<name>/state.json)
 systemctl --user list-units 'nixnetes*' --all
-systemctl --user status "nixnetes-<token>-server.service"   # MemoryCurrent / CPUUsageSecs
-# PID budget view under the user manager's delegated cgroup:
-CG=$(systemctl show "user@$(id -u).service" -p ControlGroup --value)
-cat "/sys/fs/cgroup$CG"/nixnetes-*-server.service/pids.current 2>/dev/null
+systemctl --user status "nixnetes-$TOKEN-server.service"   # MemoryCurrent / CPUUsageSecs
+# Budget counters: resolve the unit's actual ControlGroup — it may sit under
+# a slice (e.g. app.slice) rather than directly under the user manager, so
+# assuming the parent path silently finds nothing:
+CG=$(systemctl --user show "nixnetes-$TOKEN-server.service" -p ControlGroup --value)
+cat "/sys/fs/cgroup$CG/pids.current" "/sys/fs/cgroup$CG/memory.current"
 ```
 
 `nixnetes status --quick` checks unit identity only and is the cheapest

@@ -38,11 +38,16 @@ is intended to reject all verbs; eventual both-pin native acceptance
 must independently confirm direct authenticated GET/list, POST
 dryRun=All, PUT dryRun=All, PATCH dryRun=All, discovery absence,
 and Ingress discovery positive control. Use fixed synthetic names and
-direct authenticated read-only/dry-run API transport; no proxy listener
-or actual policy mutation. Scope the checks to fresh disposable exact
-generation, not existing clusters that may still have stored policies or
-old server config. Never assume old binaries or prior cluster generations
-apply this gate.
+direct authenticated API transport; no proxy listener. Write probes
+default to dryRun=All; non-dry-run POST/DELETE probes are permitted only
+against a fresh disposable exact generation with fixed synthetic names on
+the offline base network, where a regressed refusal gate cannot affect
+live traffic: a synthetic object created by a regressed POST is removed by
+the following DELETE probe, and the disposable cluster is purged after
+acceptance. No mutation of a live or shared cluster. Scope the checks to
+fresh disposable exact generation, not existing clusters that may still
+have stored policies or old server config. Never assume old binaries or
+prior cluster generations apply this gate.
 
 ## Native acceptance evidence (2027-01-02)
 
@@ -76,9 +81,23 @@ Write-verb refusals were measured with direct authenticated HTTPS transport
 never left the host), because pinned kubectl's client-side discovery
 short-circuits unregistered resources with a client-side "resource mapping
 not found" error before any request is sent; that client error is not
-server-side evidence. The direct API transport is unambiguous: every verb
-against the unregistered REST storage returns `404 Status NotFound`, and
-the Ingress control confirms the networking/v1 group itself is intact.
+server-side evidence. Every verb returned `404 Status NotFound`, and the
+Ingress control confirms the networking/v1 group itself is intact.
+
+An object-specific 404 alone is not proof that storage is unregistered: the
+Ingress control shows a registered route with no object also returns 404 for
+GET one. The unambiguous evidence is the combination — collection-level LIST
+returns 404 for NetworkPolicy (a registered collection with no objects
+returns `200` with an empty item list, which the intact Ingress route would
+show), together with discovery absence of the resource name.
+
+The non-dry-run `POST`/`DELETE` row is deliberate: dry-run-only probes could
+pass even if a regressed gate handled non-dry-run writes differently. They
+are safe only under the contract above — fresh disposable generation, fixed
+synthetic name, offline base network, DELETE probe cleanup, and purge of the
+disposable cluster after acceptance — so a regressed gate leaves at most a
+synthetic object in a datastore that is then destroyed, never a policy
+affecting live traffic.
 
 Learner profile, discovery-only per the clause above, both pins
 (`--experimental-learner`, fresh disposable state directories under `$HOME`
