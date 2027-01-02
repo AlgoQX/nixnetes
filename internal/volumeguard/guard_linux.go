@@ -30,7 +30,7 @@ func MountID(fd int) (uint64, error) {
 	if e != nil {
 		return 0, e
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	var id uint64
 	s := bufio.NewScanner(io.LimitReader(f, 65536))
 	for s.Scan() {
@@ -60,7 +60,7 @@ func openDirPath(path string) (*os.File, error) {
 	}
 	for _, name := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
 		next, err := syscall.Openat(fd, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-		syscall.Close(fd)
+		_ = syscall.Close(fd)
 		if err != nil {
 			return nil, err
 		}
@@ -108,7 +108,7 @@ func Prepare(data string, dev, ino uint64) error {
 	if e != nil {
 		return e
 	}
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	if e = CheckBacking(d); e != nil {
 		return e
 	}
@@ -120,7 +120,7 @@ func Prepare(data string, dev, ino uint64) error {
 	if e != nil {
 		return e
 	}
-	defer p.Close()
+	defer func() { _ = p.Close() }()
 	ps, e := Identity(p)
 	if e != nil || ps.Uid != 0 || ps.Mode&07777 != 0700 {
 		return errors.New("unowned volume parent")
@@ -132,7 +132,7 @@ func Prepare(data string, dev, ino uint64) error {
 	if e != nil {
 		return e
 	}
-	defer v.Close()
+	defer func() { _ = v.Close() }()
 	vs, e := Identity(v)
 	if e != nil || vs.Uid != 0 || vs.Ino != ino || uint64(vs.Dev) != dev || ino == 0 {
 		return errors.New("persistent volume identity mismatch")
@@ -202,7 +202,7 @@ func initWriterLock(v *os.File) error {
 	if e != nil {
 		return e
 	}
-	defer ld.Close()
+	defer func() { _ = ld.Close() }()
 	if e = SameMount(v, ld); e != nil {
 		return e
 	}
@@ -217,7 +217,7 @@ func initWriterLock(v *os.File) error {
 		return fmt.Errorf("create writer.lock: %w", e)
 	}
 	lf := os.NewFile(uintptr(fd), "writer.lock")
-	defer lf.Close()
+	defer func() { _ = lf.Close() }()
 	if e = syscall.Fchown(fd, 0, 999); e != nil {
 		return e
 	}
@@ -232,7 +232,7 @@ func verifyWriterLock(v *os.File) error {
 	if e != nil {
 		return fmt.Errorf("writer-lock dir missing: %w", e)
 	}
-	defer ld.Close()
+	defer func() { _ = ld.Close() }()
 	if e = SameMount(v, ld); e != nil {
 		return e
 	}
@@ -245,7 +245,7 @@ func verifyWriterLock(v *os.File) error {
 		return fmt.Errorf("writer.lock missing: %w", e)
 	}
 	lf := os.NewFile(uintptr(fd), "writer.lock")
-	defer lf.Close()
+	defer func() { _ = lf.Close() }()
 	if e = SameMount(ld, lf); e != nil {
 		return e
 	}
@@ -313,7 +313,7 @@ func (b *scanBudget) entry(parent *os.File, name string, depth int) error {
 		return e
 	}
 	f := os.NewFile(uintptr(fd), name)
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	st, e := Identity(f)
 	if e != nil {
 		return e
@@ -338,7 +338,7 @@ func (b *scanBudget) entry(parent *os.File, name string, depth int) error {
 			return e
 		}
 		d := os.NewFile(uintptr(n), name)
-		defer d.Close()
+		defer func() { _ = d.Close() }()
 		dstat, e := Identity(d)
 		if e != nil || st.Ino != dstat.Ino || st.Dev != dstat.Dev {
 			return errors.New("volume directory identity changed")

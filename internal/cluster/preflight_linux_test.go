@@ -58,7 +58,7 @@ func TestPreflightFixtureHelper(t *testing.T) {
 		time.Sleep(30 * time.Second)
 		os.Exit(92)
 	case "failed":
-		os.Stderr.WriteString("secret-token")
+		_, _ = os.Stderr.WriteString("secret-token")
 		os.Exit(1)
 	default:
 		os.Exit(93)

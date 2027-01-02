@@ -28,7 +28,7 @@ func TestLearnerCredentialTransaction(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			defer dir.Close()
+			defer func() { _ = dir.Close() }()
 			admin := []byte("admin-is-private-and-unchanged")
 			if e = os.WriteFile(filepath.Join(path, "kubeconfig.json"), admin, 0600); e != nil {
 				t.Fatal(e)
@@ -138,12 +138,12 @@ func TestLearnerCredentialTransaction(t *testing.T) {
 }
 func TestLearnerCredentialRefusesAdminAndBadPermissions(t *testing.T) {
 	path := t.TempDir()
-	os.Chmod(path, 0700)
+	_ = os.Chmod(path, 0700)
 	dir, e := openPrivateDirectory(path)
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer dir.Close()
+	defer func() { _ = dir.Close() }()
 	now := time.Now()
 	g := learnerTestGeneration()
 	if _, e = stageLearnerCredential(context.Background(), dir, fixture(t, 16443), 16443, g, now, now.Add(time.Minute)); e == nil {

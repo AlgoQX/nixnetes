@@ -100,7 +100,7 @@ func importImageArchive(ctx context.Context, m manager, s *State, archivePath st
 	if err != nil {
 		return fmt.Errorf("cannot open image archive: %w", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() {
 		return errors.New("image archive must be a regular file")

@@ -40,7 +40,7 @@ func openPrivateDirectoryMode(path string, create bool) (*os.File, error) {
 		if create && errors.Is(e, os.ErrNotExist) {
 			mkdirErr := syscall.Mkdirat(fd, part, 0700)
 			if mkdirErr != nil && !errors.Is(mkdirErr, os.ErrExist) {
-				syscall.Close(fd)
+				_ = syscall.Close(fd)
 				return nil, mkdirErr
 			}
 			// A competing creator may have won, but its entry must still
@@ -48,14 +48,14 @@ func openPrivateDirectoryMode(path string, create bool) (*os.File, error) {
 			created = true
 			next, e = syscall.Openat(fd, part, flags, 0)
 		}
-		syscall.Close(fd)
+		_ = syscall.Close(fd)
 		if e != nil {
 			return nil, e
 		}
 		if created {
 			var st syscall.Stat_t
 			if e = syscall.Fstat(next, &st); e != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR || st.Mode&07777 != 0700 || st.Uid != uint32(os.Getuid()) {
-				syscall.Close(next)
+				_ = syscall.Close(next)
 				return nil, errors.New("new managed directory must be owned, mode 0700")
 			}
 		}
@@ -63,7 +63,7 @@ func openPrivateDirectoryMode(path string, create bool) (*os.File, error) {
 	}
 	f := os.NewFile(uintptr(fd), path)
 	if _, err = privateDirIdentity(f); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	return f, nil
@@ -88,7 +88,7 @@ func openPrivateChild(parent *os.File, name string, create bool) (*os.File, erro
 	}
 	f := os.NewFile(uintptr(fd), name)
 	if _, e = privateDirIdentity(f); e != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, e
 	}
 	return f, nil
@@ -117,7 +117,7 @@ func privateOpenAt(d *os.File, name string) (*os.File, error) {
 	f := os.NewFile(uintptr(fd), name)
 	var st syscall.Stat_t
 	if e = syscall.Fstat(fd, &st); e != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Mode&07777 != 0600 || st.Uid != uint32(os.Getuid()) || st.Nlink != 1 {
-		f.Close()
+		_ = f.Close()
 		return nil, errors.New("managed credential/marker must be a single-link owned 0600 regular file")
 	}
 	return f, nil
@@ -128,7 +128,7 @@ func privateReadAt(d *os.File, name string, max int64) ([]byte, error) {
 	if e != nil {
 		return nil, e
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	b, e := io.ReadAll(io.LimitReader(f, max+1))
 	if e != nil {
 		return nil, e
@@ -147,7 +147,7 @@ func privateUnlinkAt(d *os.File, name string) error {
 	if e != nil {
 		return e
 	}
-	f.Close()
+	_ = f.Close()
 	// Even if the final entry changes after validation, unlinkat does not
 	// follow a symlink or resolve a different parent path.
 	if e = syscall.Unlinkat(int(d.Fd()), name); errors.Is(e, os.ErrNotExist) {
@@ -166,7 +166,7 @@ func privateWriteAt(d *os.File, name string, b []byte) error {
 	if e != nil {
 		return e
 	}
-	defer syscall.Unlinkat(int(d.Fd()), tmp)
+	defer func() { _ = syscall.Unlinkat(int(d.Fd()), tmp) }()
 	f := os.NewFile(uintptr(fd), tmp)
 	if _, e = f.Write(b); e == nil {
 		e = f.Sync()
@@ -182,7 +182,7 @@ func privateWriteAt(d *os.File, name string, b []byte) error {
 	// would not follow a destination symlink.
 	old, e := privateOpenAt(d, name)
 	if e == nil {
-		old.Close()
+		_ = old.Close()
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
@@ -197,7 +197,7 @@ func (l *location) credentialDirectories(s *State, allowMissing bool) (*os.File,
 	if e != nil {
 		return nil, nil, e
 	}
-	fail := func(err error) (*os.File, *os.File, error) { cluster.Close(); return nil, nil, err }
+	fail := func(err error) (*os.File, *os.File, error) { _ = cluster.Close(); return nil, nil, err }
 	fd, e := syscall.Openat(int(cluster.Fd()), "data", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if errors.Is(e, os.ErrNotExist) && allowMissing {
 		// Pre-prepare failure legitimately has no marker; after recorded
@@ -219,7 +219,7 @@ func (l *location) credentialDirectories(s *State, allowMissing bool) (*os.File,
 		return fail(fmt.Errorf("managed data unavailable or linked: %w", e))
 	}
 	data := os.NewFile(uintptr(fd), "data")
-	bad := func(err error) (*os.File, *os.File, error) { data.Close(); return fail(err) }
+	bad := func(err error) (*os.File, *os.File, error) { _ = data.Close(); return fail(err) }
 	st, e := privateDirIdentity(data)
 	if e != nil {
 		return bad(e)
@@ -293,19 +293,19 @@ func reportAbsentDown(l *location, out io.Writer, message string) error {
 	if err != nil {
 		return errors.New("missing state root identity unverified; retain private metadata")
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	if err = samePrivateDirectory(l.rootDir, root); err != nil {
 		return errors.New("missing state root identity unverified; retain private metadata")
 	}
 	cluster, err := openPrivateChild(l.rootDir, l.name, false)
 	if errors.Is(err, os.ErrNotExist) {
-		fmt.Fprintln(out, message)
+		_, _ = fmt.Fprintln(out, message)
 		return nil
 	}
 	if err != nil {
 		return errors.New("missing state directory identity unverified; retain private metadata")
 	}
-	defer cluster.Close()
+	defer func() { _ = cluster.Close() }()
 	names, err := cluster.Readdirnames(129)
 	if err = checkInterruptedPrivateStages(names, err); err != nil {
 		return fmt.Errorf("recorded state absent; ownership unverified; no stop or cleanup attempted: %w", err)
@@ -313,7 +313,7 @@ func reportAbsentDown(l *location, out io.Writer, message string) error {
 	if len(names) != 0 {
 		return errors.New("recorded state absent but directory is nonempty; ownership unverified; no stop or cleanup attempted; private metadata retained")
 	}
-	fmt.Fprintln(out, message)
+	_, _ = fmt.Fprintln(out, message)
 	return nil
 }
 
@@ -345,9 +345,9 @@ func (l *location) credentialCleanup(s *State, allowMissing, remove bool) error 
 	if e != nil {
 		return e
 	}
-	defer cluster.Close()
+	defer func() { _ = cluster.Close() }()
 	if data != nil {
-		defer data.Close()
+		defer func() { _ = data.Close() }()
 	}
 	// Enumerate before any credential mutation, including preflight and
 	// post-commit cleanup. Reuse this bounded inventory for learner stages.

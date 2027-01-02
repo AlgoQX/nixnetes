@@ -64,7 +64,7 @@ func listenCancelAddress(address string) (*net.UnixListener, error) {
 		return nil, errors.New("cancel endpoint socket unavailable")
 	}
 	f := os.NewFile(uintptr(fd), "cancel-listener")
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	if e = syscall.Bind(fd, &syscall.SockaddrUnix{Name: address}); e != nil {
 		return nil, errors.New("cancel endpoint bind refused")
 	}
@@ -77,7 +77,7 @@ func listenCancelAddress(address string) (*net.UnixListener, error) {
 	}
 	u, ok := ln.(*net.UnixListener)
 	if !ok {
-		ln.Close()
+		_ = ln.Close()
 		return nil, errors.New("cancel endpoint not Unix stream")
 	}
 	u.SetUnlinkOnClose(false)
@@ -131,11 +131,11 @@ func (c *cancelEndpoint) accept() {
 			go func() {
 				defer c.handlers.Done()
 				defer func() { <-slots }()
-				defer func() { conn.Close(); c.activeMu.Lock(); delete(c.active, conn); c.activeMu.Unlock() }()
+				defer func() { _ = conn.Close(); c.activeMu.Lock(); delete(c.active, conn); c.activeMu.Unlock() }()
 				c.handle(conn)
 			}()
 		default:
-			conn.Close()
+			_ = conn.Close()
 		}
 	}
 }
@@ -191,7 +191,7 @@ func requestCancellation(ctx context.Context, g generation, peer peerUIDFunc) (b
 	if e != nil {
 		return 0, errors.New("cancel endpoint unavailable")
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	u, ok := conn.(*net.UnixConn)
 	if !ok {
 		return 0, errors.New("cancel endpoint not Unix stream")

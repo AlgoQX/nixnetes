@@ -76,7 +76,7 @@ func (h learnerHTTP) requestStatus(ctx context.Context, method, path, contentTyp
 	if e != nil {
 		return 0, nil, errors.New("learner API request failed")
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	raw, e := io.ReadAll(io.LimitReader(res.Body, 262145))
 	if e != nil || len(raw) > 262144 || contextExpired(ctx) {
 		return 0, nil, errors.New("learner API response refused")

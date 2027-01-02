@@ -27,7 +27,7 @@ func openCheckedLock(lockPath string) (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open lock dir: %w", err)
 	}
-	defer syscall.Close(dirFD)
+	defer func() { _ = syscall.Close(dirFD) }()
 
 	var dirSt syscall.Stat_t
 	if err := syscall.Fstat(dirFD, &dirSt); err != nil {
@@ -44,29 +44,29 @@ func openCheckedLock(lockPath string) (*os.File, error) {
 	f := os.NewFile(uintptr(fd), lockPath)
 	var st syscall.Stat_t
 	if err := syscall.Fstat(fd, &st); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	if st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Uid != 0 || st.Gid != 999 || st.Mode&07777 != 0440 || st.Nlink != 1 || st.Size != 0 {
-		f.Close()
+		_ = f.Close()
 		return nil, errors.New("lock file must be single-link empty regular file 0:999 mode 0440")
 	}
 	var fs syscall.Statfs_t
 	if err := syscall.Fstatfs(fd, &fs); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	if uint64(fs.Type) != ext4Magic {
-		f.Close()
+		_ = f.Close()
 		return nil, fmt.Errorf("unsupported lock backing filesystem type 0x%x", fs.Type)
 	}
 	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, fmt.Errorf("exclusive writer lock busy: %w", err)
 	}
 	// Clear FD_CLOEXEC so the held file description survives execve into postgres.
 	if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_SETFD, 0); errno != 0 {
-		f.Close()
+		_ = f.Close()
 		return nil, fmt.Errorf("clear cloexec on writer lock: %w", errno)
 	}
 	return f, nil
@@ -93,7 +93,7 @@ func main() {
 		os.Exit(1)
 	}
 	if err := syscall.Exec(target, os.Args[3:], os.Environ()); err != nil {
-		f.Close()
+		_ = f.Close()
 		fmt.Fprintf(os.Stderr, "nixnetes-pg-lock: exec %s: %v\n", target, err)
 		os.Exit(1)
 	}

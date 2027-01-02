@@ -475,7 +475,7 @@ printf '%s\n' "$6" >> "$HOME/calls"
 	case <-time.After(time.Second):
 		t.Fatal("canceled client did not terminate promptly")
 	}
-	<-done
+	<-done //nolint:errcheck // drain the helper goroutine; result ignored
 	assertReaped(blockedPID)
 	b, e = os.ReadFile(l.path("data/client-home/calls"))
 	if e != nil || string(b) != blockedCalls {
@@ -618,7 +618,7 @@ func TestAnchoredCredentialsOutsideSentinel(t *testing.T) {
 		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
 	}
 	for _, ln := range listeners {
-		ln.Close()
+		_ = ln.Close()
 	}
 	s.APIPort, s.DemoPort = ports[0], ports[1]
 	if e = recordData(l, s, "fixture-mapping"); e != nil {
@@ -748,8 +748,8 @@ func TestAnchoredCredentialDirectorySubstitution(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer cluster.Close()
-	defer data.Close()
+	defer func() { _ = cluster.Close() }()
+	defer func() { _ = data.Close() }()
 	external := t.TempDir()
 	if e = writePrivate(filepath.Join(external, "kubeconfig"), []byte("external")); e != nil {
 		t.Fatal(e)
@@ -982,7 +982,7 @@ func TestDirectCleanupCancellationWaitsForMutator(t *testing.T) {
 		}
 		if time.Now().After(until) {
 			cancel()
-			<-done
+			<-done //nolint:errcheck // drain the helper goroutine; result ignored
 			t.Fatal("synthetic direct process did not start")
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -991,7 +991,7 @@ func TestDirectCleanupCancellationWaitsForMutator(t *testing.T) {
 	childBytes, childErr := os.ReadFile(started)
 	if e != nil || childErr != nil || !bytes.Equal(wrapperBytes, childBytes) {
 		cancel()
-		<-done
+		<-done //nolint:errcheck // drain the helper goroutine; result ignored
 		t.Fatal("wrapper and direct mutator PID differ", e, childErr)
 	}
 	if other, e := openLocation(root, "other", true); e == nil {

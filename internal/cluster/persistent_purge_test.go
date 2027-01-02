@@ -81,11 +81,12 @@ func TestPersistentPurgeIdentity(t *testing.T) {
 					if err := os.Rename(l.path("data/persistent/postgres"), l.path("data/persistent/retained-postgres")); err != nil {
 						t.Fatal(err)
 					}
-					if mode == "root-replaced" {
+					switch mode {
+					case "root-replaced":
 						if err := os.Mkdir(l.path("data/persistent/postgres"), 0700); err != nil {
 							t.Fatal(err)
 						}
-					} else if mode == "root-linked" {
+					case "root-linked":
 						if err := os.Symlink(foreign, l.path("data/persistent/postgres")); err != nil {
 							t.Fatal(err)
 						}

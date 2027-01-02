@@ -21,21 +21,21 @@ func TestDirectoryNoFollowAndMountIdentity(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	c, e := OpenChild(d, "child")
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	if e = SameMount(d, c); e != nil {
 		t.Fatal(e)
 	}
 	if f, e := OpenChild(d, "link"); e == nil {
-		f.Close()
+		_ = f.Close()
 		t.Fatal("followed directory symlink")
 	}
 	if f, e := OpenChild(d, ".."); e == nil {
-		f.Close()
+		_ = f.Close()
 		t.Fatal("allowed escape")
 	}
 }
@@ -109,7 +109,7 @@ func TestPersistentLogicalGrowthRetainsData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	if err = f.Truncate(2 << 30); err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func TestPersistentTraversalBoundsRetained(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	b := scanBudget{}
 	if err = b.walk(d, maxDepth+1); err == nil {
 		t.Fatal("depth bound lost")

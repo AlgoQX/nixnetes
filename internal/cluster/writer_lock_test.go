@@ -37,7 +37,7 @@ func TestLocationClosePreservesInheritedDescription(t *testing.T) {
 	}
 	defer func() {
 		if dup >= 0 {
-			syscall.Close(dup)
+			_ = syscall.Close(dup)
 		}
 	}()
 	l.close()
@@ -215,7 +215,7 @@ func TestActualPinnedWriterLockLifetime(t *testing.T) {
 				releaseWriter()
 				if !reaped {
 					_ = cmd.Process.Kill()
-					<-done
+					<-done //nolint:errcheck // drain the helper goroutine; result ignored
 				}
 			}()
 			select {

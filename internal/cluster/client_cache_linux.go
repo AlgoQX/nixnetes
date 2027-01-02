@@ -86,7 +86,7 @@ func normalizeKubectlCacheFile(home *os.File, relative string, port int, observe
 	var dirs []*os.File
 	defer func() {
 		for i := len(dirs) - 1; i >= 0; i-- {
-			dirs[i].Close()
+			_ = dirs[i].Close()
 		}
 	}()
 	var cacheDev uint64
@@ -120,7 +120,7 @@ func normalizeKubectlCacheFile(home *os.File, relative string, port int, observe
 	if e != nil {
 		return errors.New("cache file unavailable or linked")
 	}
-	defer syscall.Close(fd)
+	defer func() { _ = syscall.Close(fd) }()
 	var before, after syscall.Stat_t
 	if e = syscall.Fstat(fd, &before); e != nil || uint64(before.Dev) != cacheDev || !sameCacheFile(observed, before, 0660) {
 		return errors.New("generated cache file identity changed; refuse normalization")

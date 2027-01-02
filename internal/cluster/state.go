@@ -108,7 +108,7 @@ func openLocationMaybeAbsent(root, name string, create, allowAbsent bool) (*loca
 	keepRoot := false
 	defer func() {
 		if !keepRoot {
-			rootDir.Close()
+			_ = rootDir.Close()
 		}
 	}()
 	// An interrupted persistent purge can outlive its CLI. Checking merely
@@ -124,11 +124,11 @@ func openLocationMaybeAbsent(root, name string, create, allowAbsent bool) (*loca
 	f := os.NewFile(uintptr(fd), p)
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) || st.Sys().(*syscall.Stat_t).Nlink != 1 {
-		f.Close()
+		_ = f.Close()
 		return nil, errors.New("invalid state lock")
 	}
 	if err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
+		_ = f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
 			return nil, errLifecycleBusy
 		}
@@ -162,10 +162,10 @@ func openLocationMaybeAbsent(root, name string, create, allowAbsent bool) (*loca
 // shared open file description even if a writer still holds it.
 func (l *location) close() {
 	if l.lock != nil {
-		l.lock.Close()
+		_ = l.lock.Close()
 	}
 	if l.rootDir != nil {
-		l.rootDir.Close()
+		_ = l.rootDir.Close()
 	}
 }
 func (l *location) path(s string) string { return filepath.Join(l.dir, s) }
@@ -176,7 +176,7 @@ func secureRead(path string, max int64) ([]byte, error) {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	st, err := f.Stat()
 	if err != nil {
 		return nil, err
@@ -198,7 +198,7 @@ func writePrivate(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	defer func() { _ = os.Remove(f.Name()) }()
 	if err = f.Chmod(0600); err == nil {
 		_, err = f.Write(data)
 	}
@@ -220,7 +220,7 @@ func writePrivate(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	return d.Sync()
 }
 func (l *location) read() (*State, error) {
@@ -228,7 +228,7 @@ func (l *location) read() (*State, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	b, err := privateReadAt(d, "state.json", 16384)
 	if err != nil {
 		return nil, err
@@ -266,8 +266,11 @@ func (l *location) save(s *State) error {
 	return writePrivate(l.path("state.json"), append(b, '\n'))
 }
 func validPort(p int) bool { return p >= 1024 && p <= 65535 }
+func matchesSchemaTrio(s *State) bool {
+	return (s.Schema == schema && !s.Learner && !s.Persistent) || (s.Schema == learnerSchema && s.Learner && !s.Persistent) || (s.Schema == persistentSchema && s.Persistent && !s.Learner)
+}
 func invalidSchemaFields(s *State, name string) bool {
-	return !((s.Schema == schema && !s.Learner && !s.Persistent) || (s.Schema == learnerSchema && s.Learner && !s.Persistent) || (s.Schema == persistentSchema && s.Persistent && !s.Learner)) || s.Name != name || s.Backend != "outer-stock-experimental" || s.Runtime == "" || !validToken.MatchString(s.Token) || (s.ServerInvocation != "" && !validToken.MatchString(s.ServerInvocation))
+	return !matchesSchemaTrio(s) || s.Name != name || s.Backend != "outer-stock-experimental" || s.Runtime == "" || !validToken.MatchString(s.Token) || (s.ServerInvocation != "" && !validToken.MatchString(s.ServerInvocation))
 }
 func invalidResourceBounds(s *State) bool {
 	return !validPort(s.APIPort) || !validPort(s.DemoPort) || s.APIPort == s.DemoPort || s.Memory < 1024 || s.Memory > 16384 || s.Cores < 2 || s.Cores > 16 || (s.SwapMiB != nil && (*s.SwapMiB < 0 || *s.SwapMiB > 4096))

@@ -147,7 +147,7 @@ func TestNormalizeCacheRejectsSubstitutedInodeAndGID(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer home.Close()
+	defer func() { _ = home.Close() }()
 	rel := "cache/http/" + strings.Repeat("b", 64)
 	path := l.path("data/client-home/" + rel)
 	if e = os.MkdirAll(filepath.Dir(path), 0700); e != nil {

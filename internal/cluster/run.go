@@ -430,7 +430,7 @@ func checkFreePorts(a, b int) error {
 	var ls []net.Listener
 	defer func() {
 		for _, l := range ls {
-			l.Close()
+			_ = l.Close()
 		}
 	}()
 	for _, p := range []int{a, b} {
@@ -463,7 +463,7 @@ func startupInterruptContext() (context.Context, context.CancelFunc) {
 func Run(args []string, out, errout io.Writer) (result error) {
 	syscall.Umask(0077)
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprint(out, help)
+		_, _ = fmt.Fprint(out, help)
 		return nil
 	}
 	cmd := args[0]
@@ -499,11 +499,12 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		}
 	}
 	ctx := context.Background()
-	if cmd == "down" {
+	switch cmd {
+	case "down":
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, o.timeout)
 		defer cancel()
-	} else if cmd == "up" || cmd == "doctor" || cmd == "kubectl" || cmd == "status" {
+	case "up", "doctor", "kubectl", "status":
 		var stop context.CancelFunc
 		ctx, stop = startupInterruptContext()
 		defer stop()
@@ -532,7 +533,7 @@ func Run(args []string, out, errout io.Writer) (result error) {
 			}
 			return probeFailure("host", context.DeadlineExceeded)
 		}
-		fmt.Fprintf(out, "rootless prerequisites present; runtime %s; full cluster boot not tested by doctor\n", r.version)
+		_, _ = fmt.Fprintf(out, "rootless prerequisites present; runtime %s; full cluster boot not tested by doctor\n", r.version)
 		return nil
 	}
 	var r runtimeConfig
@@ -575,7 +576,7 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		}
 	}
 	if errors.Is(e, os.ErrNotExist) && (cmd == "status" || cmd == "down") {
-		fmt.Fprintln(out, "not created")
+		_, _ = fmt.Fprintln(out, "not created")
 		return nil
 	}
 	if e != nil {
@@ -647,7 +648,7 @@ func Run(args []string, out, errout io.Writer) (result error) {
 			return errors.New("cluster kubeconfig unavailable")
 		}
 		if s.Learner {
-			fmt.Fprintln(errout, "Trusted admin: privileged cluster access is outside learner restrictions.")
+			_, _ = fmt.Fprintln(errout, "Trusted admin: privileged cluster access is outside learner restrictions.")
 		}
 	}
 	if cmd == "kubeconfig" {
@@ -655,7 +656,7 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		if learner {
 			name = learnerCredentialName
 		}
-		fmt.Fprintln(out, l.path(name))
+		_, _ = fmt.Fprintln(out, l.path(name))
 		return nil
 	}
 	if cmd == "import" {
@@ -678,7 +679,7 @@ func Run(args []string, out, errout io.Writer) (result error) {
 }
 func statusOutcome(ctx context.Context, m manager, l *location, s *State, u unitInfo, out io.Writer) error {
 	if !u.running() {
-		fmt.Fprintf(out, "%s: stopped (%s)\n", s.Name, s.Runtime)
+		_, _ = fmt.Fprintf(out, "%s: stopped (%s)\n", s.Name, s.Runtime)
 		return nil
 	}
 	stage, probeErr := inspectRunningStatusWithRetry(ctx, s.APIPort, s.DemoPort, loopbackState,
@@ -717,12 +718,12 @@ func copyPrivate(dst, src string) error {
 	if e != nil {
 		return e
 	}
-	defer input.Close()
+	defer func() { _ = input.Close() }()
 	f, e := os.CreateTemp(filepath.Dir(dst), ".nixnetes-image-")
 	if e != nil {
 		return e
 	}
-	defer os.Remove(f.Name())
+	defer func() { _ = os.Remove(f.Name()) }()
 	_, e = io.Copy(f, input)
 	if e == nil {
 		e = f.Sync()
@@ -807,8 +808,8 @@ func prepare(l *location, s *State, r runtimeConfig) (string, error) {
 		if e != nil {
 			return "", e
 		}
-		defer cluster.Close()
-		defer data.Close()
+		defer func() { _ = cluster.Close() }()
+		defer func() { _ = data.Close() }()
 		if e = privateWriteAt(data, "learner-admission.json", cfg); e != nil {
 			return "", e
 		}
@@ -1166,22 +1167,22 @@ func waitReadiness(interrupt context.Context, m manager, l *location, s *State, 
 				if e != nil {
 					return finishCheckFailure(m, l, s, gate, endpoint.close, e, allowStop, launchedHere)
 				}
-				data.Close()
+				_ = data.Close()
 				admin, e := privateReadAt(cluster, "kubeconfig.json", 262144)
 				if e != nil {
-					cluster.Close()
+					_ = cluster.Close()
 					return finishCheckFailure(m, l, s, gate, endpoint.close, e, allowStop, launchedHere)
 				}
 				factory := func(token string) (learnerHTTP, error) { return newLearnerHTTP(admin, s.APIPort, token) }
 				raw, expiry, e := learnerActivate(ctx, s.Runtime, admin, s.APIPort, true, factory, time.Now)
 				if e != nil {
-					cluster.Close()
+					_ = cluster.Close()
 					return finishCheckFailure(m, l, s, gate, endpoint.close, e, allowStop, launchedHere)
 				}
 				gen := generationOf(l.root, l.name, s)
 				stage, e := stageLearnerCredential(ctx, cluster, raw, s.APIPort, gen, time.Now(), expiry)
 				if e != nil {
-					cluster.Close()
+					_ = cluster.Close()
 					return finishCheckFailure(m, l, s, gate, endpoint.close, e, allowStop, launchedHere)
 				}
 				allowStop, e = m.confirmReadyGeneration(ctx, s)
@@ -1189,21 +1190,21 @@ func waitReadiness(interrupt context.Context, m manager, l *location, s *State, 
 					if ce := stage.discard(); ce != nil {
 						e = ce
 					}
-					cluster.Close()
+					_ = cluster.Close()
 					return finishCheckFailure(m, l, s, gate, endpoint.close, e, allowStop, launchedHere)
 				}
 				ok, e := gate.commitLearnerReady(stage, gen)
-				cluster.Close()
+				_ = cluster.Close()
 				if !ok {
 					return finishCheckFailure(m, l, s, gate, endpoint.close, e, allowStop, launchedHere)
 				}
 				endpoint.close()
-				fmt.Fprintf(out, "ready: %s (experimental restricted learner)\napi: https://127.0.0.1:%d\nhello: http://127.0.0.1:%d/\nkubeconfig: %s\n", s.Name, s.APIPort, s.DemoPort, l.path(learnerCredentialName))
+				_, _ = fmt.Fprintf(out, "ready: %s (experimental restricted learner)\napi: https://127.0.0.1:%d\nhello: http://127.0.0.1:%d/\nkubeconfig: %s\n", s.Name, s.APIPort, s.DemoPort, l.path(learnerCredentialName))
 				return nil
 			}
 			if gate.commitReady() {
 				endpoint.close()
-				fmt.Fprintf(out, "ready: %s\napi: https://127.0.0.1:%d\nhello: http://127.0.0.1:%d/\nkubeconfig: %s\n", s.Name, s.APIPort, s.DemoPort, l.path("kubeconfig.json"))
+				_, _ = fmt.Fprintf(out, "ready: %s\napi: https://127.0.0.1:%d\nhello: http://127.0.0.1:%d/\nkubeconfig: %s\n", s.Name, s.APIPort, s.DemoPort, l.path("kubeconfig.json"))
 				return nil
 			}
 		}
@@ -1285,13 +1286,13 @@ func clientEnvironmentForMode(l *location, s *State, learner bool) ([]string, er
 	if e != nil {
 		return nil, e
 	}
-	defer cluster.Close()
-	defer data.Close()
+	defer func() { _ = cluster.Close() }()
+	defer func() { _ = data.Close() }()
 	homeDir, e := ensurePrivateChild(data, homeName)
 	if e != nil {
 		return nil, e
 	}
-	defer homeDir.Close()
+	defer func() { _ = homeDir.Close() }()
 	if e := validateClientTree(home, homeDir, s.APIPort); e != nil {
 		return nil, e
 	}
@@ -1300,7 +1301,7 @@ func clientEnvironmentForMode(l *location, s *State, learner bool) ([]string, er
 		if e != nil {
 			return nil, e
 		}
-		dir.Close()
+		_ = dir.Close()
 	}
 	if e := validateClientTree(home, homeDir, s.APIPort); e != nil {
 		return nil, e
@@ -1446,7 +1447,7 @@ func demoOK(ctx context.Context, port int) bool {
 	if e != nil {
 		return false
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	b, e := io.ReadAll(io.LimitReader(resp.Body, 1024))
 	return e == nil && ctx.Err() == nil && resp.StatusCode == 200 && string(b) == "Hello from Nixnetes!\n"
 }
@@ -1463,9 +1464,9 @@ func reportReadyStatus(l *location, s *State, out io.Writer) error {
 			return errors.New("running; learner credential unavailable or past local cutoff; renewal unsupported; workload retained; no automatic purge")
 		}
 	}
-	fmt.Fprintf(out, "%s: ready (%s); hello http://127.0.0.1:%d/\n", s.Name, s.Runtime, s.DemoPort)
+	_, _ = fmt.Fprintf(out, "%s: ready (%s); hello http://127.0.0.1:%d/\n", s.Name, s.Runtime, s.DemoPort)
 	if s.Learner {
-		fmt.Fprintf(out, "learner CLI local cutoff: %s (server-reported expiry; not a bearer revocation guarantee)\n", learnerCutoff.Format(time.RFC3339Nano))
+		_, _ = fmt.Fprintf(out, "learner CLI local cutoff: %s (server-reported expiry; not a bearer revocation guarantee)\n", learnerCutoff.Format(time.RFC3339Nano))
 	}
 	return nil
 }
@@ -1590,7 +1591,7 @@ func downContextWithCommit(ctx context.Context, m manager, l *location, s *State
 			if e := intent.finalize(); e != nil {
 				return fmt.Errorf("persistent purge finalization incomplete; inspect state root and intent status manually: %w", e)
 			}
-			fmt.Fprintf(out, "stopped and purged %s\n", s.Name)
+			_, _ = fmt.Fprintf(out, "stopped and purged %s\n", s.Name)
 			return nil
 		}
 		// Final short local metadata operations form one phase: no external
@@ -1606,9 +1607,9 @@ func downContextWithCommit(ctx context.Context, m manager, l *location, s *State
 		if e := os.Remove(l.dir); e != nil {
 			return e
 		}
-		fmt.Fprintf(out, "stopped and purged %s\n", s.Name)
+		_, _ = fmt.Fprintf(out, "stopped and purged %s\n", s.Name)
 	} else {
-		fmt.Fprintf(out, "stopped %s; private data retained\n", s.Name)
+		_, _ = fmt.Fprintf(out, "stopped %s; private data retained\n", s.Name)
 	}
 	return nil
 }

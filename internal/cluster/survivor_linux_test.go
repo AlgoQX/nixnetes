@@ -109,7 +109,7 @@ func TestSurvivorPurgeMarkerRecheckedUnderLock(t *testing.T) {
 			post = i
 		}
 	}
-	if !(0 <= pre && pre < lock && lock < post && post < child) {
+	if pre < 0 || lock <= pre || post <= lock || child <= post {
 		t.Fatalf("expected marker refusal before flock, and marker recheck + close/refusal after flock and before child open: %d %d %d %d", pre, lock, post, child)
 	}
 }

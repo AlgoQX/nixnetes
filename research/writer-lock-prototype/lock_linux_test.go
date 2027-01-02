@@ -115,7 +115,7 @@ func TestLayoutRefusals(t *testing.T) {
 			}
 			f, e := Acquire(root, layout)
 			if f != nil {
-				f.Close()
+				_ = f.Close()
 			}
 			if e == nil {
 				t.Fatal("unsafe writer lock layout accepted")
@@ -144,7 +144,7 @@ func TestLockContentionAndExecLifetime(t *testing.T) {
 	}
 	if f, e := Acquire(root, layout); f != nil || !errors.Is(e, syscall.EWOULDBLOCK) {
 		if f != nil {
-			f.Close()
+			_ = f.Close()
 		}
 		t.Fatalf("parallel lock accepted or unexpected failure: %v", e)
 	}
@@ -196,7 +196,7 @@ func TestLockContentionAndExecLifetime(t *testing.T) {
 	}
 	f, e := Acquire(root, layout)
 	if f != nil {
-		f.Close()
+		_ = f.Close()
 	}
 	if !errors.Is(e, syscall.EWOULDBLOCK) {
 		t.Fatal("lock not held after exec", e)
@@ -216,7 +216,7 @@ func TestLockContentionAndExecLifetime(t *testing.T) {
 	if e != nil {
 		t.Fatal("lock unavailable after reaped death", e)
 	}
-	f.Close()
+	_ = f.Close()
 }
 
 func TestWriterExecProcessFixture(t *testing.T) {
@@ -248,7 +248,7 @@ func TestWriterExecProcessFixture(t *testing.T) {
 	if e != nil {
 		os.Exit(7)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	exe, e := os.Executable()
 	if e != nil {
 		os.Exit(8)

@@ -48,7 +48,7 @@ func TestInspectRunningStatusOffline(t *testing.T) {
 				if tc.name == "listener-refusal" {
 					return false, refusal
 				}
-				return !(tc.name == "api-absent" && port == 6443 || tc.name == "demo-absent" && port == 8080), nil
+				return (tc.name != "api-absent" || port != 6443) && (tc.name != "demo-absent" || port != 8080), nil
 			}
 			probe := func(_ context.Context, mark func(statusStage)) (bool, error) {
 				probeCalls++

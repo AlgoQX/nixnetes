@@ -31,7 +31,7 @@ func persistStoppedStateWith(l *location, prior, stopped *State, write func(*os.
 	if err != nil {
 		return err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	if err = samePrivateDirectory(l.rootDir, root); err != nil {
 		return err
 	}
@@ -39,12 +39,12 @@ func persistStoppedStateWith(l *location, prior, stopped *State, write func(*os.
 	if err != nil {
 		return err
 	}
-	defer cluster.Close()
+	defer func() { _ = cluster.Close() }()
 	current, err := openPrivateDirectory(l.dir)
 	if err != nil {
 		return err
 	}
-	defer current.Close()
+	defer func() { _ = current.Close() }()
 	if err = samePrivateDirectory(cluster, current); err != nil {
 		return err
 	}

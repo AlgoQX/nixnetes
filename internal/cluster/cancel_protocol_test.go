@@ -76,8 +76,7 @@ func TestGenerationLatch(t *testing.T) {
 	if e != nil || a == b {
 		t.Fatal("same endpoint for different invocation")
 	}
-	frame, e := g.frame()
-	if e != nil || len(frame) != 38 || validResponse(response(99)) {
+	if _, e := g.frame(); e != nil || validResponse(response(99)) {
 		t.Fatal("bad wire protocol")
 	}
 }

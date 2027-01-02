@@ -44,7 +44,7 @@ func openRoot(path string) (*os.File, error) {
 	}
 	for _, name := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
 		next, e := volumeguard.OpenChild(d, name)
-		d.Close()
+		_ = d.Close()
 		if e != nil {
 			return nil, e
 		}
@@ -108,7 +108,7 @@ func Acquire(root string, layout Layout) (*Held, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	ds, err := identity(d, layout.TrustedUID, layout.Group, 0750, true)
 	if err != nil || !layout.Root.matches(ds) {
 		return nil, errors.New("writer volume recorded root identity changed")
@@ -121,7 +121,7 @@ func Acquire(root string, layout Layout) (*Held, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer data.Close()
+	defer func() { _ = data.Close() }()
 	if dataID, e := identity(data, layout.WorkloadUID, layout.Group, 0700, true); e != nil || !layout.Data.matches(dataID) {
 		return nil, errors.New("writer volume recorded data identity changed")
 	}
@@ -132,7 +132,7 @@ func Acquire(root string, layout Layout) (*Held, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer lockDir.Close()
+	defer func() { _ = lockDir.Close() }()
 	if lockID, e := identity(lockDir, layout.TrustedUID, layout.Group, 0550, true); e != nil || !layout.LockDirectory.matches(lockID) {
 		return nil, errors.New("writer volume recorded lock directory changed")
 	}
@@ -143,7 +143,7 @@ func Acquire(root string, layout Layout) (*Held, error) {
 	if err != nil {
 		return nil, err
 	}
-	fail := func(err error) (*Held, error) { f.Close(); return nil, err }
+	fail := func(err error) (*Held, error) { _ = f.Close(); return nil, err }
 	st, err := identity(f, layout.TrustedUID, layout.Group, 0440, false)
 	if err != nil || uint64(st.Dev) != uint64(ds.Dev) || !layout.LockFile.matches(st) {
 		return fail(errors.New("writer lock file differs from trusted volume"))
@@ -161,7 +161,7 @@ func Acquire(root string, layout Layout) (*Held, error) {
 	if err != nil {
 		return fail(err)
 	}
-	defer check.Close()
+	defer func() { _ = check.Close() }()
 	again, err := identity(check, layout.TrustedUID, layout.Group, 0440, false)
 	if err != nil || again.Dev != st.Dev || again.Ino != st.Ino || volumeguard.SameMount(f, check) != nil {
 		return fail(errors.New("writer lock identity changed"))

@@ -40,7 +40,7 @@ func stageReviewed(ctx context.Context, parent, stagedDir *os.File, archivePath 
 	if e != nil {
 		return Plan{}, e
 	}
-	defer src.Close()
+	defer func() { _ = src.Close() }()
 	original, e := fileIdentity(src, productionLimits)
 	if e != nil {
 		return Plan{}, e
@@ -69,7 +69,7 @@ func stageReviewed(ctx context.Context, parent, stagedDir *os.File, archivePath 
 		return Plan{}, errors.New("exclusive pending creation refused")
 	}
 	dst := os.NewFile(uintptr(fd), "private-pending")
-	defer dst.Close()
+	defer func() { _ = dst.Close() }()
 	if e = stagedDir.Sync(); e != nil {
 		return Plan{}, errors.New("pending directory durability uncertain; inspect")
 	}
@@ -142,7 +142,7 @@ func checkStagingDir(parent, child *os.File) error {
 	if e != nil {
 		return errors.New("staging child path refused")
 	}
-	defer observed.Close()
+	defer func() { _ = observed.Close() }()
 	a, e := volumeguard.Identity(child)
 	if e != nil {
 		return e
@@ -161,7 +161,7 @@ func stageNames(dir *os.File) ([]string, error) {
 		return nil, e
 	}
 	f := os.NewFile(uintptr(fd), "staging-inventory")
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	names, e := f.Readdirnames(2)
 	if e != nil && e != io.EOF {
 		return nil, e
@@ -177,7 +177,7 @@ func samePath(path string, expected syscall.Stat_t) bool {
 	if e != nil {
 		return false
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	return sameFile(f, expected)
 }
 func sameAt(dir *os.File, name string, expected syscall.Stat_t) bool {
@@ -189,7 +189,7 @@ func sameAt(dir *os.File, name string, expected syscall.Stat_t) bool {
 		return false
 	}
 	f := os.NewFile(uintptr(fd), "private-staging-entry")
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	return sameFile(f, expected)
 }
 func noReplace(fd int, old, new string) error {

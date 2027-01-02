@@ -87,7 +87,7 @@ func TestUserClientTimeoutContextBounds(t *testing.T) {
 			}
 			defer cancel()
 			d, _ := ctx.Deadline()
-			if d.Sub(time.Now()) > tc.wall || limited && d.After(tc.cutoff.Add(2*time.Millisecond)) {
+			if time.Until(d) > tc.wall || limited && d.After(tc.cutoff.Add(2*time.Millisecond)) {
 				t.Fatal("deadline exceeds policy")
 			}
 		})
@@ -101,7 +101,7 @@ func TestUserClientTimeoutProcessAndNoRetry(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			defer lock.Close()
+			defer func() { _ = lock.Close() }()
 			l := &location{lock: lock}
 			marker := filepath.Join(dir, "calls")
 			script := "printf '%s\\n' \"$$\" >> " + marker + "; "
@@ -120,9 +120,10 @@ func TestUserClientTimeoutProcessAndNoRetry(t *testing.T) {
 				defer timer.Stop()
 			}
 			cutoff := time.Time{}
-			if mode == "learner-cutoff" {
+			switch mode {
+			case "learner-cutoff":
 				cutoff = time.Now().Add(100 * time.Millisecond)
-			} else if mode == "already-expired" {
+			case "already-expired":
 				cutoff = time.Now().Add(-time.Second)
 			}
 			wall := time.Second
@@ -134,16 +135,17 @@ func TestUserClientTimeoutProcessAndNoRetry(t *testing.T) {
 			if time.Since(start) > 3*time.Second {
 				t.Fatal("unbounded client")
 			}
-			if mode == "success" {
+			switch mode {
+			case "success":
 				if e != nil {
 					t.Fatal(e)
 				}
-			} else if mode == "ordinary-failure" {
+			case "ordinary-failure":
 				var ex *exec.ExitError
 				if !errors.As(e, &ex) || ex.ExitCode() != 7 {
 					t.Fatal(e)
 				}
-			} else {
+			default:
 				expected := context.DeadlineExceeded
 				if mode == "cancel" {
 					expected = context.Canceled

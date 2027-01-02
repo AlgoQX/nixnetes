@@ -250,7 +250,7 @@ func stageLearnerCredential(ctx context.Context, d *os.File, raw []byte, port in
 	}
 	// Initial-only publication: never replace any existing config.
 	if f, e := privateOpenAt(d, learnerCredentialName); e == nil {
-		f.Close()
+		_ = f.Close()
 		return nil, errors.New("learner credential already published")
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return nil, e
@@ -285,7 +285,7 @@ func stageLearnerCredential(ctx context.Context, d *os.File, raw []byte, port in
 		e = ce
 	}
 	if e != nil {
-		syscall.Unlinkat(int(d.Fd()), name)
+		_ = syscall.Unlinkat(int(d.Fd()), name)
 		return nil, e
 	}
 	s := &learnerStaged{dir: d, name: name, dev: uint64(st.Dev), ino: st.Ino, generation: g, expiry: expiry, rename: renameLearnerNoReplace}
@@ -302,7 +302,7 @@ func (s *learnerStaged) same(name string) error {
 	if e != nil {
 		return e
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	var st syscall.Stat_t
 	if e = syscall.Fstat(int(f.Fd()), &st); e != nil {
 		return e
@@ -405,17 +405,13 @@ func (l *location) learnerLocalCutoff(s *State) (time.Time, error) {
 	if e != nil {
 		return time.Time{}, e
 	}
-	defer cluster.Close()
-	defer data.Close()
+	defer func() { _ = cluster.Close() }()
+	defer func() { _ = data.Close() }()
 	raw, e := readPublishedLearner(cluster, s.APIPort, generationOf(l.root, l.name, s), time.Now())
 	if e != nil {
 		return time.Time{}, e
 	}
 	return learnerLocalCutoffFromValidated(raw)
-}
-func (l *location) checkLearnerCredential(s *State) error {
-	_, e := l.learnerLocalCutoff(s)
-	return e
 }
 func (l *location) learnerClientArgs(args ...string) []string {
 	return append([]string{"--kubeconfig", l.path(learnerCredentialName), "--cache-dir", l.path("data/learner-client-home/cache"), "--request-timeout=5s"}, args...)
