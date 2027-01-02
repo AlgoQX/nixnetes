@@ -19,6 +19,9 @@ STATE=${STATE:?set STATE to the nixnetes state root}          # dir containing *
 # Refuse to run when STATE holds more than one cluster unless CLUSTER=<name>
 # (matching state.json .name) disambiguates. The kubeconfig is PAIRED with its
 # own state dir (dirname of the chosen state.json), never globbed independently.
+# One jq resolver: EVERY state read (selector, .client, ports, caps) goes
+# through jqx so a host without system jq still runs the whole suite.
+if command -v jq >/dev/null 2>&1; then jqx(){ jq "$@"; }; else jqx(){ nix shell nixpkgs#jq -c jq "$@"; }; fi
 NJ=$(ls "$STATE"/*/state.json 2>/dev/null | wc -l)
 if [ "$NJ" -gt 1 ] && [ -z "${CLUSTER:-}" ]; then
   echo "adversarial: $STATE holds $NJ clusters; set CLUSTER=<name>" >&2; exit 1
@@ -27,11 +30,11 @@ STATEJSON=""; KCFG=""
 for j in "$STATE"/*/state.json; do
   [ -e "$j" ] || continue
   if [ -n "${CLUSTER:-}" ]; then
-    [ "$(jq -r '.name // empty' "$j" 2>/dev/null)" = "${CLUSTER:-}" ] && { STATEJSON=$j; break; }
+    [ "$(jqx -r '.name // empty' "$j" 2>/dev/null)" = "${CLUSTER:-}" ] && { STATEJSON=$j; break; }
   else STATEJSON=$j; break; fi
 done
 [ -n "$STATEJSON" ] && [ -e "$(dirname "$STATEJSON")/kubeconfig.json" ] && KCFG="$(dirname "$STATEJSON")/kubeconfig.json"
-KCLIENT=$(jq -r '.client // empty' "$STATEJSON" 2>/dev/null)   # no jq? fall back to `nix shell nixpkgs#jq -c jq`
+KCLIENT=$(jqx -r '.client // empty' "$STATEJSON" 2>/dev/null)
 [ -n "$KCLIENT" ] || exit 1   # refuse: NO generic kubectl fallback
 K()  { timeout 300 "$KCLIENT" --kubeconfig "$KCFG" "$@" 2>/dev/null; }
 KE() { timeout 300 "$KCLIENT" --kubeconfig "$KCFG" "$@" 2>&1; }  # same, stderr kept
@@ -117,7 +120,7 @@ every probe must match the kind-not-found pattern. If the API
 accepts the policy, delete it and FAIL. Save output to `$EVID/a3-netpol.txt`.
 
 ### A4 — PID cap enforcement (positive bounded rejection)
-Read the configured cap: `jq -r '.pid_limits.pod_max_pids // .pod_max_pids // empty'`
+Read the configured cap: `jqx -r '.pid_limits.pod_max_pids // .pod_max_pids // empty'`
 from state.json. If the cap is absent or invalid, FAIL — never assume a
 default (the runtime treats an unrecorded cap as unverified; fail closed).
 Create pod `adv-pid` (labeled `nixnetes-adv-probe=true`) running a startup
@@ -143,7 +146,7 @@ times (~3s apart); if a concurrent process still holds the lock, FAIL —
 fails-closed behavior is unverified and a silent SKIP would hide that. While
 holding the lock, run ANY quick nixnetes CLI call that requires the lock, e.g.
 `timeout 20 "$NIXNETES" kubectl --state-dir "$STATE" -- get nodes` where
-NIXNETES=${NIXNETES:-$(jq -r '.client_dir // empty' ...)} — if the nixnetes
+NIXNETES=${NIXNETES:-$(jqx -r '.client_dir // empty' ...)} — if the nixnetes
 binary path is unknown, try `$HOME/nixnetes-lab/nixnetes/result/bin/nixnetes`
 then `command -v nixnetes`; SKIP with note ONLY when the binary or flock is
 unavailable. Expected: the CLI exits non-zero (and not 124) with an error

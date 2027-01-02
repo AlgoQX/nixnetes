@@ -16,6 +16,8 @@ esac
 mkdir -p "$EVID"; RUNLOG="$EVID/run.log"
 (umask 077; : >>"$RUNLOG")
 log() { printf '[%(%H:%M:%S)T] %s\n' -1 "$*" | tee -a "$RUNLOG"; }
+# One jq resolver: every state read must work on hosts without system jq.
+if command -v jq >/dev/null 2>&1; then jqx(){ jq "$@"; }; else jqx(){ nix shell nixpkgs#jq -c jq "$@"; }; fi
 
 NJ=$(ls "$STATE"/*/state.json 2>/dev/null | wc -l)
 if [ "$NJ" -gt 1 ] && [ -z "${CLUSTER:-}" ]; then
@@ -25,13 +27,13 @@ STATEJSON=""
 for j in "$STATE"/*/state.json; do
   [ -e "$j" ] || continue
   if [ -n "${CLUSTER:-}" ]; then
-    [ "$(jq -r '.name // empty' "$j" 2>/dev/null)" = "${CLUSTER:-}" ] && { STATEJSON=$j; break; }
+    [ "$(jqx -r '.name // empty' "$j" 2>/dev/null)" = "${CLUSTER:-}" ] && { STATEJSON=$j; break; }
   else STATEJSON=$j; break; fi
 done
 [ -n "$STATEJSON" ] || { echo "backup-drill: no state.json under $STATE" >&2; exit 1; }
 CLDIR=$(dirname "$STATEJSON")
 KCFG="$CLDIR/kubeconfig.json"
-KCLIENT=$(jq -r '.client // empty' "$STATEJSON" 2>/dev/null)
+KCLIENT=$(jqx -r '.client // empty' "$STATEJSON" 2>/dev/null)
 [ -n "$KCLIENT" ] || { echo "backup-drill: state.json has no .client; refusing generic kubectl fallback" >&2; exit 1; }
 K() { timeout 300 "$KCLIENT" --kubeconfig "$KCFG" "$@"; }
 # -d "$DB" so every psql call targets the configured database, not the default.

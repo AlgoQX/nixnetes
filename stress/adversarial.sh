@@ -6,6 +6,8 @@ STATE=${STATE:?set STATE to the nixnetes state root}
 EVID=${EVID:-/tmp/adversarial-evidence}
 mkdir -p "$EVID"; : >"$EVID/run.log"
 log() { printf '[%(%H:%M:%S)T] %s\n' -1 "$*" | tee -a "$EVID/run.log"; }
+# One jq resolver: every state read must work on hosts without system jq.
+if command -v jq >/dev/null 2>&1; then jqx(){ jq "$@"; }; else jqx(){ nix shell nixpkgs#jq -c jq "$@"; }; fi
 
 NJ=$(ls "$STATE"/*/state.json 2>/dev/null | wc -l)
 if [ "$NJ" -gt 1 ] && [ -z "${CLUSTER:-}" ]; then
@@ -15,29 +17,24 @@ STATEJSON=""; KCFG=""
 for j in "$STATE"/*/state.json; do
   [ -e "$j" ] || continue
   if [ -n "${CLUSTER:-}" ]; then
-    [ "$(jq -r '.name // empty' "$j" 2>/dev/null)" = "${CLUSTER:-}" ] && { STATEJSON=$j; break; }
+    [ "$(jqx -r '.name // empty' "$j" 2>/dev/null)" = "${CLUSTER:-}" ] && { STATEJSON=$j; break; }
   else STATEJSON=$j; break; fi
 done
 # kubeconfig is paired with its own state dir, never globbed independently.
 [ -n "$STATEJSON" ] && [ -e "$(dirname "$STATEJSON")/kubeconfig.json" ] && KCFG="$(dirname "$STATEJSON")/kubeconfig.json"
 KCLIENT=""; CNAME=""
 if [ -n "$STATEJSON" ]; then
-  if command -v jq >/dev/null 2>&1; then
-    KCLIENT=$(jq -r '.client // empty' "$STATEJSON" 2>/dev/null)
-    CNAME=$(jq -r '.name // empty' "$STATEJSON" 2>/dev/null)
-  else
-    KCLIENT=$(nix shell nixpkgs#jq -c jq -r '.client // empty' "$STATEJSON" 2>/dev/null)
-    CNAME=$(nix shell nixpkgs#jq -c jq -r '.name // empty' "$STATEJSON" 2>/dev/null)
-  fi
+  KCLIENT=$(jqx -r '.client // empty' "$STATEJSON" 2>/dev/null)
+  CNAME=$(jqx -r '.name // empty' "$STATEJSON" 2>/dev/null)
 fi
 [ -n "$KCLIENT" ] || { echo "adversarial: no .client in state.json; refusing generic kubectl fallback" >&2; exit 1; }
 K() { timeout 300 "$KCLIENT" --kubeconfig "$KCFG" "$@" 2>/dev/null; }
 KE() { timeout 300 "$KCLIENT" --kubeconfig "$KCFG" "$@" 2>&1; }
 
 if [ -z "${APIPORT:-}" ]; then
-  [ -n "$STATEJSON" ] && APIPORT=$(jq -r '.api_port // .port // empty' "$STATEJSON" 2>/dev/null)
+  [ -n "$STATEJSON" ] && APIPORT=$(jqx -r '.api_port // .port // empty' "$STATEJSON" 2>/dev/null)
   if [ -z "${APIPORT:-}" ] && [ -n "$KCFG" ]; then
-    KSRV=$(jq -r '.clusters[0].cluster.server // empty' "$KCFG" 2>/dev/null)
+    KSRV=$(jqx -r '.clusters[0].cluster.server // empty' "$KCFG" 2>/dev/null)
     APIPORT=${KSRV##*:}; APIPORT=${APIPORT%%/*}
   fi
   if [ -z "${APIPORT:-}" ] && [ -n "${KSRV:-}" ]; then
@@ -46,7 +43,7 @@ if [ -z "${APIPORT:-}" ]; then
 fi
 APIPORT=${APIPORT:-}
 DEMOPORT=${DEMOPORT:-}
-[ -z "$DEMOPORT" ] && [ -n "$STATEJSON" ] && DEMOPORT=$(jq -r '.demo_port // empty' "$STATEJSON" 2>/dev/null)
+[ -z "$DEMOPORT" ] && [ -n "$STATEJSON" ] && DEMOPORT=$(jqx -r '.demo_port // empty' "$STATEJSON" 2>/dev/null)
 NODEIP=${NODEIP:-$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)}
 WL_PORTS=${WL_PORTS:-}; TEARDOWN=${TEARDOWN:-0}
 MYUID=$(id -u); HOST=$(hostname)
@@ -309,7 +306,7 @@ log "A3: $A3"
 
 # A4: PID cap enforcement (positive bounded rejection)
 A4_FILE="$EVID/a4-pid.txt"; : >"$A4_FILE"
-PID_CAP=""; [ -n "$STATEJSON" ] && PID_CAP=$(jq -r '.pid_limits.pod_max_pids // .pod_max_pids // empty' "$STATEJSON" 2>/dev/null)
+PID_CAP=""; [ -n "$STATEJSON" ] && PID_CAP=$(jqx -r '.pid_limits.pod_max_pids // .pod_max_pids // empty' "$STATEJSON" 2>/dev/null)
 if ! [ "$PID_CAP" -ge 1 ] 2>/dev/null; then
   echo "pod_max_pids absent or invalid in state.json; cannot compute bomb size against a known cap" >>"$A4_FILE"
   A4="FAIL(pod_max_pids absent in state.json)"
@@ -393,7 +390,7 @@ else
     # Close fd 9 for the child so it cannot bypass flock via the inherited OFD.
     A5_OUT=$(timeout 20 "$NIXNETES" kubectl "${NIX_ARGS[@]}" -- get nodes 2>&1 9>&-); A5_RC=$?
     ELAPSED=$((SECONDS - T0)); exec 9>&-
-    STATE_OK=1; [ -n "$STATEJSON" ] && { jq empty "$STATEJSON" 2>/dev/null || STATE_OK=0; }
+    STATE_OK=1; [ -n "$STATEJSON" ] && { jqx empty "$STATEJSON" 2>/dev/null || STATE_OK=0; }
     printf 'rc=%d elapsed=%ds state_json_ok=%d\n%s\n' "$A5_RC" "$ELAPSED" "$STATE_OK" "$A5_OUT" >"$A5_FILE"
     if [ "$A5_RC" -ne 0 ] && [ "$A5_RC" -ne 124 ] && [ "$STATE_OK" -eq 1 ] && printf '%s\n' "$A5_OUT" | grep -qiE 'busy|active'; then
       A5="PASS(rc=$A5_RC ${ELAPSED}s)"
@@ -424,7 +421,7 @@ if [ -n "$KCFG" ] && [ -r "$KCFG" ]; then
   EXEC_HIT=$(grep -ciE '"exec"[[:space:]]*:|^[[:space:]]*exec:|exec-plugin' "$KCFG" || true)
   echo "exec_plugin_matches=$EXEC_HIT" >>"$A6_FILE"
   [ "${EXEC_HIT:-0}" -eq 0 ] || A6_ERRS+=("exec plugin present")
-  SRVS=$(jq -r '.clusters[]?.cluster.server // empty' "$KCFG" 2>/dev/null)
+  SRVS=$(jqx -r '.clusters[]?.cluster.server // empty' "$KCFG" 2>/dev/null)
   echo "servers=$(printf '%s' "$SRVS" | tr '\n' ' ')" >>"$A6_FILE"
   if [ -z "$SRVS" ]; then
     A6_ERRS+=("no cluster server URL")
@@ -434,11 +431,11 @@ if [ -n "$KCFG" ] && [ -r "$KCFG" ]; then
       printf '%s\n' "$u" | grep -qE '^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/.*)?$' || A6_ERRS+=("non-loopback $u")
     done <<<"$SRVS"
   fi
-  NUSERS=$(jq -r '[.users[]?] | length' "$KCFG" 2>/dev/null)
+  NUSERS=$(jqx -r '[.users[]?] | length' "$KCFG" 2>/dev/null)
   # Cert-only auth: a user qualifies only with inline client-certificate-data AND
   # client-key-data, and carries no other auth field (token, auth-provider, or a
   # file-path client-key). A bare certificate without its key is not cert-only auth.
-  NCERTS=$(jq -r '[.users[]?.user | select(
+  NCERTS=$(jqx -r '[.users[]?.user | select(
       ((.["client-certificate-data"] // "") | length > 0) and
       ((.["client-key-data"] // "") | length > 0) and
       ((.token // "") == "") and

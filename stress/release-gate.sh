@@ -28,6 +28,8 @@ res() { # res <phase> <PASS|FAIL|SKIP> <detail>
   return 0
 }
 
+# One jq resolver: every state read must work on hosts without system jq.
+if command -v jq >/dev/null 2>&1; then jqx(){ jq "$@"; }; else jqx(){ nix shell nixpkgs#jq -c jq "$@"; }; fi
 NJ=$(ls "$STATE"/*/state.json 2>/dev/null | wc -l)
 if [ "$NJ" -gt 1 ] && [ -z "${CLUSTER:-}" ]; then
   log "gate: $STATE holds $NJ clusters; set CLUSTER=<name>"; echo "GATE-BLOCKED $HOST (ambiguous cluster)"; exit 1
@@ -36,12 +38,12 @@ STATEJSON=""
 for j in "$STATE"/*/state.json; do
   [ -e "$j" ] || continue
   if [ -n "${CLUSTER:-}" ]; then
-    [ "$(jq -r '.name // empty' "$j" 2>/dev/null)" = "${CLUSTER:-}" ] && { STATEJSON=$j; break; }
+    [ "$(jqx -r '.name // empty' "$j" 2>/dev/null)" = "${CLUSTER:-}" ] && { STATEJSON=$j; break; }
   else STATEJSON=$j; break; fi
 done
 # kubeconfig paired with its own state dir; never globbed independently.
 KCFG=""; [ -n "$STATEJSON" ] && [ -e "$(dirname "$STATEJSON")/kubeconfig.json" ] && KCFG="$(dirname "$STATEJSON")/kubeconfig.json"
-KCLIENT=$([ -n "$STATEJSON" ] && jq -r '.client // empty' "$STATEJSON" 2>/dev/null)
+KCLIENT=$([ -n "$STATEJSON" ] && jqx -r '.client // empty' "$STATEJSON" 2>/dev/null)
 [ -n "$KCLIENT" ] && [ -n "$KCFG" ] || { log "gate: no .client/kubeconfig under $STATE"; echo "GATE-BLOCKED $HOST (no cluster credentials)"; exit 1; }
 
 # G0 preflight: cluster reachable, scripts present
