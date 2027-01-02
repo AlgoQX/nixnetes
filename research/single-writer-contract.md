@@ -115,9 +115,10 @@ use the local current user for owner/group/workload fixture (no host
 chown or namespace entry); actual UID999 permission boundary,
 application FD retention and K8s mount semantics remain unverified.
 The source is deliberately not a PostgreSQL binary or image build.
-This prototype has been superseded in the production path by the volumeguard
-writer-lock guard (internal/volumeguard/guard_linux.go) and cmd/nixnetes-pg-lock.
-It remains as design evidence.
+The experimental persistent implementation now uses the volumeguard
+writer-lock guard (internal/volumeguard/guard_linux.go) and
+cmd/nixnetes-pg-lock. It remains design evidence; production release remains
+NO-GO.
 
 ## Native gates before even a scoped stable release
 

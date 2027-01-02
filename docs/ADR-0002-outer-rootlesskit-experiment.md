@@ -1,6 +1,6 @@
 # ADR 0002 (experiment): stock K3s inside outer RootlessKit
 
-Implementation merged locally; startup of the outer-skeleton backend is gated in internal/cluster/run.go (Run returns an error for NIXNETES_BACKEND=outer-skeleton until reviewed). Exact pinned boot verification and independent review remain pending. The direct-rootless K3s candidate needs a source
+Implementation merged locally; startup of the outer-skeleton backend is gated in internal/cluster/run.go (`up` with NIXNETES_BACKEND=outer-skeleton returns an error until reviewed). Exact pinned boot verification and independent review remain pending. The direct-rootless K3s candidate needs a source
 patch to force parent loopback binding, adds a cold compile cost, and the
 upstream rootless entrypoint currently requires host IPv4 forwarding. An
 outer RootlessKit namespace with explicit port mapping can theoretically avoid

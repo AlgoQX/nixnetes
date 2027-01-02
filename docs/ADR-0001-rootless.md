@@ -1,6 +1,6 @@
 # ADR 0001: Container-first rootless Kubernetes
 
-Status: partially evidenced — README publishes v0.1.0 boot/teardown evidence, HTTP greeting, RSS and timing benchmarks; independent isolation verification remains pending.
+Status: partially evidenced — README publishes v0.1.0 cold-boot/teardown evidence, HTTP greeting, memory and timing benchmarks; BENCHMARKS.md records an earlier lab state without a complete boot; independent isolation verification remains pending.
 
 Issue #24 asks for reproducible bootstrap, version selection, few commands,
 localhost Hello World and no disruption to existing clusters.

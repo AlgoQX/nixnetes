@@ -182,9 +182,7 @@ func Prepare(data string, dev, ino uint64) error {
 		}
 	} else {
 		if e = verifyWriterLock(v); e != nil {
-			// Recover a crash between ownership setup and lock creation;
-			// initWriterLock never replaces an existing lock file (O_EXCL).
-			if e = initWriterLock(v); e != nil {
+			if e = recoverWriterLock(e, b.lockSeen, v); e != nil {
 				return e
 			}
 		}
@@ -192,9 +190,22 @@ func Prepare(data string, dev, ino uint64) error {
 	return nil
 }
 
+// recoverWriterLock returns verifyErr when the volume scan saw a
+// writer.lock anywhere: a lock outside the canonical path proves rename,
+// replacement or a live writer, which the single-writer contract forbids
+// initializing over. Re-initialization applies only to a crash that left
+// no lock file at all.
+func recoverWriterLock(verifyErr error, lockSeen bool, v *os.File) error {
+	if lockSeen {
+		return verifyErr
+	}
+	return initWriterLock(v)
+}
+
 func initWriterLock(v *os.File) error {
-	// EEXIST is safe: the OpenChild identity checks below fail closed on
-	// a wrong-identity directory.
+	// EEXIST is safe: callers reach init only after a scan that saw no
+	// writer.lock anywhere, and the OpenChild identity checks below fail
+	// closed on a wrong-identity directory.
 	if e := syscall.Mkdirat(int(v.Fd()), "writer-lock", 0550); e != nil && !errors.Is(e, syscall.EEXIST) {
 		return fmt.Errorf("create writer-lock dir: %w", e)
 	}
@@ -261,6 +272,7 @@ func verifyWriterLock(v *os.File) error {
 type scanBudget struct {
 	mount, dev uint64
 	entries    int
+	lockSeen   bool
 }
 
 func verifyFreeSpace(blockSize int64, available uint64) error {
@@ -289,6 +301,9 @@ func (b *scanBudget) walk(dir *os.File, depth int) error {
 		for _, name := range names {
 			if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') {
 				return errors.New("invalid volume entry")
+			}
+			if name == "writer.lock" {
+				b.lockSeen = true
 			}
 			b.entries++
 			if b.entries > maxEntries {

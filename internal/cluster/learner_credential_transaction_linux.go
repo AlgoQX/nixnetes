@@ -285,7 +285,9 @@ func stageLearnerCredential(ctx context.Context, d *os.File, raw []byte, port in
 		e = ce
 	}
 	if e != nil {
-		_ = syscall.Unlinkat(int(d.Fd()), name)
+		if cle := syscall.Unlinkat(int(d.Fd()), name); cle != nil {
+			return nil, fmt.Errorf("%w; stage file cleanup failed: %v", e, cle)
+		}
 		return nil, e
 	}
 	s := &learnerStaged{dir: d, name: name, dev: uint64(st.Dev), ino: st.Ino, generation: g, expiry: expiry, rename: renameLearnerNoReplace}

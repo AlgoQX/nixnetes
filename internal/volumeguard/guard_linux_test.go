@@ -3,6 +3,7 @@
 package volumeguard
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -182,5 +183,14 @@ func TestPersistentStartupHeadroom(t *testing.T) {
 				t.Fatalf("unexpected headroom decision: %v", err)
 			}
 		})
+	}
+}
+
+func TestRecoverWriterLockRefusesSeenLock(t *testing.T) {
+	sentinel := errors.New("writer.lock missing")
+	// A nil volume proves re-initialization is never attempted when the
+	// scan saw a lock anywhere; any init call would panic on it.
+	if e := recoverWriterLock(sentinel, true, nil); e != sentinel {
+		t.Fatal("seen lock must refuse re-initialization", e)
 	}
 }
