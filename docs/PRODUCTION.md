@@ -82,9 +82,9 @@ After `up`, confirm the API and demo are loopback-only:
 nix run .#v1-36 -- up
 nix run .#v1-36 -- status
 ss -ltnH 'sport = :16443 or sport = :18080'
-# Every line's Local Address:Port must be 127.0.0.1:<port>. A 0.0.0.0,
-# [::], or * bind is a FAIL even though it contains the port number —
-# grepping for the port alone would pass a wildcard listener.
+# Readiness requires exactly two lines: 127.0.0.1:16443 and 127.0.0.1:18080.
+# Any 0.0.0.0, [::], or * bind is a FAIL even though it contains the port
+# number — grepping for the port alone would pass a wildcard listener.
 ```
 
 ## Troubleshooting: message → cause → fix
