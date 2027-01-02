@@ -2,8 +2,8 @@
 
 package cluster
 
-// Research-only atomic credential transaction. The stock runtime has no
-// caller. Actual launch/rollback must retain its existing root-wide lock.
+// Learner credential publication transaction used by the stock learner up
+// path. Launch/rollback must retain its existing root-wide lock.
 import (
 	"bytes"
 	"context"

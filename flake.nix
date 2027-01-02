@@ -9,7 +9,7 @@
       src = lib.cleanSource self;
       build = name: sub: pkgs.buildGoModule {
         pname = name;
-        version = "0.1.0";
+        version = "0.1.0"; # keep in sync with the release tag; see RELEASING.md
         inherit src;
         vendorHash = "sha256-i9/7BGDMvMIbVBaYM4cMUtLzK7m7ZEdsYuvOKlLzSAo=";
         subPackages = [ sub ];

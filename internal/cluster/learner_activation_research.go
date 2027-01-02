@@ -1,8 +1,8 @@
 package cluster
 
-// Research activation transport. Not invoked by the stock CLI. The future
-// caller must hold the exact generation's lifecycle lock and use its existing
-// ownership/rollback gate; this function never stops or adopts a unit.
+// Activation transport used by the stock learner up path. The caller holds
+// the exact generation's lifecycle lock and its ownership/rollback gate;
+// this function never stops or adopts a unit.
 import (
 	"bytes"
 	"context"
