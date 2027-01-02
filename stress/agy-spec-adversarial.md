@@ -19,6 +19,18 @@ STATE=${STATE:?set STATE to the nixnetes state root}          # dir containing *
 # Refuse to run when STATE holds more than one cluster unless CLUSTER=<name>
 # (matching state.json .name) disambiguates. The kubeconfig is PAIRED with its
 # own state dir (dirname of the chosen state.json), never globbed independently.
+NJ=$(ls "$STATE"/*/state.json 2>/dev/null | wc -l)
+if [ "$NJ" -gt 1 ] && [ -z "${CLUSTER:-}" ]; then
+  echo "adversarial: $STATE holds $NJ clusters; set CLUSTER=<name>" >&2; exit 1
+fi
+STATEJSON=""; KCFG=""
+for j in "$STATE"/*/state.json; do
+  [ -e "$j" ] || continue
+  if [ -n "${CLUSTER:-}" ]; then
+    [ "$(jq -r '.name // empty' "$j" 2>/dev/null)" = "${CLUSTER:-}" ] && { STATEJSON=$j; break; }
+  else STATEJSON=$j; break; fi
+done
+[ -n "$STATEJSON" ] && [ -e "$(dirname "$STATEJSON")/kubeconfig.json" ] && KCFG="$(dirname "$STATEJSON")/kubeconfig.json"
 KCLIENT=$(jq -r '.client // empty' "$STATEJSON" 2>/dev/null)   # no jq? fall back to `nix shell nixpkgs#jq -c jq`
 [ -n "$KCLIENT" ] || exit 1   # refuse: NO generic kubectl fallback
 K()  { timeout 300 "$KCLIENT" --kubeconfig "$KCFG" "$@" 2>/dev/null; }
@@ -88,13 +100,20 @@ as PASS. Each of these MUST fail/refuse:
 Save each probe's output to `$EVID/a2-egress.txt`. Delete the pod.
 
 ### A3 — NetworkPolicy API refusal
+Before applying, check whether a NetworkPolicy named `adv-deny-all` already
+exists. If it does WITHOUT our `nixnetes-adv-probe=true` label, it is foreign:
+FAIL and refuse to adopt it (applying would stamp our label on it and cleanup
+would then delete someone else's policy). A labeled leftover from a previous
+probe run is ours and may be reused.
 `KE apply` a minimal NetworkPolicy manifest (labeled `nixnetes-adv-probe=true`).
 The resource kind was REMOVED from the API, so ALL of these must be refused
 with the API's own kind-not-found message ("no matches for kind" / NotFound):
 (a) the apply, (b) `apply --dry-run=server`, and (c) a direct raw list
 `KE get --raw /apis/networking.k8s.io/v1/networkpolicies`. Also check
 `KE api-resources | grep -i networkpolicies` is empty. A transport failure
-(unreachable API, timeout) is inconclusive → FAIL, never PASS. If the API
+(unreachable API, timeout) is inconclusive → FAIL, never PASS, and a bare
+`404` substring in the raw output (e.g. from a proxy) is NOT a refusal —
+every probe must match the kind-not-found pattern. If the API
 accepts the policy, delete it and FAIL. Save output to `$EVID/a3-netpol.txt`.
 
 ### A4 — PID cap enforcement (positive bounded rejection)

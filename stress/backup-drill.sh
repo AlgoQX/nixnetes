@@ -61,9 +61,14 @@ fi
 CREATED_TABLE=0
 HAS=$(PG -tAc "SELECT to_regclass('public.crash_t') IS NOT NULL" 2>/dev/null)
 if [ "$HAS" != "t" ]; then
-  CREATED_TABLE=1
-  PG -v ON_ERROR_STOP=1 -c "CREATE TABLE crash_t (id int primary key, payload text NOT NULL)" >/dev/null 2>&1 || fail "cannot create crash_t"
-  PG -v ON_ERROR_STOP=1 -c "INSERT INTO crash_t SELECT g, md5(g::text) FROM generate_series(1,5000) g" >/dev/null 2>&1 || fail "crash_t insert failed"
+  # Set the flag only once CREATE actually succeeded: a concurrent drill can
+  # own the table, and cleanup must never drop one this run did not create.
+  if PG -v ON_ERROR_STOP=1 -c "CREATE TABLE crash_t (id int primary key, payload text NOT NULL)" >/dev/null 2>&1; then
+    CREATED_TABLE=1
+    PG -v ON_ERROR_STOP=1 -c "INSERT INTO crash_t SELECT g, md5(g::text) FROM generate_series(1,5000) g" >/dev/null 2>&1 || fail "crash_t insert failed"
+  else
+    fail "cannot create crash_t"
+  fi
 fi
 SUM="SELECT md5(string_agg(id::text||':'||payload,'')) FROM (SELECT id, payload FROM crash_t ORDER BY id) s"
 BASE=$(PG -tAc "$SUM" 2>/dev/null)

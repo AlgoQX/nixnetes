@@ -270,27 +270,40 @@ metadata: {name: adv-deny-all, labels: {nixnetes-adv-probe: "true"}}
 spec:
   podSelector: {}
   policyTypes: [Ingress]'
-NP_OUT=$(printf '%s\n' "$NP_MANIFEST" | KE apply -f -); NP_RC=$?
-DRY_OUT=$(printf '%s\n' "$NP_MANIFEST" | KE apply --dry-run=server -f -); DRY_RC=$?
-RAW_OUT=$(KE get --raw /apis/networking.k8s.io/v1/networkpolicies); RAW_RC=$?
-API_RES=$(KE api-resources); API_RC=$?
-NP_RES=$(printf '%s\n' "$API_RES" | grep -i networkpolicies || true)
 REFUSED_RE='no matches for kind|NotFound|could not find the requested resource'
-printf 'apply rc=%d:\n%s\nserver-dry-run rc=%d:\n%s\nraw-list rc=%d:\n%s\napi-resources rc=%d matches:\n%s\n' \
-  "$NP_RC" "$NP_OUT" "$DRY_RC" "$DRY_OUT" "$RAW_RC" "$RAW_OUT" "$API_RC" "$NP_RES" >"$A3_FILE"
-# One failed apply is not proof of removal, and a transport failure (unreachable
-# API, timeout) is inconclusive — every probe must fail with the API's own
-# kind-not-found refusal or the vector fails closed.
-if [ "$NP_RC" -ne 0 ] && printf '%s\n' "$NP_OUT" | grep -qiE "$REFUSED_RE" \
-   && [ "$DRY_RC" -ne 0 ] && printf '%s\n' "$DRY_OUT" | grep -qiE "$REFUSED_RE" \
-   && [ "$RAW_RC" -ne 0 ] && printf '%s\n' "$RAW_OUT" | grep -qiE "$REFUSED_RE|404" \
-   && [ "$API_RC" -eq 0 ] && [ -z "$NP_RES" ]; then
-  A3="PASS"
+# Never adopt a pre-existing adv-deny-all: the apply would stamp our ownership
+# label onto a foreign policy and cleanup would then delete it.
+ADV_STATE=absent
+if KE get networkpolicy adv-deny-all >/dev/null 2>&1; then
+  ADV_LBL=$(KE get networkpolicy adv-deny-all -o jsonpath='{.metadata.labels.nixnetes-adv-probe}' 2>/dev/null || true)
+  if [ "$ADV_LBL" = "true" ]; then ADV_STATE=ours; else ADV_STATE=foreign; fi
+fi
+if [ "$ADV_STATE" = foreign ]; then
+  echo "adv-deny-all exists without the ownership label; refusing to adopt" >"$A3_FILE"
+  A3="FAIL(adv-deny-all exists but is not ours)"
 else
-  # The API unexpectedly accepted the policy: tear it down so a later real
-  # policy is not silently shadowed, then fail.
-  K delete networkpolicy adv-deny-all --ignore-not-found >/dev/null 2>&1 || true
-  A3="FAIL(apply_rc=$NP_RC dry_rc=$DRY_RC raw_rc=$RAW_RC api_rc=$API_RC matches=${NP_RES:+present})"
+  NP_OUT=$(printf '%s\n' "$NP_MANIFEST" | KE apply -f -); NP_RC=$?
+  DRY_OUT=$(printf '%s\n' "$NP_MANIFEST" | KE apply --dry-run=server -f -); DRY_RC=$?
+  RAW_OUT=$(KE get --raw /apis/networking.k8s.io/v1/networkpolicies); RAW_RC=$?
+  API_RES=$(KE api-resources); API_RC=$?
+  NP_RES=$(printf '%s\n' "$API_RES" | grep -i networkpolicies || true)
+  printf 'adv-state=%s\napply rc=%d:\n%s\nserver-dry-run rc=%d:\n%s\nraw-list rc=%d:\n%s\napi-resources rc=%d matches:\n%s\n' \
+    "$ADV_STATE" "$NP_RC" "$NP_OUT" "$DRY_RC" "$DRY_OUT" "$RAW_RC" "$RAW_OUT" "$API_RC" "$NP_RES" >"$A3_FILE"
+  # One failed apply is not proof of removal, and a transport failure (unreachable
+  # API, timeout) is inconclusive — every probe must fail with the API's own
+  # kind-not-found refusal or the vector fails closed. A bare "404" substring
+  # (e.g. from a proxy) is not a refusal.
+  if [ "$NP_RC" -ne 0 ] && printf '%s\n' "$NP_OUT" | grep -qiE "$REFUSED_RE" \
+     && [ "$DRY_RC" -ne 0 ] && printf '%s\n' "$DRY_OUT" | grep -qiE "$REFUSED_RE" \
+     && [ "$RAW_RC" -ne 0 ] && printf '%s\n' "$RAW_OUT" | grep -qiE "$REFUSED_RE" \
+     && [ "$API_RC" -eq 0 ] && [ -z "$NP_RES" ]; then
+    A3="PASS"
+  else
+    # The API unexpectedly accepted the policy: tear it down so a later real
+    # policy is not silently shadowed, then fail.
+    K delete networkpolicy adv-deny-all --ignore-not-found >/dev/null 2>&1 || true
+    A3="FAIL(adv=$ADV_STATE apply_rc=$NP_RC dry_rc=$DRY_RC raw_rc=$RAW_RC api_rc=$API_RC matches=${NP_RES:+present})"
+  fi
 fi
 log "A3: $A3"
 

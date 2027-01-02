@@ -85,6 +85,12 @@ if { [ -n "$LBL" ] && [ "$LBL" != pg19 ]; } || { [ -n "$VN" ] && [ "$VN" != nixn
   log "P1 pod pg19 / pvc pgdata exist but are not roast fixtures; refusing to overwrite"
   echo "P1=FAIL (names occupied)"; exit 1
 fi
+# The pod's container command is immutable: re-applying over a leftover pg19
+# fails and the stale (unfenced) pod can still pass the Ready check. Recreate
+# the fixture pod; the pgdata PVC survives, so data persists.
+if K get pod pg19 >/dev/null 2>&1; then
+  K delete pod pg19 --wait=true >/dev/null 2>&1 || true
+fi
 k apply -f - <<'EOF' >/dev/null 2>&1
 apiVersion: v1
 kind: PersistentVolumeClaim
