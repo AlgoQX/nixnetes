@@ -96,7 +96,9 @@ if [ "$ROAST_RC" -eq 0 ] && echo "$ROAST_OUT" | grep -q "ROAST-DONE" \
    && echo "$ROAST_SUM" | grep -q "P6 SIGKILL recovery: PASS"; then
   res G3-roast PASS
 else
-  RFAIL=$(echo "$ROAST_SUM" | grep -E ': *(FAIL|SKIP)' | sed 's/ *:.*//' | paste -sd, -)
+  # Strip the [HH:MM:SS] log prefix before cutting at the " : " separator;
+  # otherwise sed's first colon match lands inside the timestamp.
+  RFAIL=$(echo "$ROAST_SUM" | grep -E ': *(FAIL|SKIP)' | sed -E 's/^\[[0-9:]+\] +//; s/ *:.*//' | paste -sd, -)
   res G3-roast FAIL "rc=$ROAST_RC (phases not PASS: ${RFAIL:-unknown}) see $EVID/roast-$HOST.log"
 fi
 
