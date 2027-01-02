@@ -55,7 +55,7 @@ TOKEN=$([ -n "$STATEJSON" ] && token "$STATEJSON")
 [ -n "$TOKEN" ] || { echo "roast: empty cluster token in state.json; refusing to run" >&2; exit 1; }
 log "host=$HOST state=$STATE demo=$DEMOPORT client=$KCLIENT kubeconfig=${KCFG:+set} token=${TOKEN:0:8}… pgscale=$PGSCALE clients=$PG_CLIENTS"
 PF=""
-pf_stop() { [ -n "$PF" ] && kill "$PF" 2>/dev/null; PF=""; }
+pf_stop() { for p in $PF; do kill "$p" 2>/dev/null; done; PF=""; }
 cleanup_workload() {
   pf_stop
   k delete deployment scale-http --ignore-not-found >/dev/null 2>&1
@@ -142,7 +142,13 @@ log "P2 HTTP tps=${HTTP_TPS:-?} ${HTTP_FAIL:+($HTTP_FAIL)}"
 if [ -n "$HTTP_TPS" ] && [ "${HTTP_ERRS:-0}" -eq 0 ]; then P2=PASS; else P2=FAIL; fi
 # ---------- Phase 3: horizontal scaling 1->2->4->5 ----------
 log "PHASE 3: scaling deployment 1->2->4->5 (busybox httpd + Service)"
-k apply -f - <<'EOF' >/dev/null 2>&1
+# Fresh target: drop any leftover from a prior run so a failed apply below cannot
+# be masked by a stale scale-http deployment still answering the port-forward.
+k delete deployment scale-http --ignore-not-found >/dev/null 2>&1
+k delete service scale-http --ignore-not-found >/dev/null 2>&1
+k delete configmap httpd-index --ignore-not-found >/dev/null 2>&1
+APPLY_RC=0
+k apply -f - <<'EOF' >/dev/null 2>&1 || APPLY_RC=1
 apiVersion: v1
 kind: ConfigMap
 metadata: {name: httpd-index}
@@ -176,50 +182,72 @@ spec:
 EOF
 PFPORT=${PFPORT:-18099}
 wait_port() { for i in $(seq 1 20); do (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && { exec 3>&-; return 0; }; sleep 1; done; return 1; }
-# Load the scaled Service through a single long-lived port-forward to svc/scale-http.
-# The standalone kubectl client holds no lifecycle lock, so the forward coexists
-# with the scale/rollout/endpoint calls below. The forward targets the Service, so
-# kube-proxy re-resolves endpoints on every new connection as replicas change —
-# bombardier's fresh connections fan out across all N replicas.
-# port-forward resolves its pod immediately and dies if that pod is not yet
-# Running, so wait for the first replica to be Ready before opening the forward.
-if ! k rollout status deployment/scale-http --timeout=120s >/dev/null 2>&1; then
-  log "P3 initial rollout failed (see apply log)"; P3=FAIL
-elif (exec 3<>"/dev/tcp/127.0.0.1/$PFPORT") 2>/dev/null; then
-  exec 3>&- 2>/dev/null || true
-  log "P3 port $PFPORT already in use by another service; set PFPORT"; P3=FAIL
-else
-  "$KCLIENT" --kubeconfig "$KCFG" port-forward svc/scale-http "$PFPORT:8080" >"$EVID/p3-portforward.log" 2>&1 &
-  PF=$!
-  if ! wait_port "$PFPORT"; then
-    log "P3 port-forward to :$PFPORT never came up; see $EVID/p3-portforward.log"
-    pf_stop
-    P3=FAIL
-  else
-    SCALE_CURVE=""; SCALED_OK=0
-    for N in 1 2 4 5; do
-      if ! k scale deployment/scale-http --replicas="$N" >/dev/null 2>&1; then
-        log "P3 N=$N scale command FAILED"; SCALE_CURVE="$SCALE_CURVE N=$N-SCALE-FAIL"; continue
-      fi
-      if k rollout status deployment/scale-http --timeout=150s >/dev/null 2>&1; then
-        SCALED_OK=$((SCALED_OK+1))
-        EP=$(k get endpoints scale-http -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null | wc -w)
-        [ "${EP:-0}" -eq "$N" ] || log "P3 N=$N endpoint count $EP != $N"
-        sleep 2
-        O=$(bb -c 30 -d 10s "http://127.0.0.1:$PFPORT/" 2>&1); echo "$O" >>"$RUNLOG"
-        TPS=$(echo "$O" | grep -iE 'Reqs/sec|Requests/sec' | head -1 | awk '{for(i=1;i<=NF;i++) if ($i ~ /^[0-9]+([.][0-9]+)?$/) {print $i; exit}}')
-        ERS=$(echo "$O" | grep -oiE '[0-9]+ errors?' | head -1 | grep -oE '^[0-9]+' || true)
-        SCALE_CURVE="$SCALE_CURVE N=$N ready_ep=$EP tps=${TPS:-?}"
-        log "P3 N=$N endpoints=$EP tps=${TPS:-?}"
-        [ -n "$TPS" ] && [ "${ERS:-0}" -eq 0 ] || { log "P3 N=$N load FAILED tps=${TPS:-none} errors=${ERS:-?}"; SCALE_CURVE="$SCALE_CURVE LOAD-FAIL"; }
-      else
-        log "P3 N=$N rollout FAILED"; SCALE_CURVE="$SCALE_CURVE N=$N-ROLLOUT-FAIL"
-      fi
-    done
-    log "P3 curve:$SCALE_CURVE"
-    pf_stop
-    P3=$([ "$SCALED_OK" -eq 4 ] && echo PASS || echo "FAIL($SCALED_OK/4)")
+# kubectl port-forward pins ONE pod for the session lifetime (it streams through
+# the API server, bypassing kube-proxy Service routing), so a single forward to
+# svc/scale-http would load exactly one replica at every N. Instead, after each
+# rollout we open one forward per Running pod on its own port and bombard each
+# pod directly, proving all N scaled replicas actually serve traffic.
+PORTS_IN_USE=0
+for i in 0 1 2 3 4; do
+  if (exec 3<>"/dev/tcp/127.0.0.1/$((PFPORT+i))") 2>/dev/null; then
+    exec 3>&- 2>/dev/null || true
+    PORTS_IN_USE=$((PORTS_IN_USE+1))
   fi
+done
+if [ "$APPLY_RC" -ne 0 ]; then
+  log "P3 scale-http apply failed"; P3=FAIL
+elif ! k rollout status deployment/scale-http --timeout=120s >/dev/null 2>&1; then
+  log "P3 initial rollout failed (see apply log)"; P3=FAIL
+elif [ "$PORTS_IN_USE" -ne 0 ]; then
+  log "P3 $PORTS_IN_USE port(s) in $PFPORT..$((PFPORT+4)) already in use; set PFPORT"; P3=FAIL
+else
+  SCALE_CURVE=""; SCALED_OK=0
+  for N in 1 2 4 5; do
+    if ! k scale deployment/scale-http --replicas="$N" >/dev/null 2>&1; then
+      log "P3 N=$N scale command FAILED"; SCALE_CURVE="$SCALE_CURVE N=$N-SCALE-FAIL"; continue
+    fi
+    if ! k rollout status deployment/scale-http --timeout=150s >/dev/null 2>&1; then
+      log "P3 N=$N rollout FAILED"; SCALE_CURVE="$SCALE_CURVE N=$N-ROLLOUT-FAIL"; continue
+    fi
+    EP=$(k get endpoints scale-http -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null | wc -w)
+    # Gate on the endpoint count: a rollout that reports Ready but exposes
+    # fewer than N endpoints means the Service is not really fanning out to N.
+    if [ "${EP:-0}" -ne "$N" ]; then
+      log "P3 N=$N endpoint count $EP != $N after rollout"; SCALE_CURVE="$SCALE_CURVE N=$N-EP-MISMATCH"
+      continue
+    fi
+    PODS=$(k get pods -l app=scale-http --field-selector=status.phase=Running -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)
+    i=0; POD_OK=0; PT=""
+    for p in $PODS; do
+      port=$((PFPORT+i))
+      "$KCLIENT" --kubeconfig "$KCFG" port-forward "pod/$p" "$port:8080" >>"$EVID/p3-portforward.log" 2>&1 &
+      PF="$PF $!"
+      if wait_port "$port"; then
+        O=$(bb -c 20 -d 5s "http://127.0.0.1:$port/" 2>&1); echo "$O" >>"$RUNLOG"
+        TPS=$(echo "$O" | grep -iE 'Reqs/sec|Requests/sec' | head -1 | awk '{for(i=1;i<=NF;i++) if ($i ~ /^[0-9]+([.][0-9]+)?$/) {print $i; exit}}')
+        # Bombardier has no total-error line; bad counts live in the HTTP codes block.
+        BAD=$(echo "$O" | grep -oE '(4xx|5xx|others) - [0-9]+' | grep -oE '[0-9]+$' | paste -sd+ - | bc || true)
+        if [ -n "$TPS" ] && [ "${BAD:-0}" -eq 0 ]; then
+          POD_OK=$((POD_OK+1)); PT="$PT $p=ok"
+        else
+          PT="$PT $p=BAD(tps=${TPS:-none} bad=${BAD:-?})"
+        fi
+      else
+        PT="$PT $p=NOFWD"
+      fi
+      i=$((i+1))
+    done
+    pf_stop
+    if [ "$POD_OK" -eq "$N" ]; then
+      SCALED_OK=$((SCALED_OK+1)); SCALE_CURVE="$SCALE_CURVE N=$N ready_ep=$EP served=$POD_OK/$N"
+      log "P3 N=$N endpoints=$EP pods_served=$POD_OK/$N$PT"
+    else
+      log "P3 N=$N load FAILED pods_served=$POD_OK/$N:$PT"
+      SCALE_CURVE="$SCALE_CURVE N=$N LOAD-FAIL($POD_OK/$N)"
+    fi
+  done
+  log "P3 curve:$SCALE_CURVE"
+  P3=$([ "$SCALED_OK" -eq 4 ] && echo PASS || echo "FAIL($SCALED_OK/4)")
 fi
 # ---------- Phase 4: heavy pgbench on PG19 ----------
 log "PHASE 4: pgbench heavy (scale=$PGSCALE, clients=$PG_CLIENTS)"
