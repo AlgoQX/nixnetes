@@ -1,5 +1,8 @@
 # Acceptance and benchmark protocol
 
+Host readiness, prerequisites, and troubleshooting for benchmark/production
+runs: see [docs/PRODUCTION.md](docs/PRODUCTION.md).
+
 Measure rootless Nixnetes versus rootless kind/Podman and VM prototype on
 same dedicated Linux host, versions, single node, exact hello workload and
 disjoint private state/ports. Include separate engine/runtime overhead.

@@ -1,4 +1,4 @@
-# Fail-closed unsupported NetworkPolicy API (candidate, both pins pending)
+# Fail-closed unsupported NetworkPolicy API (candidate, native acceptance in progress)
 
 The isolated stock and learner launchers intentionally disable the K3s
 network-policy controller. Keeping the NetworkPolicy API available in
