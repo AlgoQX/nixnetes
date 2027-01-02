@@ -212,7 +212,16 @@ func writePrivate(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	if err = os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	// Sync the parent directory so the rename survives power loss.
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 func (l *location) read() (*State, error) {
 	d, err := openPrivateDirectory(l.dir)
@@ -231,7 +240,7 @@ func (l *location) read() (*State, error) {
 	if !isStorePath(s.Client) || !isStorePath(s.Launcher) {
 		return nil, errors.New("unsafe client or launcher outside Nix store; preserve state for inspection and do not run recorded binaries")
 	}
-	if !((s.Schema == schema && !s.Learner && !s.Persistent) || (s.Schema == learnerSchema && s.Learner && !s.Persistent) || (s.Schema == persistentSchema && s.Persistent && !s.Learner)) || s.Name != l.name || s.Backend != "outer-stock-experimental" || s.Runtime == "" || !validToken.MatchString(s.Token) || (s.ServerInvocation != "" && !validToken.MatchString(s.ServerInvocation)) || !validPort(s.APIPort) || !validPort(s.DemoPort) || s.APIPort == s.DemoPort || s.Memory < 1024 || s.Memory > 16384 || s.Cores < 2 || s.Cores > 16 || (s.SwapMiB != nil && (*s.SwapMiB < 0 || *s.SwapMiB > 4096)) {
+	if invalidSchemaFields(&s, l.name) || invalidResourceBounds(&s) {
 		return nil, errors.New("invalid Nixnetes state")
 	}
 	// Legacy state with no explicit PID budget remains readable only so
@@ -257,3 +266,9 @@ func (l *location) save(s *State) error {
 	return writePrivate(l.path("state.json"), append(b, '\n'))
 }
 func validPort(p int) bool { return p >= 1024 && p <= 65535 }
+func invalidSchemaFields(s *State, name string) bool {
+	return !((s.Schema == schema && !s.Learner && !s.Persistent) || (s.Schema == learnerSchema && s.Learner && !s.Persistent) || (s.Schema == persistentSchema && s.Persistent && !s.Learner)) || s.Name != name || s.Backend != "outer-stock-experimental" || s.Runtime == "" || !validToken.MatchString(s.Token) || (s.ServerInvocation != "" && !validToken.MatchString(s.ServerInvocation))
+}
+func invalidResourceBounds(s *State) bool {
+	return !validPort(s.APIPort) || !validPort(s.DemoPort) || s.APIPort == s.DemoPort || s.Memory < 1024 || s.Memory > 16384 || s.Cores < 2 || s.Cores > 16 || (s.SwapMiB != nil && (*s.SwapMiB < 0 || *s.SwapMiB > 4096))
+}

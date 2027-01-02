@@ -127,5 +127,8 @@ func importImageArchive(ctx context.Context, m manager, s *State, archivePath st
 	cmd.Stdout = out
 	cmd.Stderr = errout
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	// Bound inherited I/O pipe drain so a killed child whose descendant
+	// holds the pipes cannot hang Wait past the context deadline.
+	cmd.WaitDelay = time.Second
 	return cmd.Run()
 }

@@ -182,14 +182,20 @@ func Prepare(data string, dev, ino uint64) error {
 		}
 	} else {
 		if e = verifyWriterLock(v); e != nil {
-			return e
+			// Recover a crash between ownership setup and lock creation;
+			// initWriterLock never replaces an existing lock file (O_EXCL).
+			if e = initWriterLock(v); e != nil {
+				return e
+			}
 		}
 	}
 	return nil
 }
 
 func initWriterLock(v *os.File) error {
-	if e := syscall.Mkdirat(int(v.Fd()), "writer-lock", 0550); e != nil {
+	// EEXIST is safe: the OpenChild identity checks below fail closed on
+	// a wrong-identity directory.
+	if e := syscall.Mkdirat(int(v.Fd()), "writer-lock", 0550); e != nil && !errors.Is(e, syscall.EEXIST) {
 		return fmt.Errorf("create writer-lock dir: %w", e)
 	}
 	ld, e := OpenChild(v, "writer-lock")

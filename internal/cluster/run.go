@@ -622,40 +622,7 @@ func Run(args []string, out, errout io.Writer) (result error) {
 		}
 	}
 	if cmd == "status" {
-		if !u.running() {
-			fmt.Fprintf(out, "%s: stopped (%s)\n", s.Name, s.Runtime)
-			return nil
-		}
-		stage, probeErr := inspectRunningStatusWithRetry(ctx, s.APIPort, s.DemoPort, loopbackState,
-			func(ctx context.Context, stage func(statusStage)) (bool, error) {
-				return apiReadyWithStage(ctx, l, s, nil, stage)
-			},
-			demoOK, func(ctx context.Context) error {
-				if err := verifyLivePersistentVolume(l, s, expectedPersistentMapping); err != nil {
-					return err
-				}
-				_, err := m.confirmReadyGeneration(ctx, s)
-				return err
-			}, func(ctx context.Context) error {
-				return statusRetryYield(ctx, l, s, func(ctx context.Context) error { return statusPause(ctx, 250*time.Millisecond) })
-			})
-		// No status assertion from the prior unlocked/superseded snapshot.
-		if l.lock == nil {
-			if probeErr != nil {
-				return fmt.Errorf("%s: readiness unverified after yielding lifecycle lock: %w", s.Name, probeErr)
-			}
-			return fmt.Errorf("%s: readiness unverified after yielding lifecycle lock: %s", s.Name, statusObservationOutcome(ctx, stage))
-		}
-		if probeErr != nil {
-			return fmt.Errorf("%s: readiness probe refused (%s): %w", s.Name, stage, probeErr)
-		}
-		if stage == statusReady && !contextExpired(ctx) {
-			return reportReadyStatus(l, s, out)
-		}
-		if stage == statusReady {
-			stage = statusGeneration
-		}
-		return fmt.Errorf("%s: running; %s; see %s", s.Name, statusObservationOutcome(ctx, stage), l.path("server.log"))
+		return statusOutcome(ctx, m, l, s, u, out)
 	}
 	if !u.running() {
 		return errors.New("cluster stopped")
@@ -708,6 +675,42 @@ func Run(args []string, out, errout io.Writer) (result error) {
 	}
 	clientArgs := l.operationClientArgs(learner, o.clientRequestTimeout, rest...)
 	return runUserClient(ctx, l, s.Client, clientArgs, env, os.Stdin, out, errout, o.clientOperationTimeout, learnerCutoff, !learner && explicitClientTTY(rest))
+}
+func statusOutcome(ctx context.Context, m manager, l *location, s *State, u unitInfo, out io.Writer) error {
+	if !u.running() {
+		fmt.Fprintf(out, "%s: stopped (%s)\n", s.Name, s.Runtime)
+		return nil
+	}
+	stage, probeErr := inspectRunningStatusWithRetry(ctx, s.APIPort, s.DemoPort, loopbackState,
+		func(ctx context.Context, stage func(statusStage)) (bool, error) {
+			return apiReadyWithStage(ctx, l, s, nil, stage)
+		},
+		demoOK, func(ctx context.Context) error {
+			if err := verifyLivePersistentVolume(l, s, expectedPersistentMapping); err != nil {
+				return err
+			}
+			_, err := m.confirmReadyGeneration(ctx, s)
+			return err
+		}, func(ctx context.Context) error {
+			return statusRetryYield(ctx, l, s, func(ctx context.Context) error { return statusPause(ctx, 250*time.Millisecond) })
+		})
+	// No status assertion from the prior unlocked/superseded snapshot.
+	if l.lock == nil {
+		if probeErr != nil {
+			return fmt.Errorf("%s: readiness unverified after yielding lifecycle lock: %w", s.Name, probeErr)
+		}
+		return fmt.Errorf("%s: readiness unverified after yielding lifecycle lock: %s", s.Name, statusObservationOutcome(ctx, stage))
+	}
+	if probeErr != nil {
+		return fmt.Errorf("%s: readiness probe refused (%s): %w", s.Name, stage, probeErr)
+	}
+	if stage == statusReady && !contextExpired(ctx) {
+		return reportReadyStatus(l, s, out)
+	}
+	if stage == statusReady {
+		stage = statusGeneration
+	}
+	return fmt.Errorf("%s: running; %s; see %s", s.Name, statusObservationOutcome(ctx, stage), l.path("server.log"))
 }
 func copyPrivate(dst, src string) error {
 	input, e := os.Open(src)
@@ -1344,6 +1347,9 @@ func runClient(ctx context.Context, l *location, s *State, args ...string) error
 	c.Env = env
 	c.Stdout = io.Discard
 	c.Stderr = io.Discard
+	// Bound inherited I/O pipe drain so a killed child whose descendant
+	// holds the pipes cannot hang Wait past the context deadline.
+	c.WaitDelay = time.Second
 	if e = c.Start(); e != nil {
 		if contextExpired(ctx) {
 			return context.DeadlineExceeded
