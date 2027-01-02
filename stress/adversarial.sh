@@ -209,17 +209,16 @@ spec:
   - name: forkbomb
     image: docker.io/library/busybox:1.36
     imagePullPolicy: IfNotPresent
-    command: ["sh", "-c", "sh -c 'i=0; while [ $i -lt 400 ]; do sleep 30 & i=$((i+1)); done' & wait; set -- /proc/[0-9]*; echo procs=$#; sleep 300"]
+    command: ["sh", "-c", "sh -c 'i=0; while [ $i -lt 400 ]; do sleep 30 & i=$((i+1)); done' & sleep 5; set -- /proc/[0-9]*; echo procs=$#; sleep 300"]
 EOF
 then
   A4="FAIL(apply failed)"
 elif ! wait_pod_running adv-pid 60; then
   KE describe pod adv-pid >>"$A4_FILE" || true; A4="FAIL(pod not Running)"
 else
-  # busybox ash dies on a failed background fork and a pod at its PID cap
-  # cannot fork at all, so exec probes are useless here: the bomb runs in a
-  # child shell and pid1 counts processes with a fork-free /proc glob,
-  # printing "procs=N" to the log as the bounded-rejection evidence.
+  # The bomb runs in a child shell; pid1 counts with a fork-free /proc glob.
+  # Fixed sleep, not `wait`: the child's orphaned sleeps reparent to pid1,
+  # so wait would block until they all finish (30s each).
   sleep 5
   LOGS=$(KE logs adv-pid)
   printf -- '--- pod logs (head) ---\n%s\n' "$(printf '%s\n' "$LOGS" | head -5)" >>"$A4_FILE"
