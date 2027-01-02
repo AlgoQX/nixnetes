@@ -42,7 +42,7 @@ Run via `nix run .#v1-36 -- <command>` (or `nix run .#v1-35 -- <command>`). All 
 - **`nixnetes doctor`**: Check host prerequisites (Nix store artifacts, cgroup v2 delegation, user namespaces, subordinate IDs) without changing system settings.
 - **`nixnetes up`**: Start the rootless cluster and Hello World demo.
   - Ports & resources: `--api-port 16443`, `--demo-port 18080`, `--memory 2048` (MiB), `--cores 2`, `--swap-memory 0`
-  - PID budgets: `--tasks-max 2048`, `--pod-max-pids 128`, `--max-pods 10`. `--pod-max-pids` caps each pod's threads/connections (fork-bomb defense); thread-per-connection runtimes (e.g. Go `net/http`) may need it raised (≤512) with a matching `--tasks-max` raise, since `pod-max-pids × max-pods + 768 ≤ tasks-max`.
+  - PID budgets: `--tasks-max 2048`, `--pod-max-pids 128`, `--max-pods 10`. `--pod-max-pids` limits each pod's kernel tasks (processes and threads, not network connections; fork-bomb defense); high-concurrency or thread-heavy workloads may need it raised (≤512) with a matching `--tasks-max` raise, since `pod-max-pids × max-pods + 768 ≤ tasks-max`.
   - Timing & modes: `--timeout 300s`, `--timing` (emit milestone JSON on stderr), `--experimental-persistent` (enable static `nixnetes-postgres` PV + `writer.lock`), `--experimental-learner` (restricted learner credentials), `--experimental-low-memory` (1024-2047 MiB benchmarks only)
 - **`nixnetes status`**: Report cluster and demo readiness (`--quick` checks unit identity only).
 - **`nixnetes kubectl -- <args>`**: Run pinned `kubectl` (`1.36.3`) against the cluster.
