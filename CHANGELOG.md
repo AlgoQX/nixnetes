@@ -5,7 +5,7 @@ All notable changes to Nixnetes will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0] - Unreleased (Release Candidate)
+## [1.0.0] - 2027-01-02
 
 ### Added
 - Rootless outer-RootlessKit + K3s local Kubernetes lifecycle (`up`, `status`, `down`, `kubeconfig`, `kubectl`, `import`, `doctor`).

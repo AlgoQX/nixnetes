@@ -110,3 +110,38 @@ Measured in an isolated non-root lab (`nixnetes-lab`, uid 1002, Ubuntu 26.04.1 L
 
 ### 4. 90-Second Soak (`v1.36.6+k3s1`, 4 GiB / 4 cores, `pgbench -c 2 -j 2 -R 10 -T 90`)
 - Cold boot `12.579s`; memory steady `1583.4`–`1595.4 MiB`, PIDs `164`–`168`, CPU `11.72s` -> `15.10s`, filesystem delta `+1.0 MiB`, `Hello from Nixnetes!` 200 OK on all 6 samples, clean `down --purge` (`0` residual units).
+
+## v1.0.0 Release-Gate Stress Results (`release/v1.0.0-version-sync`, 2027-01-03)
+
+Full `stress/release-gate.sh` (G0–G5) executed on two dedicated non-root hosts;
+both ended `GATE-PASS` with `FAILS=0 SKIPs=0`. Rootless Nixnetes on K3s
+`v1.36.6+k3s1`, offline-by-design DNS (images pre-staged via `nixnetes import`),
+PostgreSQL 19 workload. Gate phases: G0 preflight, G1 build (`v1-35`+`v1-36`),
+G2 `go test ./...`, G3 roast (P1–P7), G4 adversarial, G5 backup drill.
+
+Hosts: workstation Intel Core Ultra 9 285 (24 threads, 30 GiB RAM, cluster
+`ws-roast`); server AMD EPYC 9554 (256 logical CPUs, 499 GiB RAM, cluster
+`server-bench4`). Host prerequisite: `net.ipv4.ip_local_reserved_ports` must
+exclude the port-forward range (set `18099-18110` here); otherwise the kernel
+ephemeral allocator can bind a forwarder port as an outbound source port and P3
+fails with `EADDRINUSE`.
+
+### Roast Phases (P1–P7)
+| Phase | Workload | Workstation | Server |
+|---|---|---|---|
+| P1 | PG19 pod + PVC, baseline checksum | PASS (`crash_t` md5 `0ac102aa563d…`) | PASS (same md5) |
+| P2 | HTTP baseline (`bombardier` → demo) | `2600.01` tps | `4118.79` tps |
+| P3 | scaling deployment 1→2→4→5 | `5/5` pods served | `5/5` pods served |
+| P4 | `pgbench` heavy (`scale=10`, `-c 16`) | `4329.96` tps, `0` failed | `39741.45` tps, `0` failed |
+| P5 | PG19 `REPACK` probe | `5120→4856 kB` | `5120→4856 kB` |
+| P6 | mid-flight `SIGKILL` crash recovery | PASS, checksum invariant | PASS, checksum invariant |
+| P7 | mixed 30 s (HTTP+pgbench+API+churn) | http `2054.65` / pg `3250.94` tps, api `15/15` | http `4961.76` / pg `24417.73` tps, api `15/15` |
+
+### Gate Phases (G0–G5)
+| Phase | Workstation | Server |
+|---|---|---|
+| G0 preflight / G1 build / G2 `go test` | PASS | PASS |
+| G3 roast (P1–P7) | PASS | PASS |
+| G4 adversarial | PASS | PASS |
+| G5 backup drill | PASS | PASS |
+| **Verdict** | **GATE-PASS** (`FAILS=0`) | **GATE-PASS** (`FAILS=0`) |

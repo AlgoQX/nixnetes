@@ -27,7 +27,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: hello
-          image: nixnetes-hello:0.1.0
+          image: nixnetes-hello:1.0.0
           imagePullPolicy: Never
           ports:
             - containerPort: 8080
