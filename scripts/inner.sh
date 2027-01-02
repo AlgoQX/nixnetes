@@ -388,10 +388,11 @@ copied_submount_scrub(){
   local -A inert=()
   # Lazy unmount detaches a mount together with its whole subtree, so one
   # snapshot would list children that vanish when their parent goes. Re-query
-  # the live table each round and scrub the shallowest entries first. The .ro*
-  # copy-up roots (and everything under them) are skipped: they keep the copied
-  # host tree reachable through the copy-up symlinks, so unmounting them would
-  # dangle every /etc, /run, /var/lib and /var/log entry.
+  # the live table each round and scrub the shallowest entries first. Only the
+  # exact .ro* copy-up roots are skipped: unmounting a root would dangle every
+  # /etc, /run, /var/lib and /var/log copy-up symlink. Host submounts cloned
+  # recursively beneath a root are separate table entries and are still scrubbed;
+  # detaching one leaves the root mounted, so its symlinks keep resolving.
   while :; do
     mounts="$(findmnt -rn -o TARGET)" || fail "unable to inspect mounts for $root"
     [[ -n "$mounts" ]] || fail "empty mount table for $root"
@@ -399,8 +400,8 @@ copied_submount_scrub(){
     while IFS= read -r line; do
       line="${line%%[[:space:]]*}"
       [[ "$line" = "$root"/* ]] || continue
-      # Skip the .ro* copy-up root itself and everything beneath it.
-      [[ "$line" =~ ^"$root"/\.ro[^/]*(/|$) ]] && continue
+      # Skip only the exact .ro* copy-up root; scrub inherited submounts beneath it.
+      [[ "$line" =~ ^"$root"/\.ro[^/]*$ ]] && continue
       [[ -z "${inert[$line]:-}" ]] || continue
       # findmnt -r escapes unsafe characters in mount targets; recover the
       # literal path umount needs. The raw line stays the inert-map key: the

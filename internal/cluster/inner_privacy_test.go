@@ -536,8 +536,11 @@ printf 'server invoked\n' > "$EXECUTED"`)
 					if !strings.Contains(string(got), "umount "+filepath.Join(safe, "etc/rancher")+"\n") {
 						t.Fatalf("etc copy-up descendant not scrubbed: %q", got)
 					}
-					if strings.Contains(string(got), ".ro-synthetic") {
-						t.Fatalf("etc copy-up root or its descendants unmounted; /etc symlinks would dangle: %q", got)
+					if !strings.Contains(string(got), "umount "+filepath.Join(safe, "etc/.ro-synthetic/hosts")+"\n") {
+						t.Fatalf("inherited submount beneath the copy-up root not scrubbed: %q", got)
+					}
+					if strings.Contains(string(got), "umount "+filepath.Join(safe, "etc/.ro-synthetic")+"\n") {
+						t.Fatalf("copy-up root unmounted; /etc symlinks would dangle: %q", got)
 					}
 				}
 				if mode == "runtime-escaped-target" {
