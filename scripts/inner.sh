@@ -345,12 +345,41 @@ private_child(){
   [[ "$(stat -c '%u' -- "$target")" = 0 ]] || fail "unowned private child $target"
 }
 # End private-child helpers.
+# RootlessKit copy-up binds each copied tree recursively, dragging along any
+# host submounts (for example kubelet pod volumes on a host that already runs
+# Kubernetes). Those copies live only in this child namespace; unmount them
+# lazily before the preflights so the private-leaf invariants hold. The
+# recursive preflight below still refuses anything unexpected afterwards.
+copied_submount_scrub(){
+  local root="${1%/}" mounts line target
+  # Lazy unmount detaches a mount together with its whole subtree, so one
+  # snapshot would list children that vanish when their parent goes. Re-query
+  # the live table each round; the copy-up root tmpfs itself is expected, so
+  # only strict descendants are scrubbed.
+  while :; do
+    mounts="$(findmnt -rn -o TARGET)" || fail "unable to inspect mounts for $root"
+    [[ -n "$mounts" ]] || fail "empty mount table for $root"
+    target=""
+    while IFS= read -r line; do
+      line="${line%%[[:space:]]*}"
+      [[ "$line" = "$root"/* ]] || continue
+      target="$line"
+      break
+    done <<< "$mounts"
+    [[ -n "$target" ]] || break
+    umount -l -- "$target" || fail "unable to scrub copied submount $target"
+  done
+}
 # K3s's asset extraction can fall back to /var/lib/rancher/k3s even with
 # --data-dir. Never let that fallback reach the host's original rancher tree.
 private_children=(/var/lib/kubelet /var/lib/rancher /var/log/pods /var/log/containers
   /run/k3s /run/containerd /run/flannel /run/cni /run/systemd /run/user
   /etc/rancher /etc/cni /run/nixnetes-home /run/nscd)
 if "$persistent_layout"; then private_children+=(/var/lib/nixnetes-postgres); fi
+copied_submount_scrub /etc
+copied_submount_scrub /run
+copied_submount_scrub /var/lib
+copied_submount_scrub /var/log
 links="$(ip -o link show)"
 [[ "$(printf '%s\n' "$links" | cut -d: -f2 | tr -d ' ')" = lo ]] || fail 'unexpected interface in initial isolated network'
 r4="$(ip -4 route show default)" || fail 'IPv4 route probe failed'

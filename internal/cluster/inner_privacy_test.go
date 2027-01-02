@@ -33,7 +33,7 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 	if err != nil {
 		t.Skip("head unavailable")
 	}
-	for _, mode := range []string{"symlink", "dangling", "absent", "empty", "file", "nonempty", "mounted", "nested-mount", "bad-parent", "mixed-mount", "unowned", "home-nonempty", "home-dangling", "bad-proc", "bad-supervisor", "bad-var-run", "bad-supervisor-root", "ambiguous-mount", "reuse-runtime", "fresh-alias-mismatch", "fresh-options", "resolver-mismatch", "resolver-absolute", "resolver-relative-run", "resolver-dangling", "resolver-absent", "resolver-real-file", "resolver-directory", "resolver-mounted", "resolver-submount", "runtime-hidden", "runtime-visible", "runtime-visible-fresh", "runtime-stacked-fresh", "runtime-escaped-hidden", "runtime-escaped-visible", "runtime-bad-escape", "runtime-cycle", "runtime-missing-parent", "runtime-duplicate", "runtime-missing-active", "runtime-root-mismatch", "runtime-type-mismatch", "runtime-self-root", "runtime-bad-separator", "runtime-inconsistent-path", "runtime-self-cycle", "runtime-nsfs-root", "runtime-root-bad-escape", "runtime-old-copyup", "runtime-opaque-roots", "runtime-ambiguous-attachment", "runtime-no-final-newline", "runtime-read-error", "runtime-overlimit", "learner-policy", "learner-policy-low", "learner-policy-high", "learner-mask-capacity", "learner-mask-inodes", "learner-mask-statfs-error", "learner-mask-statfs-malformed", "learner-mask-mount-error", "learner-invalid-memory", "learner-missing", "learner-symlink", "learner-bad-mode", "learner-mask-reused", "learner-mask-visible", "learner-mask-wrong-mode", "learner-mask-missing-flag", "learner-mask-supervisor", "learner-mask-symlink", "learner-mask-propagation", "learner-mask-state-conflict"} {
+	for _, mode := range []string{"symlink", "dangling", "absent", "empty", "file", "nonempty", "mounted", "nested-mount", "nested-submount", "scrub-error", "bad-parent", "mixed-mount", "unowned", "home-nonempty", "home-dangling", "bad-proc", "bad-supervisor", "bad-var-run", "bad-supervisor-root", "ambiguous-mount", "reuse-runtime", "fresh-alias-mismatch", "fresh-options", "resolver-mismatch", "resolver-absolute", "resolver-relative-run", "resolver-dangling", "resolver-absent", "resolver-real-file", "resolver-directory", "resolver-mounted", "resolver-submount", "runtime-hidden", "runtime-visible", "runtime-visible-fresh", "runtime-stacked-fresh", "runtime-escaped-hidden", "runtime-escaped-visible", "runtime-bad-escape", "runtime-cycle", "runtime-missing-parent", "runtime-duplicate", "runtime-missing-active", "runtime-root-mismatch", "runtime-type-mismatch", "runtime-self-root", "runtime-bad-separator", "runtime-inconsistent-path", "runtime-self-cycle", "runtime-nsfs-root", "runtime-root-bad-escape", "runtime-old-copyup", "runtime-opaque-roots", "runtime-ambiguous-attachment", "runtime-no-final-newline", "runtime-read-error", "runtime-overlimit", "learner-policy", "learner-policy-low", "learner-policy-high", "learner-mask-capacity", "learner-mask-inodes", "learner-mask-statfs-error", "learner-mask-statfs-malformed", "learner-mask-mount-error", "learner-invalid-memory", "learner-missing", "learner-symlink", "learner-bad-mode", "learner-mask-reused", "learner-mask-visible", "learner-mask-wrong-mode", "learner-mask-missing-flag", "learner-mask-supervisor", "learner-mask-symlink", "learner-mask-propagation", "learner-mask-state-conflict"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			root, err := filepath.EvalSymlinks(root)
@@ -145,7 +145,7 @@ func TestInnerPrivateRancherAndServerHome(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "absent":
-			case "empty", "mounted", "nested-mount", "bad-parent", "mixed-mount", "unowned":
+			case "empty", "mounted", "nested-mount", "nested-submount", "scrub-error", "bad-parent", "mixed-mount", "unowned":
 				if err := os.Mkdir(leaf, 0700); err != nil {
 					t.Fatal(err)
 				}
@@ -232,8 +232,21 @@ exec "$REAL_HEAD" "$@"`)
 case "$3" in
 PROPAGATION) if [[ "$MOCK_MODE" = learner-mask-propagation && "$arg" = "$SAFE/tmp" ]]; then echo shared; else echo private; fi;;
 TARGET)
- printf '%s\n' / "$SAFE/etc" "$SAFE/run" "$SAFE/var/lib" "$SAFE/var/log"
- case "$MOCK_MODE" in mounted) printf '%s\n' "$LEAF";; nested-mount) printf '%s\n' "$LEAF/k3s";; resolver-mounted) printf '%s\n' "$SAFE/etc/resolv.conf";; resolver-submount) printf '%s\n' "$SAFE/etc/resolv.conf/foreign";; runtime-hidden|runtime-escaped-hidden|runtime-visible) printf '%s\n' "$SAFE/run/user/1000";; esac
+ {
+  printf '%s\n' / "$SAFE/etc" "$SAFE/run" "$SAFE/var/lib" "$SAFE/var/log"
+  case "$MOCK_MODE" in mounted|scrub-error) printf '%s\n' "$LEAF";; nested-mount) printf '%s\n' "$LEAF/k3s";; nested-submount) printf '%s\n' "$LEAF" "$LEAF/k3s";; resolver-mounted) printf '%s\n' "$SAFE/etc/resolv.conf";; resolver-submount) printf '%s\n' "$SAFE/etc/resolv.conf/foreign";; runtime-hidden|runtime-escaped-hidden|runtime-visible) printf '%s\n' "$SAFE/run/user/1000";; esac
+ } | while IFS= read -r t; do
+  # Mirror the kernel: unmounting a mount detaches its whole subtree, so
+  # scrubbed targets and everything below them leave the live table.
+  if [[ -f "$SCRUBBED" ]]; then
+   hidden=
+   while IFS= read -r scrubbed; do
+    if [[ "$t" = "$scrubbed" || "$t" = "$scrubbed"/* ]]; then hidden=1; break; fi
+   done < "$SCRUBBED"
+   if [[ "$hidden" = 1 ]]; then continue; fi
+  fi
+  printf '%s\n' "$t"
+ done
  ;;
 TARGET,FSTYPE,PROPAGATION,ID,OPTIONS)
  mid="$5"
@@ -334,6 +347,18 @@ esac`)
 			mock("ip", `if [[ "$*" = "-o link show" ]]; then printf '1: lo: <LOOPBACK>\n'; exit; fi
 if [[ "$*" = "-4 route show default" || "$*" = "-6 route show default" ]]; then exit; fi
 printf 'ip mutation\n' >> "$MUTATION"`)
+			mock("umount", `target="${@: -1}"
+# Kernel realism: a subtree already detached by its parent's unmount cannot
+# be unmounted again.
+if [[ -f "$SCRUBBED" ]]; then
+ while IFS= read -r scrubbed; do
+  if [[ "$target" = "$scrubbed"/* ]]; then exit 1; fi
+ done < "$SCRUBBED"
+fi
+printf 'umount %s\n' "$target" >> "$MUTATION"
+printf '%s\n' "$target" >> "$SCRUBBED"
+[[ "$MOCK_MODE" = scrub-error ]] && exit 1
+exit 0`)
 			mock("mount", `set -eu
 printf 'mount mutation\n' >> "$MUTATION"
 if [[ "$1" = -t && "$MOCK_MODE" = learner-* ]]; then
@@ -417,9 +442,9 @@ printf 'server invoked\n' > "$EXECUTED"`)
 				t.Fatal(err)
 			}
 			cmd := exec.Command(bash, args...)
-			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "REAL_READLINK="+readlink, "REAL_STAT="+realStat, "REAL_HEAD="+realHead, "MOCK_MODE="+mode, "MOCK_MEMORY="+memory, "CAPACITY_DIR="+capacityDir, "LEAF="+leaf, "SAFE="+safe, "DATA="+data, "MUTATION="+mutation, "MOUNTINFO="+filepath.Join(root, "mountinfo"), "EXECUTED="+executed, "NIXNETES_K3S="+filepath.Join(bin, "k3s"), "HOME="+foreignHome, "XDG_RUNTIME_DIR="+foreignHome, "XDG_CONFIG_HOME="+foreignHome, "XDG_CACHE_HOME="+foreignHome, "XDG_STATE_HOME="+foreignHome, "XDG_DATA_HOME="+foreignHome, "XDG_CONFIG_DIRS="+foreignHome, "XDG_DATA_DIRS="+foreignHome, "LISTEN_FDS=2", "NOTIFY_SOCKET="+foreignHome, "SSH_AUTH_SOCK="+foreignHome)
+			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "REAL_READLINK="+readlink, "REAL_STAT="+realStat, "REAL_HEAD="+realHead, "MOCK_MODE="+mode, "MOCK_MEMORY="+memory, "CAPACITY_DIR="+capacityDir, "LEAF="+leaf, "SAFE="+safe, "DATA="+data, "MUTATION="+mutation, "MOUNTINFO="+filepath.Join(root, "mountinfo"), "SCRUBBED="+filepath.Join(root, "scrubbed"), "EXECUTED="+executed, "NIXNETES_K3S="+filepath.Join(bin, "k3s"), "HOME="+foreignHome, "XDG_RUNTIME_DIR="+foreignHome, "XDG_CONFIG_HOME="+foreignHome, "XDG_CACHE_HOME="+foreignHome, "XDG_STATE_HOME="+foreignHome, "XDG_DATA_HOME="+foreignHome, "XDG_CONFIG_DIRS="+foreignHome, "XDG_DATA_DIRS="+foreignHome, "LISTEN_FDS=2", "NOTIFY_SOCKET="+foreignHome, "SSH_AUTH_SOCK="+foreignHome)
 			out, err := cmd.CombinedOutput()
-			success := mode == "symlink" || mode == "dangling" || mode == "absent" || mode == "empty" || mode == "home-dangling" || mode == "resolver-absolute" || mode == "resolver-relative-run" || mode == "resolver-dangling" || mode == "resolver-absent" || mode == "runtime-hidden" || mode == "runtime-escaped-hidden" || mode == "runtime-self-root" || mode == "runtime-nsfs-root" || mode == "runtime-old-copyup" || mode == "runtime-opaque-roots" || mode == "home-nonempty" || strings.HasPrefix(mode, "learner-policy")
+			success := mode == "symlink" || mode == "dangling" || mode == "absent" || mode == "empty" || mode == "mounted" || mode == "nested-mount" || mode == "nested-submount" || mode == "home-dangling" || mode == "resolver-absolute" || mode == "resolver-relative-run" || mode == "resolver-dangling" || mode == "resolver-absent" || mode == "resolver-mounted" || mode == "resolver-submount" || mode == "runtime-hidden" || mode == "runtime-escaped-hidden" || mode == "runtime-self-root" || mode == "runtime-nsfs-root" || mode == "runtime-old-copyup" || mode == "runtime-opaque-roots" || mode == "home-nonempty" || strings.HasPrefix(mode, "learner-policy")
 			if success {
 				if err != nil {
 					t.Fatalf("private replacement failed: %v %s", err, out)
@@ -438,16 +463,29 @@ printf 'server invoked\n' > "$EXECUTED"`)
 				if target, err := os.Readlink(filepath.Join(home, ".kube/config")); err != nil || target != filepath.Join(data, "kubeconfig") {
 					t.Fatalf("compatibility symlink not private: %q %v", target, err)
 				}
+				if mode == "mounted" || mode == "nested-mount" || mode == "nested-submount" || mode == "resolver-mounted" || mode == "resolver-submount" {
+					got, readErr := os.ReadFile(mutation)
+					want := "umount " + leaf
+					if mode == "resolver-mounted" || mode == "resolver-submount" {
+						want = "umount " + resolver
+					}
+					if readErr != nil || !strings.Contains(string(got), want) {
+						t.Fatalf("copied submount not scrubbed: %q %v", got, readErr)
+					}
+					if mode == "nested-submount" && strings.Contains(string(got), leaf+"/k3s") {
+						t.Fatalf("detached submount unmounted again: %q", got)
+					}
+				}
 			} else {
 				if err == nil || !strings.Contains(string(out), "nixnetes inner:") {
 					t.Fatalf("unexpected guard result: %v %s", err, out)
 				}
-				diagnostics := map[string]string{"learner-mask-capacity": "capacity or inode limit mismatch", "learner-mask-inodes": "capacity or inode limit mismatch", "learner-mask-statfs-error": "capacity unreadable", "learner-mask-statfs-malformed": "capacity invalid", "learner-mask-mount-error": "private mount refused", "learner-invalid-memory": "memory budget outside allowed bounds"}
+				diagnostics := map[string]string{"learner-mask-capacity": "capacity or inode limit mismatch", "learner-mask-inodes": "capacity or inode limit mismatch", "learner-mask-statfs-error": "capacity unreadable", "learner-mask-statfs-malformed": "capacity invalid", "learner-mask-mount-error": "private mount refused", "learner-invalid-memory": "memory budget outside allowed bounds", "scrub-error": "unable to scrub copied submount"}
 				if want := diagnostics[mode]; want != "" && !strings.Contains(string(out), want) {
 					t.Fatalf("incorrect capacity failure diagnostic: %s", out)
 				}
 				postMask := mode == "learner-mask-capacity" || mode == "learner-mask-inodes" || mode == "learner-mask-statfs-error" || mode == "learner-mask-statfs-malformed" || mode == "learner-mask-mount-error" || mode == "learner-mask-reused" || mode == "learner-mask-visible" || mode == "learner-mask-wrong-mode" || mode == "learner-mask-missing-flag" || mode == "learner-mask-supervisor"
-				postMutation := postMask || mode == "reuse-runtime" || mode == "fresh-alias-mismatch" || mode == "fresh-options" || mode == "resolver-mismatch" || strings.HasPrefix(mode, "runtime-")
+				postMutation := postMask || mode == "reuse-runtime" || mode == "fresh-alias-mismatch" || mode == "fresh-options" || mode == "resolver-mismatch" || mode == "scrub-error" || strings.HasPrefix(mode, "runtime-")
 				paths := []string{executed}
 				if !postMutation {
 					paths = append(paths, mutation)
@@ -483,7 +521,11 @@ printf 'server invoked\n' > "$EXECUTED"`)
 				}
 				if strings.HasPrefix(mode, "runtime-") {
 					got, readErr := os.ReadFile(mutation)
-					if readErr != nil || string(got) != "mount mutation\n" {
+					want := "mount mutation\n"
+					if mode == "runtime-visible" {
+						want = "umount " + filepath.Join(safe, "run/user/1000") + "\n" + want
+					}
+					if readErr != nil || string(got) != want {
 						t.Fatalf("runtime mount guard failed after unrelated mutation: %q %v", got, readErr)
 					}
 					if got, err := os.ReadFile(filepath.Join(safe, "proc/sys/net/ipv4/ip_forward")); err != nil || string(got) != "0\n" {
