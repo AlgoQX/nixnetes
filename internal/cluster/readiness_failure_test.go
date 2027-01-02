@@ -162,7 +162,7 @@ func TestPartialGuestFileCompletesBeforeExport(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	cut := len(content) / 2
 	if _, e = f.Write(content[:cut]); e != nil {
 		t.Fatal(e)

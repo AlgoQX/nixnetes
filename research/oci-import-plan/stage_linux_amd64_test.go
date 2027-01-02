@@ -31,16 +31,17 @@ func TestPrivateStagingPrimitive(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			defer parent.Close()
+			defer func() { _ = parent.Close() }()
 			child, e := volumeguard.OpenChild(parent, stagingChild)
 			if e != nil {
 				t.Fatal(e)
 			}
-			defer child.Close()
+			defer func() { _ = child.Close() }()
 			srcName := "source.tar"
-			if name == "source-text" {
+			switch name {
+			case "source-text":
 				srcName = "images.txt"
-			} else if name == "source-system-pin" {
+			case "source-system-pin":
 				srcName = "k3s-airgap.tar"
 			}
 			src := filepath.Join(t.TempDir(), srcName)
@@ -198,7 +199,7 @@ func TestInterruptedCopyRetainsPartialPrivateFile(t *testing.T) {
 		t.Fatal(e)
 	}
 	e = copyExact(ctx, f, &cancelDuringRead{cancel: cancel}, 100, sha(bytes.Repeat([]byte("x"), 100)))
-	f.Close()
+	_ = f.Close()
 	if e == nil {
 		t.Fatal("cancelled copy accepted")
 	}

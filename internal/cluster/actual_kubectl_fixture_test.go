@@ -61,9 +61,10 @@ func TestActualPinnedKubectlSyntheticReadiness(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Query().Get("watch") == "true" {
 			var item map[string]any
-			if r.URL.Path == "/api/v1/nodes" {
+			switch r.URL.Path {
+			case "/api/v1/nodes":
 				item = node
-			} else if r.URL.Path == "/apis/apps/v1/namespaces/nixnetes-demo/deployments" {
+			case "/apis/apps/v1/namespaces/nixnetes-demo/deployments":
 				item = deploy
 			}
 			if item != nil {
@@ -84,7 +85,7 @@ func TestActualPinnedKubectlSyntheticReadiness(t *testing.T) {
 		switch r.URL.Path {
 		case "/readyz":
 			w.Header().Set("Content-Type", "text/plain")
-			fmt.Fprint(w, "ok")
+			_, _ = fmt.Fprint(w, "ok")
 			return
 		case "/api":
 			obj = map[string]any{"apiVersion": "v1", "kind": "APIVersions", "versions": []string{"v1"}}

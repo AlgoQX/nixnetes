@@ -86,7 +86,7 @@ func TestStatusSnapshotsBoundedWithoutLifecycleLock(t *testing.T) {
 			}
 			if !observed {
 				cancel()
-				<-done
+				<-done //nolint:errcheck // drain the helper goroutine; result ignored
 				t.Fatal("snapshot blocked behind lifecycle owner")
 			}
 			// Release the original owner while manager remains blocked;
@@ -95,7 +95,7 @@ func TestStatusSnapshotsBoundedWithoutLifecycleLock(t *testing.T) {
 			other, err := openLocation(o.root, o.name, false)
 			if err != nil {
 				cancel()
-				<-done
+				<-done //nolint:errcheck // drain the helper goroutine; result ignored
 				t.Fatal("snapshot acquired/retained lifecycle lock", err)
 			}
 			defer other.close()
@@ -103,7 +103,7 @@ func TestStatusSnapshotsBoundedWithoutLifecycleLock(t *testing.T) {
 			case err = <-done:
 			case <-time.After(5 * time.Second):
 				cancel()
-				<-done
+				<-done //nolint:errcheck // drain the helper goroutine; result ignored
 				t.Fatal("snapshot did not respect deadline")
 			}
 			elapsed := time.Since(started)

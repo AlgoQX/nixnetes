@@ -27,7 +27,8 @@ func TestReadyStatusLearnerLocalCutoffAndRetainedWorkload(t *testing.T) {
 				issued = now.Add(-30 * time.Minute)
 			}
 			expiry := issued.Add(15 * time.Minute)
-			if mode == "valid" || mode == "expired" || mode == "wrong-generation" {
+			switch mode {
+			case "valid", "expired", "wrong-generation":
 				// Construct a canonical synthetic learner credential with the
 				// same shape and exact generation binding as production.
 				raw, err := learnerKubeconfig(fixture(t, s.APIPort), s.APIPort, "fake.test.token", issued, expiry, learnerSubject, []string{"system:serviceaccounts", "system:serviceaccounts:" + learnerNamespace, "system:authenticated"})
@@ -45,11 +46,11 @@ func TestReadyStatusLearnerLocalCutoffAndRetainedWorkload(t *testing.T) {
 				if err = writePrivate(l.path(learnerCredentialName), body); err != nil {
 					t.Fatal(err)
 				}
-			} else if mode == "missing" {
+			case "missing":
 				if err := os.Remove(l.path(learnerCredentialName)); err != nil {
 					t.Fatal(err)
 				}
-			} else if mode == "stock" {
+			case "stock":
 				s.Schema, s.Learner = schema, false
 				if err := l.save(s); err != nil {
 					t.Fatal(err)

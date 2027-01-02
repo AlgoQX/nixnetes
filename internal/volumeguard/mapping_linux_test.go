@@ -83,7 +83,7 @@ func TestPersistentVolatileMagic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.Close()
+	_ = f.Close()
 	if CheckBacking(f) == nil {
 		t.Fatal("unavailable filesystem accepted")
 	}

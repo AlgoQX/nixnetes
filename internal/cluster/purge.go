@@ -26,7 +26,7 @@ func mappingDigest() (string, error) {
 		return "", e
 	}
 	h := sha256.New()
-	fmt.Fprintf(h, "%s:%s\n", u.Uid, u.Gid)
+	_, _ = fmt.Fprintf(h, "%s:%s\n", u.Uid, u.Gid)
 	for _, p := range []string{"/etc/subuid", "/etc/subgid"} {
 		b, e := os.ReadFile(p)
 		if e != nil {
@@ -36,7 +36,7 @@ func mappingDigest() (string, error) {
 		for _, line := range strings.Split(string(b), "\n") {
 			f := strings.Split(line, ":")
 			if len(f) == 3 && (f[0] == u.Username || f[0] == u.Uid) {
-				fmt.Fprintf(h, "%s:%s\n", p, line)
+				_, _ = fmt.Fprintf(h, "%s:%s\n", p, line)
 				found = true
 			}
 		}
@@ -178,17 +178,17 @@ func verifyPersistentPurge(l *location, s *State) error {
 	if e != nil {
 		return e
 	}
-	defer cluster.Close()
+	defer func() { _ = cluster.Close() }()
 	if data == nil {
 		return nil
 	}
-	defer data.Close()
+	defer func() { _ = data.Close() }()
 	// A fresh interrupted startup may have created data but not the
 	// persistent parent. Only ENOENT under the validated data descriptor
 	// proves it is absent. Do not follow or inspect unknown entries.
 	fd, e := syscall.Openat(int(data.Fd()), "persistent", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if e == nil {
-		syscall.Close(fd)
+		_ = syscall.Close(fd)
 	}
 	if !errors.Is(e, os.ErrNotExist) {
 		return errors.New("unrecorded persistent path present or uninspectable; inspect before purge")
@@ -208,9 +208,9 @@ func preflightPurgeMetadata(l *location, s *State, allowData, allowExports bool)
 	if e != nil {
 		return e
 	}
-	defer cluster.Close()
+	defer func() { _ = cluster.Close() }()
 	if data != nil {
-		defer data.Close()
+		defer func() { _ = data.Close() }()
 		if !allowData {
 			return errors.New("managed data still present; retain metadata")
 		}
@@ -247,11 +247,6 @@ func preflightPurgeMetadata(l *location, s *State, allowData, allowExports bool)
 
 // Caller has verified both exact service identities stopped and cgroups empty,
 // and retains the root-wide lifecycle lock. No shell evaluation is used.
-func purgeManagedData(l *location, s *State) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	return purgeManagedDataContext(ctx, l, s)
-}
 func purgeManagedDataContext(parent context.Context, l *location, s *State) error {
 	if contextExpired(parent) {
 		return context.DeadlineExceeded

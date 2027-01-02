@@ -88,7 +88,7 @@ func checkPersistentBacking(l *location) error {
 	if err != nil {
 		return err
 	}
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	return volumeguard.CheckBacking(d)
 }
 

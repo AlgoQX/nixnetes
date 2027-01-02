@@ -1,8 +1,8 @@
 package cluster
 
-// Research activation transport. Not invoked by the stock CLI. The future
-// caller must hold the exact generation's lifecycle lock and use its existing
-// ownership/rollback gate; this function never stops or adopts a unit.
+// Activation transport used by the stock learner up path. The caller holds
+// the exact generation's lifecycle lock and its ownership/rollback gate;
+// this function never stops or adopts a unit.
 import (
 	"bytes"
 	"context"
@@ -76,7 +76,7 @@ func (h learnerHTTP) requestStatus(ctx context.Context, method, path, contentTyp
 	if e != nil {
 		return 0, nil, errors.New("learner API request failed")
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	raw, e := io.ReadAll(io.LimitReader(res.Body, 262145))
 	if e != nil || len(raw) > 262144 || contextExpired(ctx) {
 		return 0, nil, errors.New("learner API response refused")

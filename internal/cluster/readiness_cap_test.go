@@ -36,7 +36,7 @@ func TestTerminalReadinessGenerationAndCapDrift(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer api.Close()
+				defer func() { _ = api.Close() }()
 				s.APIPort = api.Addr().(*net.TCPAddr).Port
 				if err := recordData(l, s, "fixture-mapping"); err != nil {
 					t.Fatal(err)

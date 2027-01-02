@@ -26,7 +26,7 @@ func fixturePTY(t *testing.T) (*os.File, *os.File) {
 	if err != nil {
 		t.Skipf("isolated PTY unavailable: %v", err)
 	}
-	t.Cleanup(func() { master.Close() })
+	t.Cleanup(func() { _ = master.Close() })
 	var unlock int32
 	if err = terminalIoctl(master, syscall.TIOCSPTLCK, unsafe.Pointer(&unlock)); err != nil {
 		t.Fatal(err)
@@ -39,7 +39,7 @@ func fixturePTY(t *testing.T) (*os.File, *os.File) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { slave.Close() })
+	t.Cleanup(func() { _ = slave.Close() })
 	return master, slave
 }
 
@@ -80,8 +80,8 @@ func TestClientTerminalWrapperFixture(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer r.Close()
-		defer w.Close()
+		defer func() { _ = r.Close() }()
+		defer func() { _ = w.Close() }()
 		out = w
 		mode = strings.TrimPrefix(mode, "pipe-")
 	} else if strings.HasPrefix(mode, "file-") {
@@ -89,7 +89,7 @@ func TestClientTerminalWrapperFixture(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		out = f
 		mode = strings.TrimPrefix(mode, "file-")
 	}
@@ -114,7 +114,7 @@ func TestClientTerminalWrapperFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Close()
+	defer func() { _ = lock.Close() }()
 	marker := filepath.Join(t.TempDir(), "raw")
 	if mode == "cancel" || mode == "sigint" {
 		go func() {
@@ -266,7 +266,7 @@ func runTTYWaitChild(t *testing.T, dir string, out io.Writer, explicitTTY bool) 
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
+	defer func() { _ = lock.Close() }()
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -313,8 +313,8 @@ func TestClientTerminalPagerWrapperFixture(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer pipeR.Close()
-		defer pipeW.Close()
+		defer func() { _ = pipeR.Close() }()
+		defer func() { _ = pipeW.Close() }()
 		done := make(chan error, 1)
 		go func() {
 			e := waitTTYMarker(dir)
@@ -361,19 +361,19 @@ func TestClientTerminalPagerWrapperFixture(t *testing.T) {
 		go func() { done <- child.Wait() }()
 		if err = waitTTYMarker(dir); err != nil {
 			cancel()
-			<-done
+			<-done //nolint:errcheck // drain the helper goroutine; result ignored
 			t.Fatal(err)
 		}
 		// The unrelated foreground job changes modes while the background
 		// kubectl fixture exits; no restoration and no false error.
 		if err = terminalIoctl(os.Stdin, syscall.TCSETS, unsafe.Pointer(&raw)); err != nil {
 			cancel()
-			<-done
+			<-done //nolint:errcheck // drain the helper goroutine; result ignored
 			t.Fatal(err)
 		}
 		if err = os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
 			cancel()
-			<-done
+			<-done //nolint:errcheck // drain the helper goroutine; result ignored
 			t.Fatal(err)
 		}
 		if err = <-done; err != nil {

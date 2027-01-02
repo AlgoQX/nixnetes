@@ -35,7 +35,7 @@ func snapshotTarget(ctx context.Context, m manager, o options) (generation, bool
 		return generation{}, false, e
 	}
 	e = refusePendingPurge(d)
-	d.Close()
+	_ = d.Close()
 	if e != nil {
 		return generation{}, false, e
 	}
@@ -101,11 +101,11 @@ func quickStatusSnapshot(ctx context.Context, m manager, o options, out io.Write
 		return fmt.Errorf("quick status indeterminate: %w", err)
 	}
 	if g.absent {
-		fmt.Fprintln(out, "target state not observed (snapshot only)")
+		_, _ = fmt.Fprintln(out, "target state not observed (snapshot only)")
 	} else if running {
-		fmt.Fprintln(out, "current exact unit observed (readiness not verified)")
+		_, _ = fmt.Fprintln(out, "current exact unit observed (readiness not verified)")
 	} else {
-		fmt.Fprintln(out, "target unit observed inactive (snapshot only)")
+		_, _ = fmt.Fprintln(out, "target unit observed inactive (snapshot only)")
 	}
 	return errors.New("quick status: readiness not verified; use status for full verification")
 }
@@ -116,13 +116,13 @@ func busyStatus(ctx context.Context, m manager, o options, out io.Writer) error 
 		return fmt.Errorf("%w; status indeterminate: %w", errLifecycleBusy, e)
 	}
 	if g.absent {
-		fmt.Fprintln(out, "lifecycle operation active; target state not observed")
+		_, _ = fmt.Fprintln(out, "lifecycle operation active; target state not observed")
 		return errLifecycleBusy
 	}
 	if running {
-		fmt.Fprintln(out, "lifecycle operation active; current exact unit observed (readiness not verified)")
+		_, _ = fmt.Fprintln(out, "lifecycle operation active; current exact unit observed (readiness not verified)")
 	} else {
-		fmt.Fprintln(out, "lifecycle operation active; target unit observed inactive (snapshot only)")
+		_, _ = fmt.Fprintln(out, "lifecycle operation active; target unit observed inactive (snapshot only)")
 	}
 	return errLifecycleBusy
 }
@@ -139,7 +139,7 @@ func waitLatchedDown(ctx context.Context, m manager, o options, out io.Writer, i
 		code, e := requestCancellation(ctx, initial, peerUID)
 		if e == nil && (code == ackCanceled || code == alreadyCanceled) {
 			requested = true
-			fmt.Fprintln(out, "startup cancellation requested; waiting for verified serialized cleanup")
+			_, _ = fmt.Fprintln(out, "startup cancellation requested; waiting for verified serialized cleanup")
 		}
 	}
 	for !contextExpired(ctx) {
@@ -153,7 +153,7 @@ func waitLatchedDown(ctx context.Context, m manager, o options, out io.Writer, i
 		}
 		if errors.Is(e, os.ErrNotExist) {
 			// No root observed. Never create or adopt on this path.
-			fmt.Fprintln(out, "target state absent; no further action")
+			_, _ = fmt.Fprintln(out, "target state absent; no further action")
 			return nil
 		}
 		if e != nil {

@@ -112,7 +112,7 @@ func collectOnce(b LinuxReadBackend, p LinuxProbe, a Anchor) (collected, error) 
 	switch c.kind {
 	case Btrfs:
 		if c.fs.Magic != btrfsMagic {
-			return c, errors.New("Btrfs magic mismatch")
+			return c, errors.New("btrfs magic mismatch")
 		}
 	case Ext4:
 		if c.fs.Magic != ext4Magic {

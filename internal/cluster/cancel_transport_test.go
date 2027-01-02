@@ -67,7 +67,7 @@ func TestWrongServerUIDNoTokenSent(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	received := make(chan int, 1)
 	go func() {
 		c, e := ln.AcceptUnix()
@@ -75,8 +75,8 @@ func TestWrongServerUIDNoTokenSent(t *testing.T) {
 			received <- -1
 			return
 		}
-		defer c.Close()
-		c.SetDeadline(time.Now().Add(time.Second))
+		defer func() { _ = c.Close() }()
+		_ = c.SetDeadline(time.Now().Add(time.Second))
 		b, e := io.ReadAll(c)
 		if e != nil {
 			received <- -1
@@ -127,11 +127,11 @@ func TestWrongClientAndMalformedFrames(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		conn.SetDeadline(time.Now().Add(time.Second))
+		_ = conn.SetDeadline(time.Now().Add(time.Second))
 		_ = writeFull(conn, b)
 		_ = conn.CloseWrite()
 		r, _ := io.ReadAll(conn)
-		conn.Close()
+		_ = conn.Close()
 		if len(r) != 0 || gate.result() != waiting {
 			t.Fatal("malformed authenticated frame accepted")
 		}
@@ -153,7 +153,7 @@ func TestCancelEndpointClosesStalledHandlers(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		conns = append(conns, conn)
 	}
 	// No frame sent: active handlers stall. Observe their bounded set
@@ -188,7 +188,7 @@ func TestCancelEndpointClosesStalledHandlers(t *testing.T) {
 		t.Fatal("active connections remain after join")
 	}
 	for _, conn := range conns {
-		conn.SetReadDeadline(time.Now().Add(time.Second))
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
 		b, e := io.ReadAll(conn)
 		if len(b) != 0 || (e != nil && !errors.Is(e, syscall.ECONNRESET)) {
 			t.Fatal("unexpected response or connection retained", e)
@@ -210,8 +210,8 @@ func TestWithheldHalfCloseTimesOutWithoutCancel(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(2 * time.Second))
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	frame, _ := g.frame()
 	if e = writeFull(conn, frame[:]); e != nil {
 		t.Fatal(e)

@@ -51,7 +51,7 @@ func statusRetryYield(ctx context.Context, l *location, original *State, pause f
 		return errors.New("status lock identity unavailable")
 	}
 	lockIdentity := os.NewFile(uintptr(guardFD), l.root+"/.lock")
-	defer lockIdentity.Close()
+	defer func() { _ = lockIdentity.Close() }()
 	guardStat, err := lockIdentity.Stat()
 	if err != nil || !validStatusLockIdentity(guardStat) || !os.SameFile(oldLock, guardStat) {
 		return errors.New("status lock identity changed")
@@ -61,7 +61,7 @@ func statusRetryYield(ctx context.Context, l *location, original *State, pause f
 	if err != nil {
 		return errors.New("status cluster identity unavailable")
 	}
-	defer oldCluster.Close()
+	defer func() { _ = oldCluster.Close() }()
 	if err := releaseStatusLock(l); err != nil {
 		return err
 	}
@@ -83,7 +83,7 @@ func statusRetryYield(ctx context.Context, l *location, original *State, pause f
 	keep := false
 	defer func() {
 		if !keep {
-			next.Close()
+			_ = next.Close()
 		}
 	}()
 	st, err := next.Stat()
@@ -103,7 +103,7 @@ func statusRetryYield(ctx context.Context, l *location, original *State, pause f
 	if err != nil {
 		return errors.New("status root changed while yielded")
 	}
-	defer newRoot.Close()
+	defer func() { _ = newRoot.Close() }()
 	if samePrivateDirectory(l.rootDir, newRoot) != nil {
 		return errors.New("status root changed while yielded")
 	}
@@ -111,7 +111,7 @@ func statusRetryYield(ctx context.Context, l *location, original *State, pause f
 	if err != nil {
 		return errors.New("status cluster changed while yielded")
 	}
-	defer newCluster.Close()
+	defer func() { _ = newCluster.Close() }()
 	if samePrivateDirectory(oldCluster, newCluster) != nil {
 		return errors.New("status cluster changed while yielded")
 	}

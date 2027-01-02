@@ -284,8 +284,8 @@ func (l *location) exportKubeconfig(s *State) error {
 	if e != nil {
 		return e
 	}
-	defer cluster.Close()
-	defer data.Close()
+	defer func() { _ = cluster.Close() }()
+	defer func() { _ = data.Close() }()
 	b, e := privateReadAt(data, "kubeconfig", 262144)
 	if errors.Is(e, os.ErrNotExist) {
 		return errGuestKubeconfigPending

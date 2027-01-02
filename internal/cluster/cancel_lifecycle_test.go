@@ -30,7 +30,7 @@ func fixtureState(t *testing.T, name string) *State {
 		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
 	}
 	for _, ln := range bound {
-		ln.Close()
+		_ = ln.Close()
 	}
 	z := 0
 	pidBudget := defaultPIDLimits

@@ -165,7 +165,7 @@ func CheckCleanupIdentity(data string, dataDev, dataIno, volDev, volIno uint64) 
 	if err != nil {
 		return err
 	}
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	st, err := Identity(d)
 	if err != nil || st.Uid != 0 || st.Mode&07777 != 0700 || st.Ino != dataIno || uint64(st.Dev) != dataDev || dataIno == 0 {
 		return errors.New("cleanup data root identity mismatch")
@@ -178,7 +178,7 @@ func CheckCleanupIdentity(data string, dataDev, dataIno, volDev, volIno uint64) 
 		// authorized, matching the host guard. Do not follow unknown entries.
 		p, err := OpenChild(d, "persistent")
 		if err == nil {
-			p.Close()
+			_ = p.Close()
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return errors.New("unrecorded persistent path; cleanup refused")
@@ -189,7 +189,7 @@ func CheckCleanupIdentity(data string, dataDev, dataIno, volDev, volIno uint64) 
 	if err != nil {
 		return err
 	}
-	defer p.Close()
+	defer func() { _ = p.Close() }()
 	ps, err := Identity(p)
 	if err != nil || ps.Uid != 0 || ps.Mode&07777 != 0700 || SameMount(d, p) != nil {
 		return errors.New("cleanup persistent parent mismatch")
@@ -198,10 +198,10 @@ func CheckCleanupIdentity(data string, dataDev, dataIno, volDev, volIno uint64) 
 	if err != nil {
 		return err
 	}
-	defer v.Close()
+	defer func() { _ = v.Close() }()
 	vs, err := Identity(v)
 	if err != nil || vs.Uid != 0 || vs.Ino != volIno || uint64(vs.Dev) != volDev || SameMount(p, v) != nil ||
-		!((vs.Mode&07777 == 0700 && vs.Gid == 0) || (vs.Mode&07777 == 02770 && vs.Gid == 999)) {
+		(vs.Mode&07777 != 0700 || vs.Gid != 0) && (vs.Mode&07777 != 02770 || vs.Gid != 999) {
 		return errors.New("cleanup persistent volume identity mismatch")
 	}
 	return nil

@@ -3,6 +3,7 @@
 package volumeguard
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -21,21 +22,21 @@ func TestDirectoryNoFollowAndMountIdentity(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	c, e := OpenChild(d, "child")
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	if e = SameMount(d, c); e != nil {
 		t.Fatal(e)
 	}
 	if f, e := OpenChild(d, "link"); e == nil {
-		f.Close()
+		_ = f.Close()
 		t.Fatal("followed directory symlink")
 	}
 	if f, e := OpenChild(d, ".."); e == nil {
-		f.Close()
+		_ = f.Close()
 		t.Fatal("allowed escape")
 	}
 }
@@ -109,7 +110,7 @@ func TestPersistentLogicalGrowthRetainsData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	if err = f.Truncate(2 << 30); err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +150,7 @@ func TestPersistentTraversalBoundsRetained(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	b := scanBudget{}
 	if err = b.walk(d, maxDepth+1); err == nil {
 		t.Fatal("depth bound lost")
@@ -182,5 +183,38 @@ func TestPersistentStartupHeadroom(t *testing.T) {
 				t.Fatalf("unexpected headroom decision: %v", err)
 			}
 		})
+	}
+}
+
+func TestRecoverWriterLockRefusesSeenLock(t *testing.T) {
+	sentinel := errors.New("writer.lock missing")
+	// A nil volume proves re-initialization is never attempted when the
+	// scan saw a lock anywhere; any init call would panic on it.
+	if e := recoverWriterLock(sentinel, true, nil); e != sentinel {
+		t.Fatal("seen lock must refuse re-initialization", e)
+	}
+}
+
+func TestRecoverWriterLockRefusesRenamedLock(t *testing.T) {
+	sentinel := errors.New("writer.lock missing")
+	dir := t.TempDir()
+	// 0750, not the production 0550: the test must be able to write the
+	// stray entry into the directory.
+	if e := os.Mkdir(filepath.Join(dir, "writer-lock"), 0750); e != nil {
+		t.Fatal(e)
+	}
+	// A renamed lock still holds its flock on the renamed inode; the
+	// exact-name scan never sets lockSeen, so the directory entry is the
+	// only evidence and recovery must refuse over it.
+	if e := os.WriteFile(filepath.Join(dir, "writer-lock", "writer.lock.old"), nil, 0440); e != nil {
+		t.Fatal(e)
+	}
+	v, e := os.Open(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer func() { _ = v.Close() }()
+	if e := recoverWriterLock(sentinel, false, v); e != sentinel {
+		t.Fatal("renamed lock entry must refuse re-initialization", e)
 	}
 }

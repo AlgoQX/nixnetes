@@ -75,7 +75,7 @@ func TestActualProcLoopbackListeners(t *testing.T) {
 				}
 				t.Fatal(e)
 			}
-			defer ln.Close()
+			defer func() { _ = ln.Close() }()
 			got, e := loopbackState(ln.Addr().(*net.TCPAddr).Port)
 			if e != nil || !got {
 				t.Fatalf("real private listener not observed: %t %v", got, e)

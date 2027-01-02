@@ -30,7 +30,7 @@ func MountID(fd int) (uint64, error) {
 	if e != nil {
 		return 0, e
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	var id uint64
 	s := bufio.NewScanner(io.LimitReader(f, 65536))
 	for s.Scan() {
@@ -60,7 +60,7 @@ func openDirPath(path string) (*os.File, error) {
 	}
 	for _, name := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
 		next, err := syscall.Openat(fd, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-		syscall.Close(fd)
+		_ = syscall.Close(fd)
 		if err != nil {
 			return nil, err
 		}
@@ -108,7 +108,7 @@ func Prepare(data string, dev, ino uint64) error {
 	if e != nil {
 		return e
 	}
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	if e = CheckBacking(d); e != nil {
 		return e
 	}
@@ -120,7 +120,7 @@ func Prepare(data string, dev, ino uint64) error {
 	if e != nil {
 		return e
 	}
-	defer p.Close()
+	defer func() { _ = p.Close() }()
 	ps, e := Identity(p)
 	if e != nil || ps.Uid != 0 || ps.Mode&07777 != 0700 {
 		return errors.New("unowned volume parent")
@@ -132,7 +132,7 @@ func Prepare(data string, dev, ino uint64) error {
 	if e != nil {
 		return e
 	}
-	defer v.Close()
+	defer func() { _ = v.Close() }()
 	vs, e := Identity(v)
 	if e != nil || vs.Uid != 0 || vs.Ino != ino || uint64(vs.Dev) != dev || ino == 0 {
 		return errors.New("persistent volume identity mismatch")
@@ -182,21 +182,51 @@ func Prepare(data string, dev, ino uint64) error {
 		}
 	} else {
 		if e = verifyWriterLock(v); e != nil {
-			return e
+			if e = recoverWriterLock(e, b.lockSeen, v); e != nil {
+				return e
+			}
 		}
 	}
 	return nil
 }
 
+// recoverWriterLock returns verifyErr when the volume scan saw a
+// writer.lock anywhere: a lock outside the canonical path proves rename,
+// replacement or a live writer, which the single-writer contract forbids
+// initializing over. Re-initialization applies only to a crash that left
+// no lock file at all, and only when the canonical directory is itself
+// absent or empty.
+func recoverWriterLock(verifyErr error, lockSeen bool, v *os.File) error {
+	if lockSeen {
+		return verifyErr
+	}
+	// A renamed lock keeps its flock on the renamed inode, invisible to
+	// the exact-name scan, so any entry left in the canonical directory
+	// is treated as live-lock evidence.
+	if ld, e := OpenChild(v, "writer-lock"); e == nil {
+		names, re := ld.Readdirnames(1)
+		_ = ld.Close()
+		if (re != nil && !errors.Is(re, io.EOF)) || len(names) > 0 {
+			return verifyErr
+		}
+	} else if !errors.Is(e, syscall.ENOENT) {
+		return verifyErr
+	}
+	return initWriterLock(v)
+}
+
 func initWriterLock(v *os.File) error {
-	if e := syscall.Mkdirat(int(v.Fd()), "writer-lock", 0550); e != nil {
+	// EEXIST is safe: callers reach init only after a scan that saw no
+	// writer.lock anywhere, and the OpenChild identity checks below fail
+	// closed on a wrong-identity directory.
+	if e := syscall.Mkdirat(int(v.Fd()), "writer-lock", 0550); e != nil && !errors.Is(e, syscall.EEXIST) {
 		return fmt.Errorf("create writer-lock dir: %w", e)
 	}
 	ld, e := OpenChild(v, "writer-lock")
 	if e != nil {
 		return e
 	}
-	defer ld.Close()
+	defer func() { _ = ld.Close() }()
 	if e = SameMount(v, ld); e != nil {
 		return e
 	}
@@ -211,7 +241,7 @@ func initWriterLock(v *os.File) error {
 		return fmt.Errorf("create writer.lock: %w", e)
 	}
 	lf := os.NewFile(uintptr(fd), "writer.lock")
-	defer lf.Close()
+	defer func() { _ = lf.Close() }()
 	if e = syscall.Fchown(fd, 0, 999); e != nil {
 		return e
 	}
@@ -226,7 +256,7 @@ func verifyWriterLock(v *os.File) error {
 	if e != nil {
 		return fmt.Errorf("writer-lock dir missing: %w", e)
 	}
-	defer ld.Close()
+	defer func() { _ = ld.Close() }()
 	if e = SameMount(v, ld); e != nil {
 		return e
 	}
@@ -239,7 +269,7 @@ func verifyWriterLock(v *os.File) error {
 		return fmt.Errorf("writer.lock missing: %w", e)
 	}
 	lf := os.NewFile(uintptr(fd), "writer.lock")
-	defer lf.Close()
+	defer func() { _ = lf.Close() }()
 	if e = SameMount(ld, lf); e != nil {
 		return e
 	}
@@ -255,6 +285,7 @@ func verifyWriterLock(v *os.File) error {
 type scanBudget struct {
 	mount, dev uint64
 	entries    int
+	lockSeen   bool
 }
 
 func verifyFreeSpace(blockSize int64, available uint64) error {
@@ -284,6 +315,9 @@ func (b *scanBudget) walk(dir *os.File, depth int) error {
 			if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') {
 				return errors.New("invalid volume entry")
 			}
+			if name == "writer.lock" {
+				b.lockSeen = true
+			}
 			b.entries++
 			if b.entries > maxEntries {
 				return errors.New("volume entry limit exceeded")
@@ -307,7 +341,7 @@ func (b *scanBudget) entry(parent *os.File, name string, depth int) error {
 		return e
 	}
 	f := os.NewFile(uintptr(fd), name)
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	st, e := Identity(f)
 	if e != nil {
 		return e
@@ -332,7 +366,7 @@ func (b *scanBudget) entry(parent *os.File, name string, depth int) error {
 			return e
 		}
 		d := os.NewFile(uintptr(n), name)
-		defer d.Close()
+		defer func() { _ = d.Close() }()
 		dstat, e := Identity(d)
 		if e != nil || st.Ino != dstat.Ino || st.Dev != dstat.Dev {
 			return errors.New("volume directory identity changed")

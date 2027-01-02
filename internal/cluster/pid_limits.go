@@ -61,7 +61,7 @@ func (m manager) verifyPIDLimit(s *State) error {
 		return fmt.Errorf("delegated pids.max unavailable; PID limit unverified: %w", err)
 	}
 	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() {
 		return errors.New("delegated pids.max is not a regular control file")

@@ -28,7 +28,7 @@ func persistentVolumeIdentity(data *os.File, s *State) (syscall.Stat_t, error) {
 	if e != nil {
 		return zero, e
 	}
-	defer p.Close()
+	defer func() { _ = p.Close() }()
 	if e = volumeguard.SameMount(data, p); e != nil {
 		return zero, e
 	}
@@ -36,7 +36,7 @@ func persistentVolumeIdentity(data *os.File, s *State) (syscall.Stat_t, error) {
 	if e != nil {
 		return zero, e
 	}
-	defer v.Close()
+	defer func() { _ = v.Close() }()
 	if e = volumeguard.SameMount(p, v); e != nil {
 		return zero, e
 	}
@@ -66,8 +66,8 @@ func verifyPersistentVolume(l *location, s *State) error {
 	if e != nil {
 		return e
 	}
-	defer cluster.Close()
-	defer data.Close()
+	defer func() { _ = cluster.Close() }()
+	defer func() { _ = data.Close() }()
 	st, e := persistentVolumeIdentity(data, s)
 	if e != nil {
 		return fmt.Errorf("persistent volume root verification refused; retain data for inspection: %w", e)
@@ -131,8 +131,8 @@ func preparePersistent(l *location, s *State) error {
 	if e != nil {
 		return e
 	}
-	defer cluster.Close()
-	defer data.Close()
+	defer func() { _ = cluster.Close() }()
+	defer func() { _ = data.Close() }()
 	if s.PersistentInode == 0 {
 		// Never adopt an existing path without a durable recorded identity;
 		// interrupted creation requires inspection instead of overwriting.
@@ -161,7 +161,7 @@ func preparePersistent(l *location, s *State) error {
 		if e == nil {
 			e = data.Sync()
 		}
-		p.Close()
+		_ = p.Close()
 		if e != nil {
 			return e
 		}
@@ -175,12 +175,12 @@ func preparePersistent(l *location, s *State) error {
 			return e
 		}
 		v, e := volumeguard.OpenChild(p, "postgres")
-		p.Close()
+		_ = p.Close()
 		if e != nil {
 			return e
 		}
 		e = v.Sync()
-		v.Close()
+		_ = v.Close()
 		if e != nil {
 			return e
 		}
@@ -250,11 +250,11 @@ func persistentManifestDir(parent *os.File, name string) (*os.File, error) {
 	}
 	st, e := volumeguard.Identity(f)
 	if e != nil || st.Uid != uint32(os.Getuid()) || st.Mode&07022 != 0 {
-		f.Close()
+		_ = f.Close()
 		return nil, errors.New("invalid persistent manifest directory")
 	}
 	if e = volumeguard.SameMount(parent, f); e != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, e
 	}
 	return f, nil
@@ -274,23 +274,23 @@ func stagePersistentManifests(l *location, s *State) error {
 	if e != nil {
 		return e
 	}
-	defer cluster.Close()
-	defer data.Close()
+	defer func() { _ = cluster.Close() }()
+	defer func() { _ = data.Close() }()
 	k3s, e := persistentManifestDir(data, "k3s")
 	if e != nil {
 		return e
 	}
-	defer k3s.Close()
+	defer func() { _ = k3s.Close() }()
 	server, e := persistentManifestDir(k3s, "server")
 	if e != nil {
 		return e
 	}
-	defer server.Close()
+	defer func() { _ = server.Close() }()
 	manifests, e := persistentManifestDir(server, "manifests")
 	if e != nil {
 		return e
 	}
-	defer manifests.Close()
+	defer func() { _ = manifests.Close() }()
 	for _, entry := range []struct {
 		name string
 		body []byte
@@ -327,8 +327,8 @@ func persistentReady(ctx context.Context, l *location, s *State) (bool, error) {
 	if e != nil {
 		return false, &localReadinessFailure{"persistent cluster credentials unavailable"}
 	}
-	defer cluster.Close()
-	data.Close()
+	defer func() { _ = cluster.Close() }()
+	_ = data.Close()
 	admin, e := privateReadAt(cluster, "kubeconfig.json", 262144)
 	if e != nil {
 		return false, &localReadinessFailure{"persistent cluster credentials unavailable"}

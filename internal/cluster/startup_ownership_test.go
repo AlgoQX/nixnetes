@@ -33,12 +33,12 @@ func TestExistingUpLocalFailureDoesNotStop(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer api.Close()
+	defer func() { _ = api.Close() }()
 	demo, e := net.Listen("tcp4", "127.0.0.1:0")
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer demo.Close()
+	defer func() { _ = demo.Close() }()
 	s.APIPort = api.Addr().(*net.TCPAddr).Port
 	s.DemoPort = demo.Addr().(*net.TCPAddr).Port
 	if e = recordData(l, s, "fixture-mapping"); e != nil {
@@ -294,7 +294,7 @@ func testActualStartupSignals(t *testing.T, beforeEndpoint, learner bool) {
 					}
 					if time.Now().After(deadline) {
 						cancel()
-						<-done
+						<-done //nolint:errcheck // drain the helper goroutine; result ignored
 						t.Fatal("signal helper was not ready")
 					}
 					select {
@@ -308,7 +308,7 @@ func testActualStartupSignals(t *testing.T, beforeEndpoint, learner bool) {
 				// delivery may occur before or during gate setup.
 				if e = cmd.Process.Signal(sig); e != nil {
 					cancel()
-					<-done
+					<-done //nolint:errcheck // drain the helper goroutine; result ignored
 					t.Fatal(e)
 				}
 				select {
@@ -317,7 +317,7 @@ func testActualStartupSignals(t *testing.T, beforeEndpoint, learner bool) {
 						t.Fatal("signal helper failed", e, output.String())
 					}
 				case <-ctx.Done():
-					<-done
+					<-done //nolint:errcheck // drain the helper goroutine; result ignored
 					t.Fatal("signal cleanup timeout")
 				}
 				_, err := os.Stat(stop)
@@ -463,7 +463,7 @@ printf yes > "$ACTIVE"
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	// Always release the harmless runner if this test fails early.
-	defer os.WriteFile(release, []byte("release"), 0600)
+	defer func() { _ = os.WriteFile(release, []byte("release"), 0600) }()
 	deadline := time.Now().Add(3 * time.Second)
 	var runnerPID int
 	for time.Now().Before(deadline) {
@@ -503,7 +503,7 @@ printf yes > "$ACTIVE"
 			t.Fatal("launch helper failed", e, output.String())
 		}
 	case <-ctx.Done():
-		<-done
+		<-done //nolint:errcheck // drain the helper goroutine; result ignored
 		t.Fatal("launch helper timed out")
 	}
 	if _, e = os.Stat(stop); e != nil {
@@ -582,7 +582,7 @@ func TestStartupPreservesInheritedIgnoredHangup(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			cancel()
-			<-done
+			<-done //nolint:errcheck // drain the helper goroutine; result ignored
 			t.Fatal("ignored HUP fixture not ready")
 		}
 		select {
@@ -595,12 +595,12 @@ func TestStartupPreservesInheritedIgnoredHangup(t *testing.T) {
 	// inside the actual Go subprocess before readiness.
 	if e = cmd.Process.Signal(syscall.SIGHUP); e != nil {
 		cancel()
-		<-done
+		<-done //nolint:errcheck // drain the helper goroutine; result ignored
 		t.Fatal(e)
 	}
 	if e = os.WriteFile(release, []byte("release"), 0600); e != nil {
 		cancel()
-		<-done
+		<-done //nolint:errcheck // drain the helper goroutine; result ignored
 		t.Fatal(e)
 	}
 	select {
@@ -609,7 +609,7 @@ func TestStartupPreservesInheritedIgnoredHangup(t *testing.T) {
 			t.Fatal("ignored HUP fixture failed", e, output.String())
 		}
 	case <-ctx.Done():
-		<-done
+		<-done //nolint:errcheck // drain the helper goroutine; result ignored
 		t.Fatal("ignored HUP fixture timed out")
 	}
 }

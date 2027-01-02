@@ -173,7 +173,7 @@ func planCase(t *testing.T, f fixtures, mode string, mut func(*Options), lim lim
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer h.Close()
+	defer func() { _ = h.Close() }()
 	p, e := inspect(context.Background(), h, o, lim)
 	after, readErr := os.ReadFile(path)
 	if readErr != nil || !bytes.Equal(after, a) {
@@ -250,12 +250,12 @@ func TestOCIArchiveFileNoFollow(t *testing.T) {
 				if e := os.Link(p, target); e != nil {
 					t.Fatal(e)
 				}
-				defer os.Remove(target)
+				defer func() { _ = os.Remove(target) }()
 			case "writable":
 				if e := os.Chmod(p, 0660); e != nil {
 					t.Fatal(e)
 				}
-				defer os.Chmod(p, 0600)
+				defer func() { _ = os.Chmod(p, 0600) }()
 			case "ancestor":
 				q := filepath.Join(t.TempDir(), "alias")
 				if e := os.Symlink(d, q); e != nil {

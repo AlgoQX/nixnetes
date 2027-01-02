@@ -90,13 +90,13 @@ func openArchive(path string) (*os.File, error) {
 	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
 	for _, part := range parts[:len(parts)-1] {
 		next, e := volumeguard.OpenChild(d, part)
-		d.Close()
+		_ = d.Close()
 		if e != nil {
 			return nil, errors.New("archive parent refused")
 		}
 		d = next
 	}
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	fd, e := syscall.Openat(int(d.Fd()), parts[len(parts)-1], syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if e != nil {
 		return nil, errors.New("archive file refused")
@@ -282,7 +282,7 @@ func PlanReviewedArchive(ctx context.Context, path string, o Options) (Plan, err
 	if e != nil {
 		return Plan{}, e
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	return inspect(ctx, f, o, productionLimits)
 }
 func inspect(ctx context.Context, f *os.File, o Options, lim limits) (Plan, error) {
@@ -317,7 +317,7 @@ func inspect(ctx context.Context, f *os.File, o Options, lim limits) (Plan, erro
 			return Plan{}, errors.New("OCI archive malformed")
 		}
 		name := h.Name
-		if h.Format != tar.FormatUSTAR || len(h.PAXRecords) != 0 || len(h.Xattrs) != 0 || h.Linkname != "" || h.Size < 0 || seen[name] || len(seen) >= lim.members {
+		if h.Format != tar.FormatUSTAR || len(h.PAXRecords) != 0 || len(h.Xattrs) != 0 || h.Linkname != "" || h.Size < 0 || seen[name] || len(seen) >= lim.members { //nolint:staticcheck // deliberate: rejects GNU/SCHILY extended attributes on untrusted archives
 			return Plan{}, errors.New("OCI archive header refused")
 		}
 		seen[name] = true
@@ -539,7 +539,7 @@ func hashLayer(ctx context.Context, reader io.Reader, max int64) (string, int64,
 			return "", 0, errors.New("OCI layer root member must be a directory")
 		}
 		switch head.Typeflag {
-		case tar.TypeReg, tar.TypeRegA:
+		case tar.TypeReg:
 		case tar.TypeDir:
 			if head.Size != 0 {
 				return "", 0, errors.New("OCI layer dir payload refused")

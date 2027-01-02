@@ -28,7 +28,7 @@ var errPendingPurge = errors.New("persistent purge pending or uninspectable; no 
 func refusePendingPurge(root *os.File) error {
 	fd, e := syscall.Openat(int(root.Fd()), purgeIntentName, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if e == nil {
-		syscall.Close(fd)
+		_ = syscall.Close(fd)
 	}
 	if errors.Is(e, syscall.ENOENT) {
 		return nil
@@ -47,7 +47,7 @@ func refusePendingPurgeAtPath(root string) error {
 	if e != nil {
 		return e
 	}
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	return refusePendingPurge(d)
 }
 
@@ -73,7 +73,7 @@ func (p *persistentPurgeIntent) close() {
 	if p.l.activePurgeIntent == p {
 		p.l.activePurgeIntent = nil
 	}
-	p.cluster.Close()
+	_ = p.cluster.Close()
 }
 
 func samePrivateDirectory(a, b *os.File) error {
@@ -96,7 +96,7 @@ func (p *persistentPurgeIntent) verifyRoot() error {
 	if e != nil {
 		return e
 	}
-	defer now.Close()
+	defer func() { _ = now.Close() }()
 	return samePrivateDirectory(p.l.rootDir, now)
 }
 func (p *persistentPurgeIntent) verifyCluster() error {
@@ -107,7 +107,7 @@ func (p *persistentPurgeIntent) verifyCluster() error {
 	if e != nil {
 		return e
 	}
-	defer now.Close()
+	defer func() { _ = now.Close() }()
 	return samePrivateDirectory(p.cluster, now)
 }
 
@@ -184,7 +184,7 @@ func beginPersistentPurgeIntent(l *location, s *State) (*persistentPurgeIntent, 
 func absentChild(parent *os.File, name string) error {
 	fd, e := syscall.Openat(int(parent.Fd()), name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if e == nil {
-		syscall.Close(fd)
+		_ = syscall.Close(fd)
 	}
 	if !errors.Is(e, syscall.ENOENT) {
 		return errors.New("purge target not positively absent")
@@ -213,7 +213,7 @@ func (p *persistentPurgeIntent) verifyMarker() error {
 	if e != nil {
 		return e
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	var current syscall.Stat_t
 	if e = syscall.Fstat(int(f.Fd()), &current); e != nil {
 		return e

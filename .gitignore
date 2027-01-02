@@ -4,3 +4,5 @@
 *.qcow2
 *.log
 kubeconfig*.json
+/graphify-out/
+.ruff_cache/

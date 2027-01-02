@@ -277,8 +277,8 @@ func TestPersistentCreationIntentRetainsInterruptedGeneration(t *testing.T) {
 			if err = savePersistentCreationState(cluster, s); err != nil {
 				t.Fatal(err)
 			}
-			cluster.Close()
-			data.Close()
+			_ = cluster.Close()
+			_ = data.Close()
 			volume := l.path("data/persistent/postgres")
 			if step != "before-mkdir" {
 				if err = os.Mkdir(filepath.Dir(volume), 0700); err != nil {
