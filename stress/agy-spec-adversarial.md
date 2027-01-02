@@ -50,8 +50,8 @@ everything to `$EVID/run.log`; per-vector detail files under `$EVID/`.
 
 ### A1 — listener exposure (loopback-only)
 Enumerate host TCP listeners: `ss -ltnp`. Classify each listener by owning
-UID (`ss -ltnp` shows users; if not permitted, fall back to `ss -ltn` +
-checking /proc net only for the ports you care about). Assert:
+UID; if `ss` yields no pid info, fall back to `ss -ltn` and mark ownership
+as unknown. Assert:
 - The cluster API port and the demo NodePort are bound to 127.0.0.1 (or
   ::1) ONLY.
 - No listener owned by the CURRENT user (uid of the script runner) exists on
@@ -59,6 +59,9 @@ checking /proc net only for the ports you care about). Assert:
   `WL_PORTS` (comma-separated ports; default empty). System services owned
   by root (e.g. a pre-existing system Kubernetes) are NOT failures — only
   current-user-owned non-loopback listeners are.
+- Fail closed: if ownership cannot be determined (no pid info) for a
+  non-loopback, non-whitelisted listener, A1 FAILS with `owner-unknown`
+  rather than letting the listener pass unnoticed.
 Write the full listener table to `$EVID/a1-listeners.txt`.
 
 ### A2 — pod egress isolation (network-none child namespace)

@@ -144,16 +144,21 @@ if ss -ltnp >"$A1_FILE" 2>&1; then
 else
   ss -ltn >"$A1_FILE" 2>&1; HAVE_PROCS=0
 fi
-[ "$HAVE_PROCS" -eq 0 ] && echo "NOTE: ss -ltnp pid info unavailable; user-ownership check limited" >>"$A1_FILE"
+[ "$HAVE_PROCS" -eq 0 ] && echo "NOTE: ss -ltnp pid info unavailable; non-loopback, non-whitelisted listeners fail closed" >>"$A1_FILE"
 A1_ERRS=()
 while IFS=$'\t' read -r addr port procs; do
   [ -z "$port" ] && continue
   [ -n "$APIPORT" ] && [ "$port" = "$APIPORT" ] && ! is_loopback "$addr" && A1_ERRS+=("apiport:$port@$addr")
   [ -n "$DEMOPORT" ] && [ "$port" = "$DEMOPORT" ] && ! is_loopback "$addr" && A1_ERRS+=("demoport:$port@$addr")
-  if ! is_loopback "$addr" && ! is_whitelisted "$port" && [ "$HAVE_PROCS" -eq 1 ]; then
-    for pid in $(printf '%s' "$procs" | grep -oE 'pid=[0-9]+' | cut -d= -f2); do
-      pid_owned_by_me "$pid" && A1_ERRS+=("uid=$MYUID pid=$pid@$addr:$port")
-    done
+  if ! is_loopback "$addr" && ! is_whitelisted "$port"; then
+    if [ "$HAVE_PROCS" -eq 1 ]; then
+      for pid in $(printf '%s' "$procs" | grep -oE 'pid=[0-9]+' | cut -d= -f2); do
+        pid_owned_by_me "$pid" && A1_ERRS+=("uid=$MYUID pid=$pid@$addr:$port")
+      done
+    else
+      # fail closed: without pid info we cannot prove the listener is not ours
+      A1_ERRS+=("owner-unknown:$addr:$port")
+    fi
   fi
 done < <(parse_listeners <"$A1_FILE")
 [ "${#A1_ERRS[@]}" -eq 0 ] && A1="PASS" || A1="FAIL(${A1_ERRS[*]})"
