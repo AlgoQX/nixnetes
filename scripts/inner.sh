@@ -360,9 +360,10 @@ private_child(){
 # already runs workloads). On a covered host those originals stay table-listed
 # yet umount refuses them ("not mounted", or "block devices are not permitted"
 # for netns binds); the fresh tree shadows them, so they expose nothing. The
-# .ro* roots themselves detach in one lazy unmount, taking their clones with
-# them. Detach every descendant; tolerate only umount's inert residue verdicts
-# and refuse any other failure.
+# .ro* roots themselves must survive the scrub: RootlessKit re-exposes every
+# copied-up host entry as a symlink into its .ro* bind, so detaching that root
+# dangles all of them (e.g. /etc/hosts). Detach every other descendant; tolerate
+# only umount's inert residue verdicts and refuse any other failure.
 # Probe a descendant with a lazy unmount and classify the outcome. Prints
 # "removed" on a clean detach, "inert" when umount refuses with one of its
 # three "not a removable mount" verdicts (the mount stays listed but is
@@ -387,7 +388,10 @@ copied_submount_scrub(){
   local -A inert=()
   # Lazy unmount detaches a mount together with its whole subtree, so one
   # snapshot would list children that vanish when their parent goes. Re-query
-  # the live table each round and scrub the shallowest entries first.
+  # the live table each round and scrub the shallowest entries first. The .ro*
+  # copy-up roots (and everything under them) are skipped: they keep the copied
+  # host tree reachable through the copy-up symlinks, so unmounting them would
+  # dangle every /etc, /run, /var/lib and /var/log entry.
   while :; do
     mounts="$(findmnt -rn -o TARGET)" || fail "unable to inspect mounts for $root"
     [[ -n "$mounts" ]] || fail "empty mount table for $root"
@@ -395,6 +399,8 @@ copied_submount_scrub(){
     while IFS= read -r line; do
       line="${line%%[[:space:]]*}"
       [[ "$line" = "$root"/* ]] || continue
+      # Skip the .ro* copy-up root itself and everything beneath it.
+      [[ "$line" =~ ^"$root"/\.ro[^/]*(/|$) ]] && continue
       [[ -z "${inert[$line]:-}" ]] || continue
       # findmnt -r escapes unsafe characters in mount targets; recover the
       # literal path umount needs. The raw line stays the inert-map key: the
