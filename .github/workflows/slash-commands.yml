@@ -10,24 +10,13 @@ permissions:
 
 jobs:
   handle:
-    if: github.event.comment.user.type == 'User'
+    if: github.event.comment.user.type == 'User' && contains(github.event.comment.body, '/')
     runs-on: ubuntu-latest
     steps:
-      - name: Resolve commenter permission
-        id: perm
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          COMMENTER: ${{ github.event.comment.user.login }}
-        run: |
-          PERM=$(gh api "repos/$REPO/collaborators/$COMMENTER/permission" --jq .permission 2>/dev/null || true)
-          echo "permission=$PERM" >> "$GITHUB_OUTPUT"
-
       - name: Execute commands
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          PERM: ${{ steps.perm.outputs.permission }}
           BODY: ${{ github.event.comment.body }}
           NUMBER: ${{ github.event.issue.number }}
           COMMENTER: ${{ github.event.comment.user.login }}
@@ -51,6 +40,9 @@ jobs:
           if [ "${#cmds[@]}" -eq 0 ]; then
             exit 0
           fi
+
+          # Permission lookup runs only once a command-shaped line exists.
+          PERM=$(gh api "repos/$GH_REPO/collaborators/$COMMENTER/permission" --jq .permission 2>/dev/null || true)
 
           report() { REPORT+="$1"$'\n'; }
           REPORT=""
@@ -88,15 +80,13 @@ jobs:
                   report "- \`$cmd\`: failed — usage: \`$cmd <label>\`"
                   continue
                 fi
-                for l in $args; do
-                  flag="--add-label"
-                  [ "$cmd" = "/unlabel" ] && flag="--remove-label"
-                  if out=$(gh issue edit "$NUMBER" --repo "$GH_REPO" "$flag=$l" 2>&1); then
-                    report "- \`$cmd $l\`: ok"
-                  else
-                    report "- \`$cmd $l\`: failed — ${out//$'\n'/ }"
-                  fi
-                done
+                flag="--add-label"
+                [ "$cmd" = "/unlabel" ] && flag="--remove-label"
+                if out=$(gh issue edit "$NUMBER" --repo "$GH_REPO" "$flag=$args" 2>&1); then
+                  report "- \`$cmd $args\`: ok"
+                else
+                  report "- \`$cmd $args\`: failed — ${out//$'\n'/ }"
+                fi
                 ;;
               /close|/reopen)
                 if [ "$IS_PR" = "true" ]; then
@@ -134,6 +124,11 @@ jobs:
               /approve)
                 if [ "$IS_PR" != "true" ]; then
                   report "- \`/approve\`: failed — only available on pull requests"
+                  continue
+                fi
+                AUTHOR=$(gh api "repos/$GH_REPO/issues/$NUMBER" --jq .user.login 2>/dev/null || true)
+                if [ -n "$AUTHOR" ] && [ "$COMMENTER" = "$AUTHOR" ]; then
+                  report "- \`/approve\`: failed — authors cannot approve their own pull request"
                   continue
                 fi
                 if out=$(gh pr review "$NUMBER" --repo "$GH_REPO" --approve --body "Approved via /approve slash command." 2>&1); then
