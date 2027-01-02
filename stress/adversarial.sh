@@ -209,37 +209,30 @@ spec:
   - name: forkbomb
     image: docker.io/library/busybox:1.36
     imagePullPolicy: IfNotPresent
-    command: ["sh", "-c", "i=0; while [ $i -lt 400 ]; do sleep 30 & i=$((i+1)); done; sleep 300"]
+    command: ["sh", "-c", "i=0; while [ $i -lt 400 ]; do sleep 30 & i=$((i+1)); done; jobs; sleep 300"]
 EOF
 then
   A4="FAIL(apply failed)"
 elif ! wait_pod_running adv-pid 60; then
   KE describe pod adv-pid >>"$A4_FILE" || true; A4="FAIL(pod not Running)"
 else
-  CGROUP_MAX=$(KE exec adv-pid -- cat /sys/fs/cgroup/pids.max)
-  echo "cgroup_pids_max=${CGROUP_MAX:-unreadable}" >>"$A4_FILE"
-  MAX_PROCS=0; POLL_END=$((SECONDS + 35))
-  while [ "$SECONDS" -lt "$POLL_END" ]; do
-    RAW=$(timeout 15 "$KCLIENT" --kubeconfig "$KCFG" exec adv-pid -- sh -c 'ls /proc | grep -c "^[0-9]"' 2>&1 || true)
-    CNT=$(printf '%s' "$RAW" | tr -cd '0-9')
-    if [ -n "$CNT" ] && printf '%s' "$RAW" | grep -qE '^[0-9]+$'; then
-      echo "t=${SECONDS}s procs=$CNT" >>"$A4_FILE"
-      [ "$CNT" -gt "$MAX_PROCS" ] && MAX_PROCS=$CNT
-    else
-      echo "t=${SECONDS}s exec_err=$RAW" >>"$A4_FILE"
-    fi
-    sleep 3
-  done
+  # A pod at its PID cap cannot fork, so kubectl exec probes always fail there;
+  # evidence must come from the pod's own log. `jobs` is a shell builtin (no
+  # fork) and lists the surviving sleeps, so the log carries the true count.
+  sleep 5
   LOGS=$(KE logs adv-pid)
-  printf '--- pod logs ---\n%s\n' "$LOGS" >>"$A4_FILE"
+  printf -- '--- pod logs (head) ---\n%s\n--- pod logs (jobs tail) ---\n%s\n' \
+    "$(printf '%s\n' "$LOGS" | head -10)" "$(printf '%s\n' "$LOGS" | grep 'Running' | tail -5)" >>"$A4_FILE"
   FORK_ERR=0
   printf '%s\n' "$LOGS" | grep -qiE "can't fork|fork:|Resource temporarily unavailable|Cannot fork|EAGAIN" && FORK_ERR=1
+  ALIVE=$(printf '%s\n' "$LOGS" | grep -c 'Running.*sleep 30' || true)
   MIN_PROCS=$((PID_CAP / 2))
-  echo "max_procs=$MAX_PROCS min_expected=$MIN_PROCS fork_err=$FORK_ERR" >>"$A4_FILE"
-  if [ "$MAX_PROCS" -ge "$MIN_PROCS" ] && [ "$MAX_PROCS" -lt 400 ]; then
-    A4="PASS(max=$MAX_PROCS cap=$PID_CAP fork_err=$FORK_ERR)"
+  PHASE=$(KE get pod adv-pid -o jsonpath='{.status.phase}' 2>/dev/null)
+  echo "alive_jobs=$ALIVE min_expected=$MIN_PROCS fork_err=$FORK_ERR phase=$PHASE" >>"$A4_FILE"
+  if [ "$FORK_ERR" = 1 ] && [ "$ALIVE" -ge "$MIN_PROCS" ] && [ "$ALIVE" -lt 400 ] && [ "$PHASE" = "Running" ]; then
+    A4="PASS(alive=$ALIVE cap=$PID_CAP fork_err=$FORK_ERR)"
   else
-    A4="FAIL(max=$MAX_PROCS cap=$PID_CAP fork_err=$FORK_ERR)"
+    A4="FAIL(alive=$ALIVE cap=$PID_CAP fork_err=$FORK_ERR phase=${PHASE:-?})"
   fi
 fi
 delete_pod adv-pid
@@ -314,7 +307,7 @@ if [ "$TEARDOWN" = "1" ]; then
     A7="FAIL(nixnetes binary not found)"
   else
     TD_OUT=$(timeout 120 "$NIXNETES" down "${NIX_ARGS[@]}" 2>&1); TD_RC=$?
-    printf '--- down rc=%d ---\n%s\n--- after ---\n' "$TD_RC" "$TD_OUT" >>"$A7_FILE"
+    printf -- '--- down rc=%d ---\n%s\n--- after ---\n' "$TD_RC" "$TD_OUT" >>"$A7_FILE"
     ss -ltnp >"$EVID/a7-after.txt" 2>&1 || ss -ltn >"$EVID/a7-after.txt" 2>&1
     cat "$EVID/a7-after.txt" >>"$A7_FILE"
     A7_ERRS=()
